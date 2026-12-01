@@ -27,11 +27,13 @@
 
 | 文档 | 内容 |
 |---|---|
+| [`FOC_CONTRACT.md`](FOC_CONTRACT.md) | 硬件事实（G474/M4F/ART/CCM）、20 kHz 时序与 DWT 边界、ISR 禁区、数据所有权 |
 | [`hardware-requirements.md`](hardware-requirements.md) | 引脚 §3.1、采样/安全、测试点 §5、实验 E1–E6、投板检查 |
 | [`software-architecture.md`](software-architecture.md) | 文件/模块边界、模块注册表、不变量 I1–I7、门禁落点 |
 | [`instrumentation.md`](instrumentation.md) | TP_SYNC/DAC、TIM5/DWT、defmt 过滤、DATA 行与录波容量 |
 | [`motor-wk4310h.md`](motor-wk4310h.md) | WK4310H 铭牌、极对、每相/磁链换算 |
 | [`architecture/governance.md`](architecture/governance.md) | 架构降熵治理：六张清单、12 域体检、轮次日志与待确认；**冷数据，不冷启动** |
+| [`architecture/governance-audit-2026-12-01.md`](architecture/governance-audit-2026-12-01.md) | 门禁有效性审计、实时性/反汇编结论分级、Agent 协议与改造验收；**冷数据，不冷启动** |
 | [`archive/`](archive/) | 历史 ADR 全文、研究/任务书、旧 HIL 表；**不冷启动** |
 
 ## 3. ADR 索引

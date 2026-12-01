@@ -563,7 +563,8 @@ const IGNORED_DOC_DIRS: [&str; 10] = [
     "target",
 ];
 const GITIGNORED_DOC_TARGETS: [&str; 2] = ["docs/ref", "docs/DS_stm32g474rb"];
-const REQUIRED_AGENTS_REFS: [&str; 3] = [
+const REQUIRED_AGENTS_REFS: [&str; 4] = [
+    "docs/FOC_CONTRACT.md",
     "docs/INDEX.md",
     ".scratch/handoff.md",
     ".agents/skills/mit-motor-governance/SKILL.md",

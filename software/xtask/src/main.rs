@@ -4,9 +4,10 @@
 //! CI execute the same code path. No extra tools (just, make) are required.
 //!
 //! Commands: check build rel fmt fmt-check clippy test doc size flash rtt hil dac arch
-//!           hygiene tier help
+//!           audit stack hygiene tier help
 
 mod checks;
+mod elf_audit;
 mod fs;
 mod hygiene;
 mod tier;
@@ -102,6 +103,10 @@ fn main() -> ExitCode {
             "`arch` takes no arguments (got {})",
             rest.join(" ")
         )),
+        // 最终 Release ELF 审计：ISR 反汇编尺寸、基线对比、调用链禁用符号扫描。
+        "audit" => elf_audit::run_audit(&rest),
+        // ISR 栈深度门禁：-Z emit-stack-sizes 解析 .stack_sizes 与最坏累计栈消耗。
+        "stack" => elf_audit::run_stack(&rest),
         // 协作卫生（docs/archive/agent-guardrails.md H2/H4/H5/H6）的唯一实现在 hygiene.rs。
         "hygiene" if rest.is_empty() => hygiene::run(),
         "hygiene" => Err(format!(
@@ -132,8 +137,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `AGENTS.md` §2 对外承诺的十条门禁子命令（H7 用来比对文档与分发器一致）。
-pub(crate) const GATE_COMMANDS: [&str; 10] = [
+/// `AGENTS.md` §2 对外承诺的十二条门禁子命令（H7 用来比对文档与分发器一致）。
+pub(crate) const GATE_COMMANDS: [&str; 12] = [
     "test",
     "check",
     "fmt-check",
@@ -141,6 +146,8 @@ pub(crate) const GATE_COMMANDS: [&str; 10] = [
     "rel",
     "size",
     "arch",
+    "audit",
+    "stack",
     "doc",
     "hygiene",
     "tier",
@@ -179,6 +186,13 @@ usage: cargo xtask <command> [args]
   arch        architecture invariants, pure Rust (docs/software-
               architecture.md §9): I1 layer dependency matrix (contracts/algorithms/bsp),
               I2 unsafe whitelist, I3 no heap, I4 20 kHz ISR purity, I7 FSM owner
+  audit [--save-baseline]
+              final Release ELF audit: TIM1_UP_TIM16 disasm/size, baseline delta,
+              transitive ISR call-graph scan for banned symbols (core::fmt, defmt,
+              __rust_alloc, soft-float __aeabi_, panic paths)
+  stack [--max-bytes <N>]
+              ISR stack-depth gate via `-Z emit-stack-sizes` + `.stack_sizes`
+              worst-case call-chain check (default threshold <= 256 B)
   hygiene     collaboration & control-doc checks (docs/archive/agent-guardrails.md):
               H2 TODO(owner, trigger), H4 file tree, H5 comment markers,
               H6 module registry, H7 control-doc links/paths/command sync

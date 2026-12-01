@@ -1,0 +1,941 @@
+//! 最终 Release ELF 审计（`cargo xtask audit`）与 ISR 栈深度门禁（`cargo xtask stack`）。
+//!
+//! 两条命令均直接编译最终 Release ELF（不看独立 rlib），复用工具链自带的
+//! `llvm-objdump`、`llvm-nm` 与 `llvm-readobj`，不引入外部静态分析依赖：
+//! - `audit`：抽取 `TIM1_UP_TIM16` 反汇编与尺寸、输出基线对比、递归扫描 ISR
+//!   整条可达调用链是否混入禁用符号（`core::fmt`、`defmt`、`__rust_alloc`、
+//!   软浮点 `__aeabi_*`、`core::panicking` / `rust_begin_unwind` / `panic_probe`）。
+//! - `stack`：开启 `-Z emit-stack-sizes` 编译独立 target-dir 的 Release ELF，
+//!   解析 `.stack_sizes` 段并沿 `TIM1_UP_TIM16` 静态调用图求最坏累计栈消耗，
+//!   超硬阈值（默认 256 B）直接 FAIL。
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{cargo, elf_path, host_triple, rustc_output, tool, FW};
+
+/// 20 kHz 硬件中断入口符号。
+const ISR_ENTRY: &str = "TIM1_UP_TIM16";
+
+/// 默认 ISR 最坏累计栈消耗硬阈值（字节，不含硬件异常压栈帧）。
+const DEFAULT_STACK_LIMIT_BYTES: u64 = 256;
+
+/// `audit` 基线文件（`.scratch/` 下，不强制入库；`--save-baseline` 更新）。
+const AUDIT_BASELINE_PATH: &str = ".scratch/audit-baseline.txt";
+
+/// `audit` 抽取的 ISR 反汇编落盘路径。
+const AUDIT_DISASM_PATH: &str = ".scratch/audit-isr.asm";
+
+/// `stack` 专用 target-dir（位于已 gitignore 的 `software/firmware/target/` 内），
+/// 避免 `-Z emit-stack-sizes` 污染常规 `release` 缓存。
+const STACK_TARGET_SUBDIR: &str = "target/stack-sizes";
+
+/// 单个函数的反汇编摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FnInfo {
+    addr: u64,
+    mangled: String,
+    demangled: String,
+    size_bytes: u64,
+    insns: usize,
+    callees: BTreeSet<String>,
+    indirect_calls: usize,
+    disasm: String,
+}
+
+/// 基线快照（`audit --save-baseline` 生成）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuditBaseline {
+    elf_sha256: String,
+    isr_bytes: u64,
+    isr_insns: usize,
+    reachable_fns: usize,
+}
+
+/// 入口：`cargo xtask audit [--save-baseline]`。
+pub fn run_audit(args: &[String]) -> Result<(), String> {
+    let mut save_baseline = false;
+    for arg in args {
+        match arg.as_str() {
+            "--save-baseline" => save_baseline = true,
+            other => {
+                return Err(format!(
+                    "usage: cargo xtask audit [--save-baseline] (unexpected `{other}`)"
+                ))
+            }
+        }
+    }
+
+    let toolchain = read_toolchain_channel()?;
+    let rustc_ver = rustc_output(&["--version"])?.trim().to_string();
+
+    // 1. 编译最终 Release ELF（严禁只看独立 rlib）。
+    cargo(&["build", "--release", "--locked"])?;
+    let elf = elf_path()?;
+    if !elf.is_file() {
+        return Err(format!("release ELF 不存在：{}", elf.display()));
+    }
+
+    let elf_bytes =
+        std::fs::read(&elf).map_err(|e| format!("无法读取 ELF {}: {e}", elf.display()))?;
+    let sha256 = sha256_hex(&elf_bytes);
+
+    let bin = llvm_bin_dir()?;
+    let objdump = tool(&bin, "llvm-objdump")?;
+    let nm = tool(&bin, "llvm-nm")?;
+
+    // 2. 一次反汇编整份 .text（mangled 用于精确边匹配），再通过 llvm-nm 取 demangled 名称。
+    let raw_disasm = run_capture(&objdump, &["-d", elf_str(&elf)?])?;
+    let demangled_map = read_demangled_map(&nm, &elf)?;
+    let graph = parse_objdump_functions(&raw_disasm, &demangled_map);
+
+    let Some(entry) = graph.get(ISR_ENTRY) else {
+        return Err(format!(
+            "最终 ELF 中找不到 20 kHz ISR 入口符号 `{ISR_ENTRY}`"
+        ));
+    };
+
+    // 3. 落盘 ISR 入口符号反汇编供人工与会话 B 审计。
+    let disasm_flag = format!("--disassemble-symbols={ISR_ENTRY}");
+    let entry_demangled_disasm = run_capture(
+        &objdump,
+        &["-d", "--demangle", &disasm_flag, elf_str(&elf)?],
+    )?;
+    if let Some(parent) = Path::new(AUDIT_DISASM_PATH).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(AUDIT_DISASM_PATH, &entry_demangled_disasm);
+
+    // 4. BFS 构造从 TIM1_UP_TIM16 出发的完整静态可达调用图与最短路径。
+    let paths = reachable_paths(&graph, ISR_ENTRY);
+    let mut banned_hits: Vec<String> = Vec::new();
+    let mut indirect_hits: Vec<String> = Vec::new();
+
+    for (sym, chain) in &paths {
+        let demangled = graph
+            .get(sym)
+            .map(|f| f.demangled.as_str())
+            .unwrap_or(sym.as_str());
+        if let Some(reason) = banned_symbol_reason(sym, demangled) {
+            let pretty_chain = format_chain(chain, &graph);
+            banned_hits.push(format!("{reason}: {pretty_chain}"));
+        }
+        if let Some(info) = graph.get(sym) {
+            if info.indirect_calls > 0 {
+                indirect_hits.push(format!(
+                    "{} ({} indirect call(s))",
+                    info.demangled, info.indirect_calls
+                ));
+            }
+        }
+    }
+
+    // 5. 输出报告与基线对比。
+    println!("ELF audit (final Release ELF)");
+    println!("  toolchain : {toolchain} ({rustc_ver})");
+    println!("  elf       : {}", elf.display());
+    println!("  sha256    : {}", &sha256[..16]);
+    println!(
+        "  entry     : {ISR_ENTRY} @ 0x{:08x}  size={} B  insns={}",
+        entry.addr, entry.size_bytes, entry.insns
+    );
+    println!("  disasm    : {AUDIT_DISASM_PATH}");
+    println!("  reachable : {} symbol(s) from {ISR_ENTRY}", paths.len());
+    for (sym, chain) in &paths {
+        let info = graph.get(sym);
+        let bytes = info.map(|f| f.size_bytes).unwrap_or(0);
+        let insns = info.map(|f| f.insns).unwrap_or(0);
+        let label = info.map(|f| f.demangled.as_str()).unwrap_or(sym.as_str());
+        let depth = chain.len().saturating_sub(1);
+        println!("    [d={depth}] {bytes:>5} B  {insns:>4} insns  {label}");
+    }
+
+    if let Some(base) = load_baseline(Path::new(AUDIT_BASELINE_PATH)) {
+        let d_bytes = entry.size_bytes as i64 - base.isr_bytes as i64;
+        let d_insns = entry.insns as i64 - base.isr_insns as i64;
+        let d_reach = paths.len() as i64 - base.reachable_fns as i64;
+        println!(
+            "  baseline  : {}  delta_bytes={:+} B  delta_insns={:+}  delta_reachable={:+}",
+            base.elf_sha256, d_bytes, d_insns, d_reach
+        );
+    } else {
+        println!("  baseline  : (none; run `cargo xtask audit --save-baseline` to record)");
+    }
+
+    if !indirect_hits.is_empty() {
+        println!("  WARN indirect calls in ISR call graph:");
+        for hit in &indirect_hits {
+            println!("    {hit}");
+        }
+    }
+
+    if save_baseline {
+        save_baseline_file(
+            Path::new(AUDIT_BASELINE_PATH),
+            &AuditBaseline {
+                elf_sha256: sha256[..16].to_string(),
+                isr_bytes: entry.size_bytes,
+                isr_insns: entry.insns,
+                reachable_fns: paths.len(),
+            },
+        )?;
+        println!("  saved baseline -> {AUDIT_BASELINE_PATH}");
+    }
+
+    println!();
+    if banned_hits.is_empty() {
+        println!(
+            "audit: PASS —— {ISR_ENTRY} 可达链（{} 符号）无 core::fmt / defmt / __rust_alloc / 软浮点 __aeabi_ / panic 路径",
+            paths.len()
+        );
+        Ok(())
+    } else {
+        println!("audit: FAIL —— {ISR_ENTRY} 可达链混入禁用符号：");
+        for hit in &banned_hits {
+            println!("  {hit}");
+        }
+        Err(String::new())
+    }
+}
+
+/// 入口：`cargo xtask stack [--max-bytes <N>]`。
+pub fn run_stack(args: &[String]) -> Result<(), String> {
+    let mut limit = DEFAULT_STACK_LIMIT_BYTES;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-bytes" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("usage: cargo xtask stack [--max-bytes <N>]".to_string());
+                };
+                limit = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-bytes value: `{val}`"))?;
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "usage: cargo xtask stack [--max-bytes <N>] (unexpected `{other}`)"
+                ))
+            }
+        }
+    }
+
+    // 1. 开启 -Z emit-stack-sizes 编译独立 target-dir 的最终 Release ELF。
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(FW)
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--target-dir",
+            STACK_TARGET_SUBDIR,
+        ])
+        .env("RUSTFLAGS", "-Z emit-stack-sizes");
+    crate::run(&mut cmd)?;
+
+    let stack_elf = stack_elf_path()?;
+    if !stack_elf.is_file() {
+        return Err(format!("stack-sizes ELF 不存在：{}", stack_elf.display()));
+    }
+    let elf_bytes = std::fs::read(&stack_elf)
+        .map_err(|e| format!("无法读取 ELF {}: {e}", stack_elf.display()))?;
+    let sha256 = sha256_hex(&elf_bytes);
+
+    let bin = llvm_bin_dir()?;
+    let readobj = tool(&bin, "llvm-readobj")?;
+    let objdump = tool(&bin, "llvm-objdump")?;
+    let nm = tool(&bin, "llvm-nm")?;
+
+    // 2. 解析 .stack_sizes 段与静态调用图。
+    let stack_out = run_capture(&readobj, &["--stack-sizes", elf_str(&stack_elf)?])?;
+    let frame_sizes = parse_stack_sizes(&stack_out);
+
+    let raw_disasm = run_capture(&objdump, &["-d", elf_str(&stack_elf)?])?;
+    let demangled_map = read_demangled_map(&nm, &stack_elf)?;
+    let graph = parse_objdump_functions(&raw_disasm, &demangled_map);
+
+    if !graph.contains_key(ISR_ENTRY) {
+        return Err(format!("stack-sizes ELF 缺少 `{ISR_ENTRY}`"));
+    }
+
+    let paths = reachable_paths(&graph, ISR_ENTRY);
+    let worst = worst_case_stack(&graph, &frame_sizes, ISR_ENTRY)?;
+
+    println!("ISR stack gate (-Z emit-stack-sizes, final Release ELF)");
+    println!("  elf       : {}", stack_elf.display());
+    println!("  sha256    : {}", &sha256[..16]);
+    println!("  threshold : <= {limit} B (software frames only; excludes HW exception frame 32 B / 104 B with FPU)");
+    println!("  reachable frames from {ISR_ENTRY}:");
+
+    let mut missing_frames = Vec::new();
+    for sym in paths.keys() {
+        let label = graph
+            .get(sym)
+            .map(|f| f.demangled.as_str())
+            .unwrap_or(sym.as_str());
+        match frame_sizes.get(sym) {
+            Some(sz) => println!("    {sz:>5} B  {label}"),
+            None => {
+                // 编译器内置汇编 stub（如 __aeabi_memcpy4）可能没有 .stack_sizes 条目；单独标注。
+                println!("      n/a  {label}  (no .stack_sizes entry)");
+                if sym == ISR_ENTRY {
+                    missing_frames.push(sym.clone());
+                }
+            }
+        }
+    }
+
+    println!(
+        "  worst-case: {} B  path: {}",
+        worst.total_bytes,
+        format_chain(&worst.path, &graph)
+    );
+    println!();
+
+    if !missing_frames.is_empty() {
+        println!("stack: FAIL —— 入口符号 {ISR_ENTRY} 缺少 .stack_sizes 记录");
+        return Err(String::new());
+    }
+    if worst.total_bytes > limit {
+        println!(
+            "stack: FAIL —— {ISR_ENTRY} 最坏累计栈消耗 {} B 超过硬阈值 {} B（越界路径：{}）",
+            worst.total_bytes,
+            limit,
+            format_chain(&worst.path, &graph)
+        );
+        Err(String::new())
+    } else {
+        println!(
+            "stack: PASS —— {ISR_ENTRY} 最坏累计栈消耗 {} B <= {} B",
+            worst.total_bytes, limit
+        );
+        Ok(())
+    }
+}
+
+struct WorstStack {
+    total_bytes: u64,
+    path: Vec<String>,
+}
+
+/// 在 DAG 上求从 `entry` 出发的最大累计栈消耗；若发现递归环直接返回 Err。
+fn worst_case_stack(
+    graph: &BTreeMap<String, FnInfo>,
+    frames: &BTreeMap<String, u64>,
+    entry: &str,
+) -> Result<WorstStack, String> {
+    let mut visiting = BTreeSet::new();
+    let mut memo: BTreeMap<String, (u64, Vec<String>)> = BTreeMap::new();
+    let (total_bytes, path) = dfs_max_stack(entry, graph, frames, &mut visiting, &mut memo)?;
+    Ok(WorstStack { total_bytes, path })
+}
+
+fn dfs_max_stack(
+    node: &str,
+    graph: &BTreeMap<String, FnInfo>,
+    frames: &BTreeMap<String, u64>,
+    visiting: &mut BTreeSet<String>,
+    memo: &mut BTreeMap<String, (u64, Vec<String>)>,
+) -> Result<(u64, Vec<String>), String> {
+    if let Some(cached) = memo.get(node) {
+        return Ok(cached.clone());
+    }
+    if !visiting.insert(node.to_string()) {
+        return Err(format!("ISR 调用链存在递归环（节点 `{node}`），栈深无界"));
+    }
+
+    let self_frame = frames.get(node).copied().unwrap_or(0);
+    let mut best_sub = 0u64;
+    let mut best_tail: Vec<String> = Vec::new();
+
+    if let Some(info) = graph.get(node) {
+        for callee in &info.callees {
+            let (sub_bytes, sub_path) = dfs_max_stack(callee, graph, frames, visiting, memo)?;
+            if sub_bytes > best_sub || (sub_bytes == best_sub && best_tail.is_empty()) {
+                best_sub = sub_bytes;
+                best_tail = sub_path;
+            }
+        }
+    }
+
+    visiting.remove(node);
+    let mut path = Vec::with_capacity(1 + best_tail.len());
+    path.push(node.to_string());
+    path.extend(best_tail);
+    let total = self_frame.saturating_add(best_sub);
+    memo.insert(node.to_string(), (total, path.clone()));
+    Ok((total, path))
+}
+
+/// 解析 `llvm-readobj --stack-sizes` 输出，返回 `mangled_symbol -> stack_bytes`。
+fn parse_stack_sizes(text: &str) -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    let mut cur_fns: Vec<String> = Vec::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("Functions:") {
+            let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
+            cur_fns = inner
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        } else if let Some(rest) = line.strip_prefix("Size:") {
+            let val = rest.trim();
+            let parsed =
+                if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16).ok()
+                } else {
+                    val.parse::<u64>().ok()
+                };
+            if let Some(size) = parsed {
+                for f in cur_fns.drain(..) {
+                    map.entry(f)
+                        .and_modify(|prev| {
+                            if size > *prev {
+                                *prev = size;
+                            }
+                        })
+                        .or_insert(size);
+                }
+            }
+        }
+    }
+    map
+}
+
+/// 解析 `llvm-objdump -d <elf>`（mangled 符号）构建函数表与直接调用边。
+fn parse_objdump_functions(
+    disasm: &str,
+    demangled_by_addr: &BTreeMap<u64, String>,
+) -> BTreeMap<String, FnInfo> {
+    let mut map: BTreeMap<String, FnInfo> = BTreeMap::new();
+    let mut current: Option<FnInfo> = None;
+    let mut last_end_addr = 0u64;
+
+    for line in disasm.lines() {
+        if let Some((addr, sym)) = parse_fn_header(line) {
+            if let Some(mut prev) = current.take() {
+                if last_end_addr >= prev.addr {
+                    prev.size_bytes = last_end_addr - prev.addr;
+                }
+                map.insert(prev.mangled.clone(), prev);
+            }
+            let demangled = demangled_by_addr
+                .get(&addr)
+                .cloned()
+                .unwrap_or_else(|| sym.clone());
+            last_end_addr = addr;
+            current = Some(FnInfo {
+                addr,
+                mangled: sym,
+                demangled,
+                size_bytes: 0,
+                insns: 0,
+                callees: BTreeSet::new(),
+                indirect_calls: 0,
+                disasm: String::new(),
+            });
+            continue;
+        }
+
+        let Some(ref mut info) = current else {
+            continue;
+        };
+
+        if let Some((insn_addr, byte_len, mnemonic, operands)) = parse_insn_line(line) {
+            info.disasm.push_str(line);
+            info.disasm.push('\n');
+            last_end_addr = insn_addr + byte_len;
+            if !mnemonic.starts_with('.') {
+                info.insns += 1;
+            }
+            if is_indirect_call(mnemonic, operands) {
+                info.indirect_calls += 1;
+            } else if is_branch_or_call(mnemonic) {
+                if let Some(target) = extract_target_symbol(operands) {
+                    if target != info.mangled {
+                        info.callees.insert(target);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(mut prev) = current.take() {
+        if last_end_addr >= prev.addr {
+            prev.size_bytes = last_end_addr - prev.addr;
+        }
+        map.insert(prev.mangled.clone(), prev);
+    }
+
+    map
+}
+
+fn parse_fn_header(line: &str) -> Option<(u64, String)> {
+    let rest = line.strip_suffix(">:")?;
+    let (addr_str, sym) = rest.split_once(" <")?;
+    let addr = u64::from_str_radix(addr_str.trim(), 16).ok()?;
+    Some((addr, sym.to_string()))
+}
+
+fn parse_insn_line(line: &str) -> Option<(u64, u64, &str, &str)> {
+    let trimmed = line.trim_start();
+    let (addr_hex, after_colon) = trimmed.split_once(':')?;
+    if addr_hex.is_empty() || !addr_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let addr = u64::from_str_radix(addr_hex, 16).ok()?;
+    let after_colon = after_colon.trim_start();
+    let (bytes_col, asm_part) = after_colon.split_once('\t')?;
+    let byte_len: u64 = bytes_col
+        .split_whitespace()
+        .map(|tok| (tok.len() / 2) as u64)
+        .sum();
+    let asm_part = asm_part.trim_start();
+    let (mnemonic, operands) = match asm_part.find(|c: char| c.is_whitespace()) {
+        Some(idx) => (&asm_part[..idx], asm_part[idx..].trim()),
+        None => (asm_part, ""),
+    };
+    Some((addr, byte_len.max(2), mnemonic, operands))
+}
+
+fn is_branch_or_call(mnemonic: &str) -> bool {
+    let base = mnemonic.split('.').next().unwrap_or(mnemonic);
+    matches!(
+        base,
+        "bl" | "blx"
+            | "b"
+            | "beq"
+            | "bne"
+            | "bcs"
+            | "bhs"
+            | "bcc"
+            | "blo"
+            | "bmi"
+            | "bpl"
+            | "bvs"
+            | "bvc"
+            | "bhi"
+            | "bls"
+            | "bge"
+            | "blt"
+            | "bgt"
+            | "ble"
+            | "cbz"
+            | "cbnz"
+    )
+}
+
+fn is_indirect_call(mnemonic: &str, operands: &str) -> bool {
+    let base = mnemonic.split('.').next().unwrap_or(mnemonic);
+    let op = operands.split('@').next().unwrap_or(operands).trim();
+    match base {
+        "blx" => !op.starts_with("0x") && !op.contains('<'),
+        "bx" => op != "lr",
+        _ => false,
+    }
+}
+
+/// 从操作数中提取 `<symbol>` 目标（去掉 `+0x...` 偏移）。
+fn extract_target_symbol(operands: &str) -> Option<String> {
+    let start = operands.find('<')? + 1;
+    let end = operands[start..].find('>')? + start;
+    let raw = &operands[start..end];
+    let sym = raw.split('+').next().unwrap_or(raw).trim();
+    (!sym.is_empty()).then(|| sym.to_string())
+}
+
+/// BFS 从 `entry` 出发，返回 `reachable_symbol -> 最短调用路径`。
+fn reachable_paths(graph: &BTreeMap<String, FnInfo>, entry: &str) -> BTreeMap<String, Vec<String>> {
+    let mut visited: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    visited.insert(entry.to_string(), vec![entry.to_string()]);
+    queue.push_back(entry.to_string());
+
+    while let Some(cur) = queue.pop_front() {
+        let Some(info) = graph.get(&cur) else {
+            continue;
+        };
+        let cur_path = visited.get(&cur).cloned().unwrap_or_default();
+        for callee in &info.callees {
+            if !visited.contains_key(callee) {
+                let mut next_path = cur_path.clone();
+                next_path.push(callee.clone());
+                visited.insert(callee.clone(), next_path);
+                queue.push_back(callee.clone());
+            }
+        }
+    }
+    visited
+}
+
+/// 判定某符号是否命中 20 kHz ISR 禁区。
+fn banned_symbol_reason(mangled: &str, demangled: &str) -> Option<&'static str> {
+    if demangled.contains("core::fmt") || mangled.contains("4core3fmt") {
+        return Some("core::fmt");
+    }
+    if demangled.contains("defmt::") || mangled.contains("5defmt") {
+        return Some("defmt");
+    }
+    if mangled.contains("__rust_alloc")
+        || mangled.contains("__rg_alloc")
+        || demangled.contains("__rust_alloc")
+        || demangled.contains("__rg_alloc")
+    {
+        return Some("heap-alloc");
+    }
+    if demangled.contains("core::panicking")
+        || demangled.contains("rust_begin_unwind")
+        || demangled.contains("panic_probe")
+        || mangled.contains("9panicking")
+        || mangled.contains("rust_begin_unwind")
+    {
+        return Some("panic-path");
+    }
+    if is_softfloat_aeabi(mangled) || is_softfloat_aeabi(demangled) {
+        return Some("soft-float __aeabi_");
+    }
+    None
+}
+
+/// 软浮点 `__aeabi_*` 符号判定（放行内存搬运 `__aeabi_memcpy*` / `__aeabi_memclr*` / `__aeabi_memset*`）。
+fn is_softfloat_aeabi(sym: &str) -> bool {
+    const PREFIXES: [&str; 10] = [
+        "__aeabi_f",
+        "__aeabi_d",
+        "__aeabi_cf",
+        "__aeabi_cd",
+        "__aeabi_i2f",
+        "__aeabi_u2f",
+        "__aeabi_l2f",
+        "__aeabi_ul2f",
+        "__aeabi_i2d",
+        "__aeabi_u2d",
+    ];
+    PREFIXES.iter().any(|p| sym.starts_with(p))
+        || sym.starts_with("__aeabi_l2d")
+        || sym.starts_with("__aeabi_ul2d")
+}
+
+fn format_chain(chain: &[String], graph: &BTreeMap<String, FnInfo>) -> String {
+    chain
+        .iter()
+        .map(|s| {
+            graph
+                .get(s)
+                .map(|f| f.demangled.as_str())
+                .unwrap_or(s.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
+fn read_demangled_map(nm: &Path, elf: &Path) -> Result<BTreeMap<u64, String>, String> {
+    let out = run_capture(nm, &["--demangle", elf_str(elf)?])?;
+    let mut map = BTreeMap::new();
+    for line in out.lines() {
+        let mut it = line.splitn(3, ' ');
+        let (Some(addr_str), Some(kind), Some(name)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if !matches!(kind, "T" | "t" | "W" | "w") {
+            continue;
+        }
+        if let Ok(addr) = u64::from_str_radix(addr_str.trim(), 16) {
+            // 保留首个定义（避免同一地址弱别名覆盖主名）。
+            map.entry(addr).or_insert_with(|| name.trim().to_string());
+        }
+    }
+    Ok(map)
+}
+
+fn llvm_bin_dir() -> Result<PathBuf, String> {
+    let host = host_triple()?;
+    let sysroot = rustc_output(&["--print", "sysroot"])?;
+    Ok(PathBuf::from(sysroot.trim())
+        .join("lib")
+        .join("rustlib")
+        .join(host.trim())
+        .join("bin"))
+}
+
+fn stack_elf_path() -> Result<PathBuf, String> {
+    let release_elf = elf_path()?;
+    let bin_name = release_elf
+        .file_name()
+        .ok_or_else(|| "invalid ELF filename".to_string())?;
+    let triple = release_elf
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .ok_or_else(|| "cannot infer target triple from ELF path".to_string())?;
+    Ok(Path::new(FW)
+        .join(STACK_TARGET_SUBDIR)
+        .join(triple)
+        .join("release")
+        .join(bin_name))
+}
+
+fn read_toolchain_channel() -> Result<String, String> {
+    let text = std::fs::read_to_string("rust-toolchain.toml")
+        .map_err(|e| format!("无法读取 rust-toolchain.toml: {e}"))?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("channel") {
+            if let Some((_, val)) = rest.split_once('=') {
+                return Ok(val.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    Err("rust-toolchain.toml 缺少 channel 字段".to_string())
+}
+
+fn elf_str(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()))
+}
+
+fn run_capture(program: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("无法运行 {}: {e}", program.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} failed ({}): {}",
+            program.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn load_baseline(path: &Path) -> Option<AuditBaseline> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut sha = None;
+    let mut bytes = None;
+    let mut insns = None;
+    let mut reach = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "elf_sha256" => sha = Some(v.trim().to_string()),
+            "isr_bytes" => bytes = v.trim().parse().ok(),
+            "isr_insns" => insns = v.trim().parse().ok(),
+            "reachable_fns" => reach = v.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    Some(AuditBaseline {
+        elf_sha256: sha?,
+        isr_bytes: bytes?,
+        isr_insns: insns?,
+        reachable_fns: reach?,
+    })
+}
+
+fn save_baseline_file(path: &Path, base: &AuditBaseline) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
+    }
+    let body = format!(
+        "elf_sha256={}\nisr_bytes={}\nisr_insns={}\nreachable_fns={}\n",
+        base.elf_sha256, base.isr_bytes, base.isr_insns, base.reachable_fns
+    );
+    std::fs::write(path, body).map_err(|e| format!("无法写入 {}: {e}", path.display()))
+}
+
+/// 纯标准库 FIPS 180-4 SHA-256（零外部依赖，保持 xtask Cargo.lock 最小化）。
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{
+        banned_symbol_reason, parse_objdump_functions, parse_stack_sizes, reachable_paths,
+        sha256_hex, worst_case_stack,
+    };
+
+    #[test]
+    fn sha256_matches_nist_abc_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn objdump_call_graph_tracks_direct_calls_and_catches_banned_symbols() {
+        let disasm = "\
+08000230 <TIM1_UP_TIM16>:
+ 8000230: b580         \tpush\t{r7, lr}
+ 8000232: f002 fc19    \tbl\t0x8002abc <helper_ok> @ imm = #0x2832
+ 8000236: d1fc         \tbne\t0x8000230 <TIM1_UP_TIM16+0x0>
+ 8000238: bd80         \tpop\t{r7, pc}
+
+08002abc <helper_ok>:
+ 8002abc: f003 f800    \tbl\t0x8006000 <_ZN4core3fmt5writeE>
+ 8002ac0: 4770         \tbx\tlr
+
+08006000 <_ZN4core3fmt5writeE>:
+ 8006000: 4770         \tbx\tlr
+";
+        let mut demangled = BTreeMap::new();
+        demangled.insert(0x08000230, "TIM1_UP_TIM16".to_string());
+        demangled.insert(0x08002abc, "helper_ok".to_string());
+        demangled.insert(0x08006000, "core::fmt::write".to_string());
+
+        let graph = parse_objdump_functions(disasm, &demangled);
+        assert_eq!(graph["TIM1_UP_TIM16"].insns, 4);
+        assert_eq!(graph["TIM1_UP_TIM16"].size_bytes, 10);
+        assert_eq!(graph["TIM1_UP_TIM16"].indirect_calls, 0);
+
+        let paths = reachable_paths(&graph, "TIM1_UP_TIM16");
+        assert_eq!(
+            paths["_ZN4core3fmt5writeE"],
+            vec!["TIM1_UP_TIM16", "helper_ok", "_ZN4core3fmt5writeE"]
+        );
+        assert_eq!(
+            banned_symbol_reason("_ZN4core3fmt5writeE", "core::fmt::write"),
+            Some("core::fmt")
+        );
+        assert_eq!(
+            banned_symbol_reason("__aeabi_fadd", "__aeabi_fadd"),
+            Some("soft-float __aeabi_")
+        );
+        assert_eq!(
+            banned_symbol_reason("__aeabi_memcpy4", "__aeabi_memcpy4"),
+            None
+        );
+    }
+
+    #[test]
+    fn stack_sizes_parser_and_worst_case_catches_overbudget_callee() {
+        let readobj = "\
+StackSizes [
+  Entry {
+    Functions: [TIM1_UP_TIM16]
+    Size: 0x68
+  }
+  Entry {
+    Functions: [take_sample]
+    Size: 0x18
+  }
+  Entry {
+    Functions: [gain_step]
+    Size: 0x1D8
+  }
+]
+";
+        let disasm = "\
+08000230 <TIM1_UP_TIM16>:
+ 8000230: f002 fc19    \tbl\t0x8002abc <take_sample>
+ 8000234: f004 fe91    \tbl\t0x800506c <gain_step>
+ 8000238: 4770         \tbx\tlr
+
+08002abc <take_sample>:
+ 8002abc: 4770         \tbx\tlr
+
+0800506c <gain_step>:
+ 800506c: 4770         \tbx\tlr
+";
+        let frames = parse_stack_sizes(readobj);
+        let graph = parse_objdump_functions(disasm, &BTreeMap::new());
+        let worst = worst_case_stack(&graph, &frames, "TIM1_UP_TIM16").expect("acyclic");
+        assert_eq!(worst.total_bytes, 104 + 472);
+        assert_eq!(worst.path, vec!["TIM1_UP_TIM16", "gain_step"]);
+    }
+}
