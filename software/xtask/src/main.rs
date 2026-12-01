@@ -3,12 +3,13 @@
 //! Every build / check / size / flash action lives here so CLion, VS Code and
 //! CI execute the same code path. No extra tools (just, make) are required.
 //!
-//! Commands: check build rel fmt fmt-check clippy test doc size flash rtt hil dac arch
-//!           audit stack hygiene tier help
+//! Commands: check build rel fmt fmt-check clippy test doc size flash rtt hil hil-bench
+//!           dac arch audit stack hygiene tier help
 
 mod checks;
 mod elf_audit;
 mod fs;
+mod hil_bench;
 mod hygiene;
 mod tier;
 
@@ -96,6 +97,8 @@ fn main() -> ExitCode {
         "rtt" => rtt(&rest),
         // 台架主入口：编译 + 烧录 + 从复位开始抓 RTT，同时落一份日志。
         "hil" => hil(&rest),
+        // 自动化实板 DWT 传感器：安全工况烧录 + 1 s 采数 + JSON 输出与硬约束判定。
+        "hil-bench" => hil_bench::run(&rest),
         "dac" => dac(&rest),
         // 架构不变量（docs/software-architecture.md §9）的唯一实现在 checks.rs。
         "arch" if rest.is_empty() => checks::run(),
@@ -181,6 +184,9 @@ usage: cargo xtask <command> [args]
               --dac-ramp runs HR-804 (needs the J_SYNC jumper; else reports no correlation)
               --calib-test writes a calibration record into the older bank-2 slot
               --enable-zero sets MOE with zero vector (no motor; current-limited)
+  hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>]
+              automated safe-mode HIL sensor: flash + 1 s RTT capture -> JSON
+              with DWT isr_last/isr_max/isr_overruns/calib_dropped; non-zero on fail
   dac <1|2> <code>
               hold DAC1 channel on the target (e.g. `dac 2 4095` for TP2)
   arch        architecture invariants, pure Rust (docs/software-
@@ -203,7 +209,7 @@ usage: cargo xtask <command> [args]
 }
 
 /// firmware 产物类命令（build / rel / run）；调用方自己带 `--locked`。
-fn cargo(args: &[&str]) -> Result<(), String> {
+pub(crate) fn cargo(args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(FW).args(args);
     run(&mut cmd)
@@ -473,7 +479,7 @@ fn configured_probe() -> Option<String> {
     (!probe.is_empty()).then(|| probe.to_string())
 }
 
-fn add_configured_probe(cmd: &mut Command) {
+pub(crate) fn add_configured_probe(cmd: &mut Command) {
     if let Some(probe) = configured_probe() {
         cmd.arg("--probe").arg(probe);
     }
@@ -611,7 +617,7 @@ fn is_ctrl_c(status: ExitStatus) -> bool {
 
 /// Reads the probe-rs chip name out of the firmware runner, so the chip name
 /// exists in exactly one place.
-fn chip_name() -> Result<String, String> {
+pub(crate) fn chip_name() -> Result<String, String> {
     let path = Path::new(FW).join(".cargo").join("config.toml");
     let src = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
