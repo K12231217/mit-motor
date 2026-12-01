@@ -34,8 +34,9 @@ use bsp::motor::service_clock;
 use bsp::motor::service_dwt::Dwt;
 use bsp::motor::service_timebase::{self, Timebase as ServiceTimebase};
 use bsp::motor::service_trace::{Trace, TracePins};
-use contracts::joint::config_budget::SYS_CLK_HZ;
+use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
 use contracts::motor::protocol_calib::{pick, CalibRecord};
+use contracts::motor::protocol_types::RawSample3;
 use embassy_stm32::pac::TIM1 as TIM1_REGS;
 use rtic::app;
 use rtic_monotonics::systick::prelude::*;
@@ -49,10 +50,113 @@ const TRACE_R_FULL_SCALE_AMPS: f32 = 0.5;
 /// 自检触发点：约 100 ms @20 kHz。
 const AUTO_TRIGGER_SAMPLES: u32 = 2_000;
 
+/// ISR 周期预算，单位 CPU cycles（25 µs × 170 MHz = 4250 cycles）。
+const ISR_BUDGET_CYCLES: u32 = ISR_BUDGET_US * (SYS_CLK_HZ / 1_000_000);
+
 static ADC_ERRORS: AtomicU32 = AtomicU32::new(0);
 static OVP_TRIPPED: AtomicU32 = AtomicU32::new(0);
-static ISR_CYCLES: AtomicU32 = AtomicU32::new(0);
+static ISR_CYCLES_LAST: AtomicU32 = AtomicU32::new(0);
+static ISR_CYCLES_MAX: AtomicU32 = AtomicU32::new(0);
+static ISR_OVERRUNS: AtomicU32 = AtomicU32::new(0);
 static ISR_COUNT: AtomicU32 = AtomicU32::new(0);
+static CALIB_STEPS: AtomicU32 = AtomicU32::new(0);
+
+/// 20 kHz ISR → 低优先级 `calib` 任务的单写者有界无锁队列深度（2 的幂，1 ms 最多 20 拍）。
+const CALIB_QUEUE_LEN: usize = 64;
+const _: () = assert!(CALIB_QUEUE_LEN.is_power_of_two());
+
+struct CalibSlotRaw {
+    w0: AtomicU32,
+    w1: AtomicU32,
+    w2: AtomicU32,
+    w3: AtomicU32,
+}
+
+impl CalibSlotRaw {
+    const fn new() -> Self {
+        Self {
+            w0: AtomicU32::new(0),
+            w1: AtomicU32::new(0),
+            w2: AtomicU32::new(0),
+            w3: AtomicU32::new(0),
+        }
+    }
+
+    fn write(&self, raw: RawSample3, window_ok: bool) {
+        self.w0.store(raw.tick, Ordering::Relaxed);
+        self.w1.store(raw.t_us, Ordering::Relaxed);
+        self.w2.store(
+            u32::from(raw.code[0]) | (u32::from(raw.code[1]) << 16),
+            Ordering::Relaxed,
+        );
+        self.w3.store(
+            u32::from(raw.code[2]) | (u32::from(window_ok) << 16),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn read(&self) -> (RawSample3, bool) {
+        let w2 = self.w2.load(Ordering::Relaxed);
+        let w3 = self.w3.load(Ordering::Relaxed);
+        (
+            RawSample3 {
+                tick: self.w0.load(Ordering::Relaxed),
+                t_us: self.w1.load(Ordering::Relaxed),
+                code: [w2 as u16, (w2 >> 16) as u16, w3 as u16],
+            },
+            (w3 >> 16) != 0,
+        )
+    }
+}
+
+/// 单写者（20 kHz `TIM1_UP_TIM16`）→ 单读者（`calib` @2）有界队列，满即丢并计数（PRE-04）。
+struct CalibQueue {
+    slots: [CalibSlotRaw; CALIB_QUEUE_LEN],
+    head: AtomicU32,
+    tail: AtomicU32,
+    dropped: AtomicU32,
+}
+
+impl CalibQueue {
+    const fn new() -> Self {
+        Self {
+            slots: [const { CalibSlotRaw::new() }; CALIB_QUEUE_LEN],
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            dropped: AtomicU32::new(0),
+        }
+    }
+
+    fn push(&self, raw: RawSample3, window_ok: bool) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= CALIB_QUEUE_LEN as u32 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let idx = (head as usize) & (CALIB_QUEUE_LEN - 1);
+        self.slots[idx].write(raw, window_ok);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    fn pop(&self) -> Option<(RawSample3, bool)> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let idx = (tail as usize) & (CALIB_QUEUE_LEN - 1);
+        let item = self.slots[idx].read();
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(item)
+    }
+
+    fn dropped(&self) -> u32 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+static CALIB_QUEUE: CalibQueue = CalibQueue::new();
 
 defmt::timestamp!("{=u32:us}", service_timebase::now_us());
 
@@ -64,11 +168,12 @@ pub mod pac {
 struct Current {
     pwm: Pwm,
     adc: Adc,
-    gate: GainGate,
+    zero_lsb: [f32; 3],
     trace: Trace,
     dwt: Dwt,
     samples: u32,
     post: u32,
+    max_cycles: u32,
     triggered: bool,
     released: bool,
 }
@@ -281,6 +386,7 @@ mod app {
     #[local]
     struct Local {
         current: Current,
+        gate: GainGate,
     }
 
     #[init]
@@ -693,20 +799,22 @@ mod app {
         let current = Current {
             pwm,
             adc,
-            gate,
+            zero_lsb: zero,
             trace,
             dwt,
             samples: 0,
             post: 0,
+            max_cycles: 0,
             triggered: false,
             released: false,
         };
 
+        calib::spawn().ok();
         monitor::spawn().ok();
-        (Shared {}, Local { current })
+        (Shared {}, Local { current, gate })
     }
 
-    /// 20 kHz hardware task. No defmt, no await, no lock.
+    /// 20 kHz hardware task. No defmt, no await, no lock, no GainGate regression.
     #[task(binds = TIM1_UP_TIM16, priority = 8, local = [current])]
     fn current(cx: current::Context) {
         TIM1_REGS.sr().modify(|w| w.set_uif(false));
@@ -726,8 +834,13 @@ mod app {
                 current.trace.freeze();
             }
 
-            let _ = current.gate.step(sample.raw, sample.window_ok);
-            if let Some(r_lsb) = current.gate.last_residual_lsb() {
+            // 原始采样经单写者有界队列投递给低优先级 `calib` 任务，不在 20 kHz ISR 内跑 GainGate。
+            CALIB_QUEUE.push(sample.raw, sample.window_ok);
+
+            if sample.window_ok {
+                let r_lsb = (f32::from(sample.raw.code[0]) - current.zero_lsb[0])
+                    + (f32::from(sample.raw.code[1]) - current.zero_lsb[1])
+                    + (f32::from(sample.raw.code[2]) - current.zero_lsb[2]);
                 let r_amps = r_lsb * AMPS_PER_LSB;
                 current.trace.set_residual_amps(r_amps);
 
@@ -769,7 +882,28 @@ mod app {
         }
 
         current.trace.sync_loop_low();
-        ISR_CYCLES.store(current.dwt.elapsed_cycles(t0), Ordering::Relaxed);
+        let elapsed = current.dwt.elapsed_cycles(t0);
+        ISR_CYCLES_LAST.store(elapsed, Ordering::Relaxed);
+        if elapsed > current.max_cycles {
+            current.max_cycles = elapsed;
+            ISR_CYCLES_MAX.store(elapsed, Ordering::Relaxed);
+        }
+        if elapsed > ISR_BUDGET_CYCLES {
+            ISR_OVERRUNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 低优先级校准任务：`GainGate` 唯一写者，定期排空 `CALIB_QUEUE`（绝不阻塞 20 kHz ISR）。
+    #[task(priority = 2, local = [gate])]
+    async fn calib(cx: calib::Context) {
+        let gate = cx.local.gate;
+        loop {
+            while let Some((raw, window_ok)) = CALIB_QUEUE.pop() {
+                let _ = gate.step(raw, window_ok);
+                CALIB_STEPS.fetch_add(1, Ordering::Relaxed);
+            }
+            Mono::delay(1.millis()).await;
+        }
     }
 
     /// Lowest-priority exporter; never runs in the 20 kHz path.
@@ -779,11 +913,16 @@ mod app {
 
         let s = trace::TRACE.summary();
         defmt::info!(
-            "current errors={=u32} isr_cycles={=u32} isr_count={=u32} ovp={=u32} recorder pre={=u32} post={=u32} len={=u32} total={=u32} trigger={} locked={} stride={=u32}",
+            "current errors={=u32} isr_last={=u32} isr_max={=u32} isr_overruns={=u32} isr_budget={=u32} isr_count={=u32} ovp={=u32} calib_steps={=u32} calib_dropped={=u32} recorder pre={=u32} post={=u32} len={=u32} total={=u32} trigger={} locked={} stride={=u32}",
             ADC_ERRORS.load(Ordering::Relaxed),
-            ISR_CYCLES.load(Ordering::Relaxed),
+            ISR_CYCLES_LAST.load(Ordering::Relaxed),
+            ISR_CYCLES_MAX.load(Ordering::Relaxed),
+            ISR_OVERRUNS.load(Ordering::Relaxed),
+            ISR_BUDGET_CYCLES,
             ISR_COUNT.load(Ordering::Relaxed),
             OVP_TRIPPED.load(Ordering::Relaxed),
+            CALIB_STEPS.load(Ordering::Relaxed),
+            CALIB_QUEUE.dropped(),
             s.pre,
             s.post,
             s.len,

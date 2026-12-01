@@ -130,6 +130,19 @@ HIL: PASS 2026-11-28 标定档案读取与 A/B 选择（`--calib-test`）
 - 连续 4 次复位：seq 4→5→6 递增，每次写另一槽并回读通过；两槽都有效时按 seq 选新。
 - `cargo xtask hil`（不带 `--calib-test`）只读不写。
 
+HIL: PASS 2026-12-01 DWT `LAST`/`MAX`/`OVERRUNS` 基线对账 + P0 `GainGate` 移出 20 kHz ISR（无电机，J-Link `1366:0105:000602712682`，STM32G474RBT3）
+
+- **改动前基线（`GainGate::step` 在 20 kHz ISR 内，仅加 DWT `LAST`/`MAX`/`OVERRUNS`）**：
+  - `cargo xtask stack`：**FAIL**（最坏累计栈深 `600 B > 256 B`：`TIM1_UP_TIM16` 104 B → `GainGate::step` 472 B → `GainAccum::pred_pp` 24 B）；`audit` 可达 13 符号。
+  - MOE=0（ELF sha256 `45077c766ec995f7`）：`errors=0 isr_last=1431 isr_max=1431 isr_overruns=0 isr_budget=4250 isr_count=20013`（8.42 µs）。
+  - MOE=1 `--enable-zero`（ELF sha256 `47ad4704643dfe37`）：`errors=0 isr_last=2276 isr_max=3469 isr_overruns=0 isr_budget=4250 isr_count=20013`（`LAST` 13.39 µs / `MAX` **20.41 µs**，说明此前 11.5 µs vs 1789 cycles 差异源于仅采样单拍 `LAST` 且不含 200 拍 `commit_group` 尖峰与双注入 rank ADC2 采样）。
+- **改动后 P0（`GainGate` 移入 `calib` @2，20 kHz ISR 经 64 槽 SPSC `CALIB_QUEUE` 投递）**：
+  - `cargo xtask audit`：**PASS**（ELF sha256 `43566d2e135e7ade`，`TIM1_UP_TIM16` 可达符号 `13 → 3`，零 `core::fmt`/`defmt`/`__rust_alloc`/软浮点 `__aeabi_`/panic）。
+  - `cargo xtask stack`：**PASS**（ELF sha256 `2b79dfd39b1caa55`，最坏累计栈深 `600 B → 88 B <= 256 B`：`TIM1_UP_TIM16` 64 B + `Adc::take_sample` 24 B）。
+  - MOE=0（ELF sha256 `43566d2e135e7ade`）：`errors=0 isr_last=951 isr_max=1424 isr_overruns=0 isr_budget=4250 isr_count=20013 calib_steps=19993 calib_dropped=0`。
+  - MOE=1 `--enable-zero`（ELF sha256 `96962e08870c3069`）：`errors=0 isr_last=1704 isr_max=1830 isr_overruns=0 isr_budget=4250 isr_count=20013 calib_steps=19997 calib_dropped=0 recorder pre=512 post=1536 len=2048 total=3536 trigger=true locked=true stride=1`（`isr_max` 从 3469 降至 **1830 cycles = 10.76 µs**，降幅 **47.2%**，含 FPU 惰性压栈）。
+- 未测：装磁铁/接电机真实激励下的 `commit_group` 完整矩阵求逆与长期队列峰值、六路门极/死区物理波形。
+
 ## 4. 待裁决（人）
 
 - nSLEEP 唤醒时间缺 MP6540HA 手册确认（现实现：`wake` ≤100 ms 轮询 nFAULT，`enable` 另等 1 ms；多次 HIL 未见抖动）。
