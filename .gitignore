@@ -8,6 +8,8 @@
 !.scratch/handoff.md
 !.idea/runConfigurations/
 !.idea/debug-profiles.json
+.vscode/
+
 
 # xtask is its own workspace, so it has its own build dir.
 /software/xtask/target/

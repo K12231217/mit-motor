@@ -1,0 +1,27 @@
+{
+  "mit-motor-zone-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/guardrails_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "mit-motor-stop-verification-gate": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python hooks/guardrails_hook.py",
+        "timeout": 90
+      }
+    ]
+  }
+}
