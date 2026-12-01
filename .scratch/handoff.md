@@ -151,6 +151,30 @@ HIL: PASS 2026-12-01 `cargo xtask hil-bench` 自动化 DWT JSON 传感器（无�
 - 同 ELF 静态对账：`audit` 可达 3 符号、无 `core::fmt`/`defmt`/`__rust_alloc`/`__aeabi_`；`stack` 最坏 88 B（≤256 B）；`size` `.text=30244 B`、镜像 33648 B。
 - 边界：`foc-fast-core::FastLoop` 尚未接入 firmware ISR；本轮 HIL 只证明现有 20 kHz 路径无回归，快环 300k f64 Oracle 仍是 host 证据（`cargo test -p foc-fast-core`：38 passed）。
 
+HIL: PASS 2026-12-01 TP2/PB7 冻结诊断（`hil-bench`，无电机，J-Link `1366:0105:000602712682`）
+
+- monitor 新增字段：`win/trig_att/trig_ok/frz/unfrz/frz_tick/unfrz_tick/frz_span_us/frz_dac2/frz_pb7/unfrz_dac2/unfrz_pb7`；DAC2 读 `DOR`、PB7 读 `ODR`，只在冻结/解冻各回读一次。
+- safe-off（ELF `f79c21b239acebc5`）：`win=0 trig_att=0 trig_ok=0 frz=0 unfrz=0` ⇒ MOE=0 时低边窗口判据不满足，TP2/PB7 从不翻转（与万用表观测一致）。
+- `--enable-zero`（ELF `082956a4d1d850ff`）：`win=20013 trig_att=1 trig_ok=1 frz=1 unfrz=1 frz_tick=2032 unfrz_tick=3567 frz_span_us=76750 frz_dac2=4095 frz_pb7=1 unfrz_dac2=0 unfrz_pb7=0` ⇒ DAC1_OUT2 `DOR` 4095→0、PB7 `ODR` 1→0，冻结窗 76.75 ms。
+- 结论：TP2 跳变存在且只在 MOE=1 时出现；76.8 ms 脉冲用万用表/自动触发容易错过，物理抓取用 `--enable-zero` + TP2 上升沿单次触发，或 `--boot-freeze` 的 1 s 保持。
+- 复位“假死”根因：probe-rs 退出后留下 `DEMCR.VC_CORERESET=1`（实测 `0x01000401`），手动复位把核停在 Reset。`hil`/`hil-bench` 现在给 probe-rs 传 `--no-catch-reset`，从源头不再设置该位；实测跑完 `DEMCR=0x01000400`、`DHCSR C_HALT=0`，复位键可用。`cargo xtask recover [--no-reset]` 仅用于旧会话/其他工具留下的位。
+- `hil` 改为“等 1 s 汇总行 → 再采 `--secs`（默认 2 s）→ 自动退出”，不再需要 Ctrl-C；避免固定从 spawn 计时把 probe-rs 杀在烧录中途（会留下半截镜像/停核）。
+- 静态对账：`audit` 可达 5 符号（新增 `Trace::dac_codes`/`freeze_level`），无禁止符号；`stack` 96 B ≤256 B；镜像 34,096 B（52.0%）。
+
+HIL: PASS 2026-12-01 物理 TP1/TP2/PB6/PB7 波形（人测示波器，`hil --enable-zero`，无电机）
+
+- PB6 高电平 **9.65 µs**（170 MHz 下 ≈1640 cycles，落在同轮 DWT `isr_last=1411`/`isr_max=1792` 之间，预算 25 µs）。
+- TP1 = **1.25 V**（0 A 标称 `2048/4095 × 2.5 V = 1.250 V`）。
+- PB7 与 TP2 上升沿相差 **≈1 µs**：PB7 先到；TP2 是 DAC 模拟输出，DS Table 74 满量程建立时间 max 1.7 µs。冻结计时以 PB7 为准。
+- 注意：safe-off（MOE=0）没有冻结事件，TP2 恒 0 V，属正常；静态验证用 `cargo xtask dac 2 4095`（`DOR2` 回读 `0x0FFF` → 2.49 V），动态用 `--enable-zero` 或 `--boot-freeze`（1 s 高）。
+
+HIL: PASS 2026-12-01 DAC HFSEL 修正（RM0440 Rev 9 Table 191，`hil-bench` safe-off，无电机）
+
+- 根因：embassy-stm32 0.1.0 的双通道 `Dac::new` 不调用 `set_hfsel`（单通道构造才会），PCLK1=170 MHz 时 `DAC_MCR.HFSEL` 仍为 `0b00`。
+- 修正：`Trace::init` 在双通道构造后按 `SYS_CLK_HZ` 写 `HFSEL=0b10`；实测 `MCR(0x5000083C)=0x00008000`，`hil-bench` safe-off pass（ELF `63a1655ba3415271`）。
+- 人测 A/B：`HFSEL=0b10` 与 `0b00` 两种设置下 `dac 2 4095` 的 TP2 均为 **2.49 V** ⇒ HFSEL 只约束 DOR 更新率，不影响模拟输出；`--boot-freeze` 下 TP2/PB7 两路 **1 s** 脉冲均已在示波器抓到。
+- 边界：HFSEL 只约束 DOR 更新率（≤7 AHB cycles），不改变模拟建立时间；TP2 沿是否变化仍待人复测。
+
 ## 4. 待裁决（人）
 
 - nSLEEP 唤醒时间缺 MP6540HA 手册确认（现实现：`wake` ≤100 ms 轮询 nFAULT，`enable` 另等 1 ms；多次 HIL 未见抖动）。

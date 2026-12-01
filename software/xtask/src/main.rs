@@ -15,7 +15,9 @@ mod tier;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub(crate) const FW: &str = "software/firmware";
 
@@ -93,12 +95,14 @@ fn main() -> ExitCode {
         }),
         "size" => size(),
         // `probe-rs run` comes from software/firmware/.cargo/config.toml (single source).
-        "flash" => cargo(&["run", "--release", "--locked"]),
+        "flash" => flash(),
         "rtt" => rtt(&rest),
         // 台架主入口：编译 + 烧录 + 从复位开始抓 RTT，同时落一份日志。
         "hil" => hil(&rest),
         // 自动化实板 DWT 传感器：安全工况烧录 + 1 s 采数 + JSON 输出与硬约束判定。
         "hil-bench" => hil_bench::run(&rest),
+        // probe-rs 退出后清 DEMCR.VC_CORERESET，恢复手动复位。
+        "recover" => recover(&rest),
         "dac" => dac(&rest),
         // 架构不变量（docs/software-architecture.md §9）的唯一实现在 checks.rs。
         "arch" if rest.is_empty() => checks::run(),
@@ -174,10 +178,14 @@ usage: cargo xtask <command> [args]
   doc         cargo doc --locked --no-deps    (all four workspaces, -D warnings)
   size        build --release --locked, then print ELF sections and flash image
               against the FLASH length in software/firmware/memory.x
-  flash       cargo run --release --locked (probe-rs runner from .cargo/config.toml)
-  rtt         probe-rs attach --chip <chip from .cargo/config.toml> [args]
+  flash       cargo build --release + probe-rs run (--no-catch-reset: reset stays live)
+  rtt         probe-rs attach --chip <chip> (--no-catch-reset) [args]
   hil [--boot-freeze] [--enable-zero] [--encoder-fsm] [--safety]
-              build + flash + RTT from reset; log to .scratch/hil/run.log
+              [--dac-ramp] [--calib-test] [--secs <N>]
+              build + flash, wait for the 1 s boot summary, capture N more
+              seconds (default 2), then exit; log to .scratch/hil/run.log.
+              Runs probe-rs with --no-catch-reset so the board's reset button
+              keeps working after/between runs.
               --boot-freeze holds TP2/PB7 high for 1 s at reset for probe capture
               --encoder-fsm drives EncoderMonitor with live + synthetic valid frames
               --safety logs the safe-off snapshot and marks nSLEEP->nFAULT on PB6
@@ -187,6 +195,9 @@ usage: cargo xtask <command> [args]
   hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>]
               automated safe-mode HIL sensor: flash + 1 s RTT capture -> JSON
               with DWT isr_last/isr_max/isr_overruns/calib_dropped; non-zero on fail
+  recover [--no-reset]
+              clear DEMCR.VC_CORERESET left behind by probe-rs, then reset; use
+              this after killing `cargo xtask hil` so the reset button works again
   dac <1|2> <code>
               hold DAC1 channel on the target (e.g. `dac 2 4095` for TP2)
   arch        architecture invariants, pure Rust (docs/software-
@@ -453,6 +464,20 @@ fn flash_len() -> Result<u64, String> {
     Err("no FLASH ... LENGTH = <n>K line in software/firmware/memory.x".to_string())
 }
 
+fn flash() -> Result<(), String> {
+    cargo(&["build", "--release", "--locked"])?;
+    let chip = chip_name()?;
+    let elf = elf_path()?;
+    let mut cmd = Command::new("probe-rs");
+    cmd.current_dir(FW)
+        .arg("run")
+        .arg("--no-catch-reset")
+        .args(["--chip", &chip])
+        .arg(&elf);
+    add_configured_probe(&mut cmd);
+    run_attached(&mut cmd)
+}
+
 fn rtt(rest: &[String]) -> Result<(), String> {
     cargo(&["build", "--release", "--locked"])?;
     let chip = chip_name()?;
@@ -460,7 +485,10 @@ fn rtt(rest: &[String]) -> Result<(), String> {
     // resolved from the firmware dir, same as the `flash` runner.
     let elf = elf_path()?;
     let mut cmd = Command::new("probe-rs");
-    cmd.current_dir(FW).arg("attach").args(["--chip", &chip]);
+    cmd.current_dir(FW)
+        .arg("attach")
+        .arg("--no-catch-reset")
+        .args(["--chip", &chip]);
     add_configured_probe(&mut cmd);
     cmd.arg(&elf).args(rest);
     run_attached(&mut cmd)
@@ -483,6 +511,115 @@ pub(crate) fn add_configured_probe(cmd: &mut Command) {
     if let Some(probe) = configured_probe() {
         cmd.arg("--probe").arg(probe);
     }
+}
+
+/// `DEMCR`：bit0 = `VC_CORERESET`，probe-rs 运行后会被留在核里。
+const DEMCR: u32 = 0xE000_EDFC;
+/// `DHCSR`：bit1 = `C_HALT`，bit25 = `S_RESET_ST`。
+const DHCSR: u32 = 0xE000_EDF0;
+
+/// 清掉 probe-rs 留下的 `DEMCR.VC_CORERESET`；返回是否真的改了寄存器。
+///
+/// 该位为 1 时，手动按复位会把核停在 Reset（NRST 已释放、PC 不进固件），
+/// 现象是“板子像死了”。断电或清位后恢复。`hil`/`hil-bench` 已用
+/// `--no-catch-reset` 从源头避免；此函数供旧会话或 `recover` 兜底。
+pub(crate) fn clear_reset_vector_catch(chip: &str) -> Result<bool, String> {
+    let demcr = probe_read_u32(chip, DEMCR)?;
+    if demcr & 1 == 0 {
+        return Ok(false);
+    }
+    probe_write_u32(chip, DEMCR, demcr & !1)?;
+    Ok(true)
+}
+
+fn probe_read_u32(chip: &str, address: u32) -> Result<u32, String> {
+    let mut cmd = Command::new("probe-rs");
+    cmd.args([
+        "read",
+        "b32",
+        &format!("0x{address:08x}"),
+        "1",
+        "--chip",
+        chip,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    add_configured_probe(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("probe-rs read 启动失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "probe-rs read 0x{address:08x} 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let token = text
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("probe-rs read 0x{address:08x} 无输出"))?;
+    u32::from_str_radix(token.trim_start_matches("0x"), 16)
+        .map_err(|e| format!("无法解析 probe-rs 输出 `{token}`: {e}"))
+}
+
+fn probe_write_u32(chip: &str, address: u32, value: u32) -> Result<(), String> {
+    let mut cmd = Command::new("probe-rs");
+    cmd.args([
+        "write",
+        "b32",
+        &format!("0x{address:08x}"),
+        &format!("0x{value:08x}"),
+        "--chip",
+        chip,
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    add_configured_probe(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("probe-rs write 启动失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "probe-rs write 0x{address:08x} 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// `recover [--no-reset]`：清 `DEMCR.VC_CORERESET`，默认再 reset 一次并回读 DHCSR。
+///
+/// 用途：`cargo xtask hil` 被 Ctrl-C 或 `hil-bench` 杀掉 probe-rs 之后，
+/// 手动复位键会失效；先跑这个，再按复位就正常。
+fn recover(args: &[String]) -> Result<(), String> {
+    let mut reset = true;
+    for arg in args {
+        match arg.as_str() {
+            "--no-reset" => reset = false,
+            _ => return Err("usage: cargo xtask recover [--no-reset]".to_string()),
+        }
+    }
+    let chip = chip_name()?;
+    let cleared = clear_reset_vector_catch(&chip)?;
+    println!(
+        "recover: DEMCR.VC_CORERESET {}",
+        if cleared { "cleared" } else { "already clear" }
+    );
+    if reset {
+        let mut cmd = Command::new("probe-rs");
+        cmd.args(["reset", "--chip", &chip]).stdout(Stdio::null());
+        add_configured_probe(&mut cmd);
+        run(&mut cmd)?;
+        println!("recover: target reset released");
+    }
+    let dhcsr = probe_read_u32(&chip, DHCSR)?;
+    println!(
+        "recover: DHCSR=0x{dhcsr:08x} C_HALT={} S_RESET_ST={}",
+        (dhcsr >> 1) & 1,
+        (dhcsr >> 25) & 1
+    );
+    Ok(())
 }
 
 /// Hold a DAC1 channel for bench measurement; no firmware rebuild/reset.
@@ -526,21 +663,33 @@ fn hil(args: &[String]) -> Result<(), String> {
     let mut safety = false;
     let mut dac_ramp = false;
     let mut calib = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut secs = 2u64;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
             "--boot-freeze" => boot_freeze = true,
             "--enable-zero" => enable_zero = true,
             "--encoder-fsm" => encoder_fsm = true,
             "--safety" => safety = true,
             "--dac-ramp" => dac_ramp = true,
             "--calib-test" => calib = true,
-            _ => {
-                return Err(
-                    "usage: cargo xtask hil [--boot-freeze] [--enable-zero] [--encoder-fsm] [--safety] [--dac-ramp] [--calib-test]"
-                        .to_string(),
-                )
+            "--secs" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--secs needs a value (1..60)".to_string());
+                };
+                secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --secs: `{val}`"))?
+                    .clamp(1, 60);
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "usage: cargo xtask hil [--boot-freeze] [--enable-zero] [--encoder-fsm] [--safety] [--dac-ramp] [--calib-test] [--secs <N>] (got `{other}`)"
+                ))
             }
         }
+        i += 1;
     }
     println!("HIL bench card (fixed test points, docs/instrumentation.md):");
     println!("  CH1 PA4/TP1  DAC1_OUT1 residual     0 A = 1.25 V (VREF+ = 2.5 V)");
@@ -548,6 +697,9 @@ fn hil(args: &[String]) -> Result<(), String> {
     println!("  CH3 PB6      TP_SYNC_LOOP           20 kHz ISR envelope");
     println!("  CH4 PB7      TP_SYNC_FREEZE         frozen window");
     println!("  trigger: CH2 rising, single; start 10 ms/div, then 20 us/div for PWM");
+    println!(
+        "  capture: waits for the 1 s summary, then --secs more (default 2); reset stays live"
+    );
     println!();
 
     let mut features = Vec::new();
@@ -589,13 +741,86 @@ fn hil(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(&log_dir)
         .map_err(|e| format!("cannot create {}: {e}", log_dir.display()))?;
     let log = log_dir.join("run.log");
+    // probe-rs 的 `--target-output-file` 是追加写；不清空会把上一次启动的日志混进来。
+    let _ = std::fs::remove_file(&log);
     println!("RTT log: {}", log.display());
 
     let mut cmd = Command::new("probe-rs");
-    cmd.current_dir(FW).arg("run").args(["--chip", &chip]);
+    cmd.current_dir(FW)
+        .arg("run")
+        // 关键：不设 DEMCR.VC_CORERESET，之后随时按复位都能正常启动。
+        .arg("--no-catch-reset")
+        .args(["--chip", &chip]);
     add_configured_probe(&mut cmd);
-    cmd.arg("--target-output-file").arg(&log).arg(&elf);
-    run_attached(&mut cmd)
+    cmd.arg("--target-output-file")
+        .arg(&log)
+        .arg(&elf)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 probe-rs（检查探针连接与 PATH）: {e}"))?;
+    // 先等固件跑到 1 s 汇总行（此时烧录早已完成），再多采 `secs` 秒；
+    // 固定从 spawn 计时会在烧录中途杀掉 probe-rs，留下半截镜像/停核。
+    let start = Instant::now();
+    let mut early: Option<ExitStatus> = None;
+    let mut saw_summary = false;
+    while start.elapsed() < Duration::from_secs(25) {
+        if let Ok(Some(status)) = child.try_wait() {
+            early = Some(status);
+            break;
+        }
+        if std::fs::read_to_string(&log)
+            .map(|text| text.contains("current errors="))
+            .unwrap_or(false)
+        {
+            saw_summary = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    if saw_summary {
+        thread::sleep(Duration::from_secs(secs));
+    }
+    if early.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    println!(
+        "hil: {} -> {}",
+        if saw_summary {
+            format!("summary seen, +{secs}s capture")
+        } else {
+            "no summary".to_string()
+        },
+        log.display()
+    );
+    if let Ok(text) = std::fs::read_to_string(&log) {
+        let mut shown = 0usize;
+        for line in text.lines().filter(|l| {
+            l.contains("current errors=")
+                || l.contains("adc0 ")
+                || l.contains("=ok")
+                || l.contains("pass")
+                || l.contains("fail")
+                || l.contains("calib ")
+                || l.contains("fault")
+        }) {
+            println!("{line}");
+            shown += 1;
+            if shown >= 20 {
+                break;
+            }
+        }
+    }
+    match early {
+        Some(status) if !status.success() => Err(format!("probe-rs run exited early ({status})")),
+        _ if !saw_summary => Err(format!(
+            "25 s 内未收到 `current errors=` 汇总行（日志：{}）",
+            log.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// RTT 会话以 Ctrl+C 结束；Windows 返回 `STATUS_CONTROL_C_EXIT`，Unix 返回 130。

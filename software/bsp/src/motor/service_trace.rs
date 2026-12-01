@@ -11,10 +11,23 @@
 //! 所有写操作都是 `GPIO->BSRR` / `DAC->DHR12R`，无锁、无分配、无日志；可在 20 kHz
 //! ISR 里调用（PRE-02）。DAC 的 `set` 不做 `critical_section`。
 
+use contracts::joint::config_budget::SYS_CLK_HZ;
 use embassy_stm32::dac::{Dac, DacCh1, DacCh2, Value};
 use embassy_stm32::dma::NoDma;
 use embassy_stm32::gpio::{Level, Output, Speed};
+use embassy_stm32::pac;
 use embassy_stm32::peripherals::{DAC1, PA4, PA5, PB6, PB7};
+
+/// `DAC_MCR.HFSEL`：PCLK1 = SYS_CLK（APB1 DIV1）。
+///
+/// RM0440 Rev 9 Table 191：AHB ≥ 160 MHz 必须 `0b10`，≥ 80 MHz 用 `0b01`。
+const DAC_HFSEL: u8 = if SYS_CLK_HZ >= 160_000_000 {
+    0b10
+} else if SYS_CLK_HZ >= 80_000_000 {
+    0b01
+} else {
+    0b00
+};
 
 /// 12 bit DAC 中点码（0 A）。
 const DAC_MID_CODE: u16 = 0x0800;
@@ -51,6 +64,9 @@ impl Trace {
     pub fn init(pins: TracePins, residual_full_scale_amps: f32) -> Self {
         let dac: Dac<'static, DAC1> =
             Dac::new(pins.dac, NoDma, NoDma, pins.dac_out1, pins.dac_out2);
+        // embassy-stm32 0.1.0 的双通道 `Dac::new` 不调用 `set_hfsel`（单通道构造才会），
+        // 这里按 RM0440 Table 191 显式补齐；否则 170 MHz 下 DOR 更新时序不受保证。
+        pac::DAC1.mcr().modify(|w| w.set_hfsel(DAC_HFSEL));
         let (mut residual, mut freeze_flag) = dac.split();
         // `Dac::new` 只开 RCC 引用计数；两个通道必须显式使能。
         residual.enable();
@@ -109,6 +125,11 @@ impl Trace {
     /// DAC 输出数据寄存器回读，供 HIL 证明写入生效。
     pub fn dac_codes(&self) -> (u16, u16) {
         (self.residual.read(), self.freeze_flag.read())
+    }
+
+    /// `TP_SYNC_FREEZE`（PB7）的输出锁存电平回读，证明 GPIO 已按冻结状态切换。
+    pub fn freeze_level(&self) -> bool {
+        self.sync_freeze.is_set_high()
     }
 }
 

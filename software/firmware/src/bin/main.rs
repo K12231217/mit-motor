@@ -34,7 +34,7 @@ use bsp::motor::service_clock;
 use bsp::motor::service_dwt::Dwt;
 use bsp::motor::service_timebase::{self, Timebase as ServiceTimebase};
 use bsp::motor::service_trace::{Trace, TracePins};
-use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
+use contracts::joint::config_budget::{CURRENT_LOOP_HZ, ISR_BUDGET_US, SYS_CLK_HZ};
 use contracts::motor::protocol_calib::{pick, CalibRecord};
 use contracts::motor::protocol_types::RawSample3;
 use embassy_stm32::pac::TIM1 as TIM1_REGS;
@@ -50,6 +50,9 @@ const TRACE_R_FULL_SCALE_AMPS: f32 = 0.5;
 /// 自检触发点：约 100 ms @20 kHz。
 const AUTO_TRIGGER_SAMPLES: u32 = 2_000;
 
+/// 20 kHz 采样的拍间隔，微秒（`RawSample3::tick` 是拍号，不是时间戳）。
+const SAMPLE_PERIOD_US: u32 = 1_000_000 / CURRENT_LOOP_HZ;
+
 /// ISR 周期预算，单位 CPU cycles（25 µs × 170 MHz = 4250 cycles）。
 const ISR_BUDGET_CYCLES: u32 = ISR_BUDGET_US * (SYS_CLK_HZ / 1_000_000);
 
@@ -60,6 +63,22 @@ static ISR_CYCLES_MAX: AtomicU32 = AtomicU32::new(0);
 static ISR_OVERRUNS: AtomicU32 = AtomicU32::new(0);
 static ISR_COUNT: AtomicU32 = AtomicU32::new(0);
 static CALIB_STEPS: AtomicU32 = AtomicU32::new(0);
+
+/// 冻结/解冻诊断：20 kHz ISR 单写，monitor 只读（ADR-16 诊断通道）。
+///
+/// 用来回答“TP2/PB7 到底有没有动”：窗口有效样本数、触发尝试/成功数、
+/// 冻结/解冻次数，以及两个方向上 DAC1_OUT2 `DOR` 与 PB7 `ODR` 的回读快照。
+static TRACE_WINDOW_SAMPLES: AtomicU32 = AtomicU32::new(0);
+static TRACE_TRIGGER_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static TRACE_TRIGGER_OK: AtomicU32 = AtomicU32::new(0);
+static TRACE_FREEZE_COUNT: AtomicU32 = AtomicU32::new(0);
+static TRACE_UNFREEZE_COUNT: AtomicU32 = AtomicU32::new(0);
+static TRACE_FREEZE_TICK: AtomicU32 = AtomicU32::new(0);
+static TRACE_UNFREEZE_TICK: AtomicU32 = AtomicU32::new(0);
+static TRACE_FREEZE_DAC2_DOR: AtomicU32 = AtomicU32::new(0);
+static TRACE_FREEZE_PB7_ODR: AtomicU32 = AtomicU32::new(0);
+static TRACE_UNFREEZE_DAC2_DOR: AtomicU32 = AtomicU32::new(0);
+static TRACE_UNFREEZE_PB7_ODR: AtomicU32 = AtomicU32::new(0);
 
 /// 20 kHz ISR → 低优先级 `calib` 任务的单写者有界无锁队列深度（2 的幂，1 ms 最多 20 拍）。
 const CALIB_QUEUE_LEN: usize = 64;
@@ -860,13 +879,21 @@ mod app {
                 });
 
                 current.samples = current.samples.wrapping_add(1);
+                TRACE_WINDOW_SAMPLES.store(current.samples, Ordering::Relaxed);
 
-                if !current.triggered
-                    && current.samples >= AUTO_TRIGGER_SAMPLES
-                    && trace::TRACE.trigger()
-                {
-                    current.trace.freeze();
-                    current.triggered = true;
+                if !current.triggered && current.samples >= AUTO_TRIGGER_SAMPLES {
+                    TRACE_TRIGGER_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                    if trace::TRACE.trigger() {
+                        TRACE_TRIGGER_OK.fetch_add(1, Ordering::Relaxed);
+                        current.trace.freeze();
+                        current.triggered = true;
+                        TRACE_FREEZE_COUNT.fetch_add(1, Ordering::Relaxed);
+                        TRACE_FREEZE_TICK.store(sample.raw.tick, Ordering::Relaxed);
+                        let (_, dac2) = current.trace.dac_codes();
+                        TRACE_FREEZE_DAC2_DOR.store(u32::from(dac2), Ordering::Relaxed);
+                        TRACE_FREEZE_PB7_ODR
+                            .store(current.trace.freeze_level() as u32, Ordering::Relaxed);
+                    }
                 }
 
                 if current.triggered && !current.released {
@@ -874,6 +901,12 @@ mod app {
                     if current.post >= trace::POST_FRAMES as u32 {
                         current.trace.unfreeze();
                         current.released = true;
+                        TRACE_UNFREEZE_COUNT.fetch_add(1, Ordering::Relaxed);
+                        TRACE_UNFREEZE_TICK.store(sample.raw.tick, Ordering::Relaxed);
+                        let (_, dac2) = current.trace.dac_codes();
+                        TRACE_UNFREEZE_DAC2_DOR.store(u32::from(dac2), Ordering::Relaxed);
+                        TRACE_UNFREEZE_PB7_ODR
+                            .store(current.trace.freeze_level() as u32, Ordering::Relaxed);
                     }
                 }
             }
@@ -912,8 +945,15 @@ mod app {
         Mono::delay(1_000.millis()).await;
 
         let s = trace::TRACE.summary();
+        let freeze_tick = TRACE_FREEZE_TICK.load(Ordering::Relaxed);
+        let unfreeze_tick = TRACE_UNFREEZE_TICK.load(Ordering::Relaxed);
+        let freeze_span_us = if TRACE_UNFREEZE_COUNT.load(Ordering::Relaxed) > 0 {
+            unfreeze_tick.wrapping_sub(freeze_tick) * SAMPLE_PERIOD_US
+        } else {
+            0
+        };
         defmt::info!(
-            "current errors={=u32} isr_last={=u32} isr_max={=u32} isr_overruns={=u32} isr_budget={=u32} isr_count={=u32} ovp={=u32} calib_steps={=u32} calib_dropped={=u32} recorder pre={=u32} post={=u32} len={=u32} total={=u32} trigger={} locked={} stride={=u32}",
+            "current errors={=u32} isr_last={=u32} isr_max={=u32} isr_overruns={=u32} isr_budget={=u32} isr_count={=u32} ovp={=u32} calib_steps={=u32} calib_dropped={=u32} recorder pre={=u32} post={=u32} len={=u32} total={=u32} trigger={} locked={} stride={=u32} win={=u32} trig_att={=u32} trig_ok={=u32} frz={=u32} unfrz={=u32} frz_tick={=u32} unfrz_tick={=u32} frz_span_us={=u32} frz_dac2={=u32} frz_pb7={=u32} unfrz_dac2={=u32} unfrz_pb7={=u32}",
             ADC_ERRORS.load(Ordering::Relaxed),
             ISR_CYCLES_LAST.load(Ordering::Relaxed),
             ISR_CYCLES_MAX.load(Ordering::Relaxed),
@@ -929,7 +969,19 @@ mod app {
             s.total,
             s.triggered,
             s.locked,
-            s.stride
+            s.stride,
+            TRACE_WINDOW_SAMPLES.load(Ordering::Relaxed),
+            TRACE_TRIGGER_ATTEMPTS.load(Ordering::Relaxed),
+            TRACE_TRIGGER_OK.load(Ordering::Relaxed),
+            TRACE_FREEZE_COUNT.load(Ordering::Relaxed),
+            TRACE_UNFREEZE_COUNT.load(Ordering::Relaxed),
+            freeze_tick,
+            unfreeze_tick,
+            freeze_span_us,
+            TRACE_FREEZE_DAC2_DOR.load(Ordering::Relaxed),
+            TRACE_FREEZE_PB7_ODR.load(Ordering::Relaxed),
+            TRACE_UNFREEZE_DAC2_DOR.load(Ordering::Relaxed),
+            TRACE_UNFREEZE_PB7_ODR.load(Ordering::Relaxed)
         );
         trace::TRACE.dump(8);
     }

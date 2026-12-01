@@ -100,7 +100,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     // 2. 启动 probe-rs run 烧录并从复位抓 RTT，检测到汇总行后立即优雅终止。
     let mut cmd = Command::new("probe-rs");
-    cmd.current_dir(FW).arg("run").args(["--chip", &chip]);
+    cmd.current_dir(FW)
+        .arg("run")
+        .arg("--no-catch-reset")
+        .args(["--chip", &chip]);
     add_configured_probe(&mut cmd);
     cmd.arg("--target-output-file")
         .arg(&log_path)
