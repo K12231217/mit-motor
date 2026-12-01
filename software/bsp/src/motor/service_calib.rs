@@ -195,7 +195,7 @@ fn program(
     });
 
     let mut addr = address;
-    for chunk in raw.chunks_exact(8) {
+    for chunk in raw.as_chunks::<8>().0 {
         let mut lo = [0u8; 4];
         let mut hi = [0u8; 4];
         lo.copy_from_slice(&chunk[..4]);

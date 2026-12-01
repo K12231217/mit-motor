@@ -143,6 +143,14 @@ HIL: PASS 2026-12-01 DWT `LAST`/`MAX`/`OVERRUNS` 基线对账 + P0 `GainGate` �
   - MOE=1 `--enable-zero`（ELF sha256 `96962e08870c3069`）：`errors=0 isr_last=1704 isr_max=1830 isr_overruns=0 isr_budget=4250 isr_count=20013 calib_steps=19997 calib_dropped=0 recorder pre=512 post=1536 len=2048 total=3536 trigger=true locked=true stride=1`（`isr_max` 从 3469 降至 **1830 cycles = 10.76 µs**，降幅 **47.2%**，含 FPU 惰性压栈）。
 - 未测：装磁铁/接电机真实激励下的 `commit_group` 完整矩阵求逆与长期队列峰值、六路门极/死区物理波形。
 
+HIL: PASS 2026-12-01 `cargo xtask hil-bench` 自动化 DWT JSON 传感器（无电机，J-Link `1366:0105:000602712682`，STM32G474RBT3）
+
+- `hil-bench`（safe-off，ELF sha256 `402232a8e2f8b3e6`）：`pass=true`、`adc_errors=0`、`isr_last=1315`、`isr_max=1316`、`isr_overruns=0`、`isr_budget=4250`、`isr_count=20013`、`calib_steps=19993`、`calib_dropped=0`、`ovp=0`。
+- `hil-bench --enable-zero`（ELF sha256 `c220762685d05f24`）：`pass=true`、`adc_errors=0`、`isr_last=1770`、`isr_max=1899`、`isr_overruns=0`、`isr_count=20013`、`calib_steps=19997`、`calib_dropped=0`；`recorder trigger=true locked=true`。
+- 本轮镜像含 `service_calib::program` 的 `chunks_exact(8)` → `as_chunks::<8>().0` 等价改写（Rust 1.100 clippy `chunks_exact_to_as_chunks`）；48 B 定长记录下迭代序列不变，修复前同工具链镜像为 `6c71ba602a614a44`。
+- 同 ELF 静态对账：`audit` 可达 3 符号、无 `core::fmt`/`defmt`/`__rust_alloc`/`__aeabi_`；`stack` 最坏 88 B（≤256 B）；`size` `.text=30244 B`、镜像 33648 B。
+- 边界：`foc-fast-core::FastLoop` 尚未接入 firmware ISR；本轮 HIL 只证明现有 20 kHz 路径无回归，快环 300k f64 Oracle 仍是 host 证据（`cargo test -p foc-fast-core`：38 passed）。
+
 ## 4. 待裁决（人）
 
 - nSLEEP 唤醒时间缺 MP6540HA 手册确认（现实现：`wake` ≤100 ms 轮询 nFAULT，`enable` 另等 1 ms；多次 HIL 未见抖动）。
