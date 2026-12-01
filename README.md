@@ -54,4 +54,6 @@ cargo xtask dac 2 4095   # 台架静态拉高 DAC2/TP2，便于万用表测
 - `docs/INDEX.md` — SPEC：一页事实、ADR、冷数据指针。
 - `.scratch/handoff.md` — STATE：活跃 Thread、当前基线、HIL、待裁决。
 
+任务执行协议：`docs/engineering/AGENT_TASK_PROTOCOL.md` — 动手前的理解门（Task Brief）、证据分级与完成判据。
+
 冷数据：`docs/hardware-requirements.md`（引脚/采样/测试点）、`docs/software-architecture.md`（模块/门禁）、`docs/motor-wk4310h.md`（电机参数）。历史与研究资料在 `docs/archive/`，不参与冷启动。
