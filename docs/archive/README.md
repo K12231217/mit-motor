@@ -16,4 +16,5 @@
 | `hardware-facts.md` | PCB14 旧硬件事实；最新网表见 HR §3.1 |
 | `hil-test-points.md` | 旧 HIL 表；最新测试点见 HR §5 |
 | `reference-implementations.md` / `research-*.md` | 调研/选型记录 |
+| `01_文献现状与算法研究基线_64篇.md` | 2026-12-01 更新版文献基线（41 基线 + 20 新增 + 3 开源参考）；Gemini Notebook 导入版 |
 | `hardware-taskbook.md` / `taskbook-review.md` | 外包任务书与审核记录 |
