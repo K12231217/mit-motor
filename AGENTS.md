@@ -37,8 +37,7 @@ cargo xtask tier        # H3：Tier B 改动在 base...HEAD 无本次新增 HIL:
 
 ## 3. 协作与双会话审计
 
-- **会话 A（调查与实施）**：先只读交出调用链、数据所有权、方案与风险；确认后再改代码并跑通全套 `cargo xtask` 门禁。
-- **会话 B（独立审计）**：干净上下文，仅依据 [`docs/FOC_CONTRACT.md`](docs/FOC_CONTRACT.md) + 实际 `git diff` + `xtask` 反汇编/栈深终端输出，逐项核查未经证实的 `FACT`、并发/时序回归与越界改动。
+- **验证权责分工**：依赖图（`foc-fast-core` + I1）审架构边界，`f64` 差分性质测试审数学等价，`xtask audit/stack/hil-bench` 审汇编、栈深与实板 DWT 周期；**会话 B（独立审计）**在干净上下文中仅审机器无法编码的语义层（物理意图、控制律动态特性、隐藏状态耦合与未经证实的 `FACT`）。
 - 历史台账与旧细则已归档至 [`docs/archive/agent-guardrails.md`](docs/archive/agent-guardrails.md) 与 [`docs/archive/lessons.md`](docs/archive/lessons.md)。
 
 ## 4. 规则准入与防膨胀（每次合并前 30 秒）
