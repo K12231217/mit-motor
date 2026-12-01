@@ -4,10 +4,10 @@
 //! 且语义唯一的原语；模块私有的判据参数仍留在各自文件。
 
 /// √3，Clarke 变换与电压圆限幅共用。
-pub(crate) const SQRT3: f32 = 1.732_050_8;
+pub const SQRT3: f32 = 1.732_050_8;
 
 /// 1/√3：热路径只做乘法，不做除法。
-pub(crate) const INV_SQRT3: f32 = 0.577_350_26;
+pub const INV_SQRT3: f32 = 0.577_350_26;
 
 /// 确定性平方根：逆平方根牛顿迭代 3 次，再乘回 `x`。
 ///
@@ -16,7 +16,7 @@ pub(crate) const INV_SQRT3: f32 = 0.577_350_26;
 /// 调用方仍须先判输入是否有限；这里的 `NaN → 0` 只服务数值原语，不是控制路径的
 /// 故障兜底。
 #[inline]
-pub(crate) fn sqrt_f32(x: f32) -> f32 {
+pub fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 || x.is_nan() {
         return 0.0;
     }

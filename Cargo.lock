@@ -7,8 +7,16 @@ name = "algorithms"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "foc-fast-core",
 ]
 
 [[package]]
 name = "contracts"
 version = "0.1.0"
+
+[[package]]
+name = "foc-fast-core"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+]

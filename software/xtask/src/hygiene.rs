@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::{collect_rs, rel};
 
-const SCAN_ROOTS: [&str; 4] = [
+const SCAN_ROOTS: [&str; 5] = [
     "software/contracts/src",
+    "software/foc-fast-core/src",
     "software/bsp/src",
     "software/algorithms/src",
     "software/firmware/src",
@@ -475,6 +476,7 @@ fn layer_matches(path: &str, layer: &str) -> bool {
     match layer {
         "lib" => {
             path.starts_with("software/contracts/src/")
+                || path.starts_with("software/foc-fast-core/src/")
                 || path.starts_with("software/algorithms/src/")
         }
         "bsp" => path.starts_with("software/bsp/src/"),

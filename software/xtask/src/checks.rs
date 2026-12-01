@@ -10,7 +10,11 @@ use std::process::Command;
 use crate::fs::{collect_rs, rel};
 use crate::{elf_path, host_triple, rustc_output, tool};
 
-const SCAN_ROOTS: [&str; 2] = ["software/contracts/src", "software/algorithms/src"];
+const SCAN_ROOTS: [&str; 3] = [
+    "software/contracts/src",
+    "software/foc-fast-core/src",
+    "software/algorithms/src",
+];
 
 /// 单层依赖契约：直接依赖走白名单（防止悄悄挂新 crate），全传递树走黑名单（防止跨层反向穿透）。
 struct DepRule {
@@ -20,8 +24,11 @@ struct DepRule {
     banned_transitive: &'static [&'static str],
 }
 
-/// I1 分层依赖矩阵：`contracts ← {algorithms, bsp} ← app`。
-const DEP_RULES: [DepRule; 3] = [
+/// I1 分层依赖矩阵：`contracts ← foc-fast-core ← algorithms`，`contracts ← bsp`。
+///
+/// `foc-fast-core` 是 20 kHz 快环纯计算内核：在依赖图上物理断绝对 `algorithms`（含
+/// `GainGate`/`service_fsm`）、`bsp`、HAL、`rtic` 与 `defmt` 的访问。
+const DEP_RULES: [DepRule; 4] = [
     DepRule {
         dir: ".",
         pkg: "contracts",
@@ -30,8 +37,24 @@ const DEP_RULES: [DepRule; 3] = [
     },
     DepRule {
         dir: ".",
-        pkg: "algorithms",
+        pkg: "foc-fast-core",
         allowed_direct: &["contracts"],
+        banned_transitive: &[
+            "algorithms",
+            "bsp",
+            "system",
+            "app",
+            "mit-motor",
+            "embassy-stm32",
+            "embassy-executor",
+            "rtic",
+            "defmt",
+        ],
+    },
+    DepRule {
+        dir: ".",
+        pkg: "algorithms",
+        allowed_direct: &["contracts", "foc-fast-core"],
         banned_transitive: &[
             "bsp",
             "system",
@@ -47,6 +70,7 @@ const DEP_RULES: [DepRule; 3] = [
         pkg: "bsp",
         allowed_direct: &["contracts", "cortex-m", "embassy-stm32"],
         banned_transitive: &[
+            "foc-fast-core",
             "algorithms",
             "system",
             "app",
@@ -138,7 +162,7 @@ fn check_deps() -> Outcome {
 
     if violations.is_empty() {
         Outcome::Pass(
-            "contracts 零依赖；algorithms → {contracts}；bsp → {contracts, cortex-m, embassy-stm32} 且无反向依赖"
+            "contracts 零依赖；foc-fast-core → {contracts}；algorithms → {contracts, foc-fast-core}；bsp → {contracts, cortex-m, embassy-stm32} 且无反向依赖"
                 .to_string(),
         )
     } else {
@@ -547,8 +571,14 @@ mod tests {
     fn dep_rule_catches_unlisted_direct_and_reverse_transitive_deps() {
         use super::{evaluate_dep_rule, DEP_RULES};
 
-        let bsp_rule = &DEP_RULES[2];
-        assert_eq!(bsp_rule.pkg, "bsp");
+        let bsp_rule = DEP_RULES
+            .iter()
+            .find(|r| r.pkg == "bsp")
+            .expect("bsp rule present");
+        let fast_rule = DEP_RULES
+            .iter()
+            .find(|r| r.pkg == "foc-fast-core")
+            .expect("foc-fast-core rule present");
 
         let clean_direct = "bsp v0.1.0\ncontracts v0.1.0\ncortex-m v0.7.10\nembassy-stm32 v0.1.0\n";
         let clean_full = format!("{clean_direct}stm32-metapac v15.0.0\n");
@@ -558,5 +588,12 @@ mod tests {
         let reverse_full = format!("{clean_full}algorithms v0.1.0\nrtic v2.1.2\n");
         let hits = evaluate_dep_rule(bsp_rule, &reverse_direct, &reverse_full);
         assert_eq!(hits.len(), 3);
+
+        // foc-fast-core 必须物理隔离 algorithms / defmt / bsp。
+        let fast_clean = "foc-fast-core v0.1.0\ncontracts v0.1.0\n";
+        assert!(evaluate_dep_rule(fast_rule, fast_clean, fast_clean).is_empty());
+        let fast_bad =
+            "foc-fast-core v0.1.0\ncontracts v0.1.0\nalgorithms v0.1.0\ndefmt v0.3.101\n";
+        assert!(!evaluate_dep_rule(fast_rule, fast_bad, fast_bad).is_empty());
     }
 }

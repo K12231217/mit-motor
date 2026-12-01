@@ -4,7 +4,7 @@
 //! [`DqVolts`]。不碰寄存器、不读时钟、无全局状态；`dt` 与母线电压由调用方逐拍传入。
 //!
 //! 增益按 VESC `conf_general_calc_apply_foc_cc_kp_ki_gain()` 的口径整定：
-//! `kp_d = Ld·BW`、`kp_q = Lq·BW`、`ki = R·BW`，`BW` 取 [`policy::CURRENT_BW_RAD_S`]。
+//! `kp_d = Ld·BW`、`kp_q = Lq·BW`、`ki = R·BW`。
 //! 两个轴的电感不同，因此各用一个 [`Pi`]。
 //!
 //! # 边界
@@ -14,11 +14,11 @@
 //! `NaN`/`±∞`：任一输入异常即清积分并返回 [`DqVolts::ZERO`]，由调用方按故障处理，
 //! 不在中间层静默逐项归零。
 
+use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_types::{DqTarget, DqVolts};
 
 use crate::motor::chain_foc::Dq;
 use crate::motor::chain_pid::Pi;
-use crate::motor::config_policy as policy;
 use crate::motor::service_math::{sqrt_f32, INV_SQRT3};
 
 /// 电机本体参数，单位进字段名（PRE-06）。
@@ -52,8 +52,8 @@ impl MotorParams {
     }
 }
 
-/// `max_v_mag / vbus`：编译期折成常数，逐拍只剩一次乘法。
-const MAX_VOLTS_PER_VBUS: f32 = policy::VOLTAGE_MARGIN * INV_SQRT3;
+/// `max_v_mag / vbus`：与 `svpwm` 同源取 `hw::D_MAX`，编译期折成常数，逐拍只剩一次乘法。
+const MAX_VOLTS_PER_VBUS: f32 = hw::D_MAX * INV_SQRT3;
 
 /// 一台电机的 dq 电流环状态。
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1,9 +1,10 @@
 use super::{CurrentLoop, MotorParams};
 use crate::motor::chain_foc::Dq;
-use crate::motor::config_policy as policy;
 use crate::motor::service_math::SQRT3;
+use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_types::{DqTarget, DqVolts};
 
+const TEST_BW_RAD_S: f32 = 1_000.0;
 const DT_S: f32 = 50e-6;
 const VBUS_V: f32 = 24.0;
 const R_OHM: f32 = 0.1;
@@ -21,14 +22,14 @@ fn params() -> MotorParams {
 }
 
 fn new_loop() -> CurrentLoop {
-    let Some(current_loop) = CurrentLoop::new(params(), policy::CURRENT_BW_RAD_S) else {
+    let Some(current_loop) = CurrentLoop::new(params(), TEST_BW_RAD_S) else {
         panic!("valid motor parameters rejected");
     };
     current_loop
 }
 
 fn voltage_limit(vbus_v: f32) -> f32 {
-    policy::VOLTAGE_MARGIN * vbus_v / SQRT3
+    hw::D_MAX * vbus_v / SQRT3
 }
 
 /// 简化 d 轴被控对象：`Ld·di/dt = v − R·i`（ω = 0，q 轴不参与）。
@@ -196,7 +197,7 @@ fn non_finite_inputs_fall_back_to_zero() {
             r_ohm: 0.0,
             ..params()
         },
-        policy::CURRENT_BW_RAD_S
+        TEST_BW_RAD_S
     )
     .is_none());
     assert!(CurrentLoop::new(params(), 0.0).is_none());

@@ -81,13 +81,14 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.joint.service_fsm` | `software/algorithms/src/joint/service_fsm` | `app state owner` | impl | 迁移矩阵唯一实现 |
 | `lib.motor.config_motor` | `software/algorithms/src/motor/config_motor.rs` | `lib` | impl | WK4310H 铭牌参数；每相/磁链换算 |
 | `lib.motor.config_policy` | `software/algorithms/src/motor/config_policy.rs` | `lib` | impl | 策略阈值唯一来源；不复制 contracts |
-| `lib.motor.chain_foc` | `software/algorithms/src/motor/chain_foc` | `current @8` | impl | Clarke/Park 纯函数；幅值不变 |
-| `lib.motor.chain_svpwm` | `software/algorithms/src/motor/chain_svpwm` | `current @8` | impl | 输出边界 ClampedModulation；D_MAX 夹紧 |
-| `lib.motor.chain_sense` | `software/algorithms/src/motor/chain_sense` | `current @8` | impl | 码到安培；不做零和修正 |
-| `lib.motor.chain_pid` | `software/algorithms/src/motor/chain_pid` | `current @8` | impl | PI 状态唯一写者；抗饱和 |
-| `lib.motor.chain_current` | `software/algorithms/src/motor/chain_current` | `current @8` | impl | dq 电流环；电压圆唯一限幅 |
+| `lib.motor.chain_foc` | `software/foc-fast-core/src/motor/chain_foc` | `current @8` | impl | Clarke/Park 纯函数；幅值不变 |
+| `lib.motor.chain_svpwm` | `software/foc-fast-core/src/motor/chain_svpwm` | `current @8` | impl | 输出边界 ClampedModulation；D_MAX 夹紧 |
+| `lib.motor.chain_sense` | `software/foc-fast-core/src/motor/chain_sense` | `current @8` | impl | 码到安培；不做零和修正 |
+| `lib.motor.chain_pid` | `software/foc-fast-core/src/motor/chain_pid` | `current @8` | impl | PI 状态唯一写者；抗饱和 |
+| `lib.motor.chain_current` | `software/foc-fast-core/src/motor/chain_current` | `current @8` | impl | dq 电流环；电压圆唯一限幅 |
+| `lib.motor.chain_fast` | `software/foc-fast-core/src/motor/chain_fast` | `current @8` | impl | 20 kHz 快环纯状态转移入口（零 HAL/标定依赖） |
 | `lib.joint.service_supervisor` | `software/algorithms/src/joint/service_supervisor` | `supervisor @7` | impl | 心跳与超时锁存；clear 显式 |
-| `lib.motor.service_math` | `software/algorithms/src/motor/service_math.rs` | `lib` | impl | 无 libm 数值；纯函数 |
+| `lib.motor.service_math` | `software/foc-fast-core/src/motor/service_math.rs` | `lib` | impl | 无 libm 数值；纯函数 |
 | `lib.joint.service_user` | `software/algorithms/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `app.motor.task_bringup` | `software/firmware/src/bin/main.rs` | `bringup` | impl | S0 探针；单 Board owner；无电机输出 |
 | `app.motor.service_trace` | `software/firmware/src/bin/trace/mod.rs` | `current @8` | impl | 20 kHz 预/后触发录波环；原子槽单写者，锁存后只读 |
@@ -103,7 +104,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 # Cargo.toml（仓库根）
 [workspace]
 resolver = "2"
-members = ["software/contracts", "software/algorithms"]          # system/app 落地后再加入
+members = ["software/contracts", "software/foc-fast-core", "software/algorithms"]          # system/app 落地后再加入
 exclude = ["software/firmware", "software/xtask", "software/bsp"]         # 独立 thumb / host 工具 workspace
 ```
 
@@ -153,6 +154,23 @@ software/system/               # 服务层（包名 system）[未建]，forbid(u
 > T-014 先把 TIM5/DWT/trace 放在 `bsp.motor.*` 与 `firmware/src/bin/trace`；`system` 建后迁移，不复制两份。
 > 当前 TIM5 是 32 位直读（71.58 min 回绕），`system/time.rs` 的 64 位扩展尚未实现。
 
+software/foc-fast-core/        # 20 kHz 快环纯计算内核（包名 foc-fast-core），只依赖 contracts，物理断绝 HAL/标定
+  src/lib.rs            #   #![no_std] #![forbid(unsafe_code)]；公共头
+  src/motor/mod.rs      #   motor 模块树
+  src/motor/chain_foc.rs       #   Clarke/Park/逆 Park [已实现]
+  src/motor/chain_foc/tests.rs #   变换与正余弦精度测试 [已实现]
+  src/motor/chain_svpwm.rs       #   几何扇区 SVPWM [已实现]
+  src/motor/chain_svpwm/tests.rs #   矢量还原/扇区表/输出边界 [已实现]
+  src/motor/chain_sense.rs       #   原始码到安培 [已实现]
+  src/motor/chain_sense/tests.rs #   零位/标度/通道顺序 [已实现]
+  src/motor/chain_pid.rs         #   电流环 PI [已实现]
+  src/motor/chain_pid/tests.rs   #   比例/积分/抗饱和 [已实现]
+  src/motor/chain_current.rs     #   dq 电流环 [已实现]
+  src/motor/chain_current/tests.rs # 一阶 RL/电压圆/接管预置 [已实现]
+  src/motor/chain_fast.rs        #   20 kHz 快环纯状态转移入口 [已实现]
+  src/motor/chain_fast/tests.rs  #   100k 组 f64 Oracle 差分性质测试 [已实现]
+  src/motor/service_math.rs      #   共享无 libm 原语 [已实现]
+
 software/algorithms/                 # 纯算法（包名 algorithms），no_std + forbid(unsafe)，x86 可测
   src/lib.rs            #   #![no_std] #![forbid(unsafe_code)]；公共头
   src/joint/mod.rs      #   joint 模块树
@@ -171,17 +189,6 @@ software/algorithms/                 # 纯算法（包名 algorithms），no_std
   src/motor/service_encoder/frame.rs #   24 bit 帧/CRC-6/状态位 [已实现]
   src/motor/service_encoder/monitor.rs # 接受判据/丢失拍放宽 [已实现]
   src/motor/service_encoder/tests.rs #   编码器回归测试 [已实现]
-  src/motor/chain_foc.rs       #   Clarke/Park/逆 Park [已实现]
-  src/motor/chain_foc/tests.rs #   变换与正余弦精度测试 [已实现]
-  src/motor/chain_svpwm.rs       #   几何扇区 SVPWM [已实现]
-  src/motor/chain_svpwm/tests.rs #   矢量还原/扇区表/输出边界 [已实现]
-  src/motor/chain_sense.rs       #   原始码到安培 [已实现]
-  src/motor/chain_sense/tests.rs #   零位/标度/通道顺序 [已实现]
-  src/motor/chain_pid.rs         #   电流环 PI [已实现]
-  src/motor/chain_pid/tests.rs   #   比例/积分/抗饱和 [已实现]
-  src/motor/chain_current.rs     #   dq 电流环 [已实现]
-  src/motor/chain_current/tests.rs # 一阶 RL/电压圆/接管预置 [已实现]
-  src/motor/service_math.rs      #   共享无 libm 原语 [已实现]
   # calib/safety 不另建：相对增益估计与可信性判据已在 service_gate（ADR-12）
 
 software/app/                  # 装配（包名 app，bin）[未建]

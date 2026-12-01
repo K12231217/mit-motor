@@ -14,3 +14,4 @@ path = "src/lib.rs"
 
 [dependencies]
 contracts = { path = "../contracts" }
+foc-fast-core = { path = "../foc-fast-core" }

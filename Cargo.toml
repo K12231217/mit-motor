@@ -14,5 +14,5 @@
 # host 上编译 `embassy-stm32`。`system` / `app` 仍未建：无代码，空 crate 就是死代码。
 [workspace]
 resolver = "2"
-members = ["software/contracts", "software/algorithms"]
+members = ["software/contracts", "software/foc-fast-core", "software/algorithms"]
 exclude = ["software/firmware", "software/xtask", "software/bsp"]
