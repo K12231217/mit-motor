@@ -9,7 +9,7 @@
 ## 轮次 0：建图（只读）
 
 - 日期：2026-11-28
-- 范围：`D:/STM32_LQY/Rust/mit-motor` 全仓
+- 范围：仓库根 `.` 全仓
 - 树状态：`main` @ `5b4485f`；工作区干净（仅本文件新增）
 - 门禁现状：`cargo xtask test` PASS（host 136 个 `#[test]`，`grep -c '#\[test\]'`），
   `cargo xtask check` PASS。`bsp` / `firmware` 无 host 测试（`grep '#\[test\]' software/bsp/src` 为空）。
@@ -527,6 +527,27 @@ xtask (host, 无 crate 依赖，shell 调 cargo/llvm)   rtic, rtic-sync, rtic-mo
 - 防回归：写路径默认关闭是编译期常量；读路径与解码有 host 测试 + HIL 共同覆盖。
 - 验证：`test`（145：92+44+3+6）/`fmt-check`/`clippy`/`doc`/`arch`/`hygiene`/`tier` PASS。
 - 未决：RM0440 bank 2 页号；确认后只改 `BANK2_FIRST_PAGE` 与 `CALIB_WRITE_ENABLED` 两处。
+
+---
+
+## 轮次 21：门禁第一性原理收敛与控制文档纠偏（skill/hook + 四 workspace + I1/H3/H7）
+
+- 熵源：
+  - 控制文档与实板状态冲突（`AGENTS.md` 仍写无 G474 实板与本机盘符路径，`INDEX.md`/`handoff.md`/`software-architecture.md` 的 `CalibRecord` 状态滞后，`software/firmware/README.md` 保留历史模板数值与断论）；
+  - 门禁覆盖洞（`check` 仅跑 firmware、`doc` 仅跑根 workspace、`I1` 仅查 `algorithms`、Stop hook 不跑 `test`）；
+  - 可复现性与真实性缺口（`tier` 把存量旧 `HIL: PASS` 当新证据、`bsp/Cargo.lock` 被忽略且未开 `--locked`、`.vscode/` 已跟踪文件与 `.gitignore` 矛盾、无控制文档结构检查）。
+- 调用方核实：`software/xtask/src/{main,checks,hygiene,tier}.rs`、`.github/workflows/ci.yml`、`.agents/`、12 个活跃 `.md` 文档。
+- 选定方案 / 放弃方案：
+  - `main.rs` 用单一 `WORKSPACES` 表统一驱动 `check`/`clippy`/`doc`/`fmt`/`fmt-check` 四 workspace 覆盖并全面启用 `--locked`，不复制四份命令链；
+  - `checks.rs` I1 扩展为 `contracts`/`algorithms`/`bsp` 直接依赖白名单 + 传递黑名单；
+  - `tier.rs` H3 改为校验 `git diff -U0 <base>...HEAD -- .scratch/handoff.md` 的净新增 `HIL: PASS <说明>` 行，并用去行注释词法等价判定豁免零代码改动的 `.rs` 注释修复；
+  - 控制文档检查直接收进 `hygiene` H7（不另造 `doc_check.py` 或平行子命令）：查盘符本机路径、相对链接存在性、`AGENTS.md` §2 命令集合与 `GATE_COMMANDS` 一致、四份 `Cargo.lock` 在位且未忽略。
+- 行为基线：扩展 `doc` 立即抓出 `software/firmware/src/bin/trace/mod.rs:50` 悬空链接 `TRACE_FLAG_SELFTEST`（R11）；启用 H7 立即抓出 3 处盘符路径、缺失 skill 指针与 `bsp/.gitignore` 忽略 lockfile。
+- 迁移完成：落地 `.agents/skills/mit-motor-governance/SKILL.md` 与 `.agents/hooks/{hooks.json,guardrails_hook.py}`；更新 `AGENTS.md`（台架实焊 `STM32G474RBT3`、门禁表、§5 必读指针）、`INDEX.md`、`handoff.md`、`software-architecture.md`、`README.md`、`ci.yml`；入库 `software/bsp/Cargo.lock`；`git rm --cached .vscode/*` 本地化。
+- 删除的旧实现：`main.rs` 分散的 `root_cargo`/`xtask_cargo`/`bsp_cargo`/`doc_check` 包装函数；`software/firmware/README.md` 过时的模板尺寸表与引脚复写；`trace/mod.rs:50` 悬空文档链接。
+- 防回归约束：`xtask` 自测由 6 条增至 13 条（覆盖 I1 反向依赖、H3 净新增 HIL 与词法注释等价、H7 盘符/链接/命令解析）；Stop hook 跑 `diff --check` + `fmt-check` + `hygiene` + `test`。
+- 验证：PASS —— `fmt-check` / `check` / `clippy` / `doc` / `rel` / `arch`（I1/I2/I3/I4/I7）/ `hygiene`（H2/H4/H5/H6/H7）/ `test`（92 + 47 + 13 = 152 条）；`size`：`flash image 32,688 B`（`.text 29,292 B` / `.rodata 2,812 B` / `.data 112 B` / `.bss 33,288 B`，相对基线全段 `0 B` 变化）。
+- 未决项：R3（`Board::init` 脚手架去留，保持 hold）、R1 owner 列静态校验、I5/I6。
 
 ---
 

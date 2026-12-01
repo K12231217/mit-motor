@@ -10,8 +10,52 @@ use std::process::Command;
 use crate::fs::{collect_rs, rel};
 use crate::{elf_path, host_triple, rustc_output, tool};
 
-const BANNED: [&str; 4] = ["bsp", "embassy-stm32", "embassy-executor", "rtic"];
 const SCAN_ROOTS: [&str; 2] = ["software/contracts/src", "software/algorithms/src"];
+
+/// 单层依赖契约：直接依赖走白名单（防止悄悄挂新 crate），全传递树走黑名单（防止跨层反向穿透）。
+struct DepRule {
+    dir: &'static str,
+    pkg: &'static str,
+    allowed_direct: &'static [&'static str],
+    banned_transitive: &'static [&'static str],
+}
+
+/// I1 分层依赖矩阵：`contracts ← {algorithms, bsp} ← app`。
+const DEP_RULES: [DepRule; 3] = [
+    DepRule {
+        dir: ".",
+        pkg: "contracts",
+        allowed_direct: &[],
+        banned_transitive: &[],
+    },
+    DepRule {
+        dir: ".",
+        pkg: "algorithms",
+        allowed_direct: &["contracts"],
+        banned_transitive: &[
+            "bsp",
+            "system",
+            "app",
+            "mit-motor",
+            "embassy-stm32",
+            "embassy-executor",
+            "rtic",
+        ],
+    },
+    DepRule {
+        dir: "software/bsp",
+        pkg: "bsp",
+        allowed_direct: &["contracts", "cortex-m", "embassy-stm32"],
+        banned_transitive: &[
+            "algorithms",
+            "system",
+            "app",
+            "mit-motor",
+            "embassy-executor",
+            "rtic",
+        ],
+    },
+];
 
 enum Outcome {
     Pass(String),
@@ -76,62 +120,84 @@ pub fn run() -> Result<(), String> {
     }
 }
 
-/// I1 —— 依赖单向：`algorithms` 只能依赖 `contracts`。
+/// I1 —— 分层依赖矩阵：`contracts` 零依赖、`algorithms` 仅依赖 `contracts`、`bsp` 不反向依赖上层或运行时。
 fn check_deps() -> Outcome {
-    let output = Command::new("cargo")
-        .args(["tree", "-p", "algorithms", "--prefix", "none"])
-        .output();
+    let mut violations = Vec::new();
 
-    let output = match output {
-        Ok(output) => output,
-        Err(e) => {
-            return Outcome::Fail {
-                summary: "cargo tree -p algorithms 无法启动".to_string(),
-                details: vec![e.to_string()],
-            }
-        }
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        let mut details: Vec<String> = stderr.lines().map(str::to_string).collect();
-        details.push(format!("exit status: {}", output.status));
-        return Outcome::Fail {
-            summary: "cargo tree -p algorithms --prefix none 失败".to_string(),
-            details,
+    for rule in &DEP_RULES {
+        let direct = match cargo_tree(rule.dir, rule.pkg, &["--depth", "1"]) {
+            Ok(out) => out,
+            Err((summary, details)) => return Outcome::Fail { summary, details },
         };
+        let full = match cargo_tree(rule.dir, rule.pkg, &[]) {
+            Ok(out) => out,
+            Err((summary, details)) => return Outcome::Fail { summary, details },
+        };
+        violations.extend(evaluate_dep_rule(rule, &direct, &full));
     }
 
-    let hits: Vec<String> = stdout
-        .lines()
-        .filter(|line| is_banned_line(line))
-        .map(str::to_string)
-        .collect();
-    if hits.is_empty() {
+    if violations.is_empty() {
         Outcome::Pass(
-            "cargo tree -p algorithms --prefix none：无 bsp/embassy-stm32/embassy-executor/rtic"
+            "contracts 零依赖；algorithms → {contracts}；bsp → {contracts, cortex-m, embassy-stm32} 且无反向依赖"
                 .to_string(),
         )
     } else {
         Outcome::Fail {
-            summary: "cargo tree -p algorithms 出现禁用依赖：".to_string(),
-            details: hits,
+            summary: "分层依赖矩阵违反 I1：".to_string(),
+            details: violations,
         }
     }
 }
 
+fn cargo_tree(dir: &str, pkg: &str, extra: &[&str]) -> Result<String, (String, Vec<String>)> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(dir)
+        .args([
+            "tree", "--locked", "-p", pkg, "--edges", "no-dev", "--prefix", "none",
+        ])
+        .args(extra);
+    let output = cmd
+        .output()
+        .map_err(|e| (format!("cargo tree -p {pkg} 无法启动"), vec![e.to_string()]))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut details: Vec<String> = stderr.lines().map(str::to_string).collect();
+        details.push(format!("exit status: {}", output.status));
+        return Err((format!("cargo tree -p {pkg} 失败"), details));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn evaluate_dep_rule(rule: &DepRule, direct_tree: &str, full_tree: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    for line in direct_tree.lines() {
+        let Some(name) = tree_pkg_name(line) else {
+            continue;
+        };
+        if name != rule.pkg && !rule.allowed_direct.contains(&name) {
+            hits.push(format!("{} 未授权直接依赖：{line}", rule.pkg));
+        }
+    }
+    for line in full_tree.lines() {
+        let Some(name) = tree_pkg_name(line) else {
+            continue;
+        };
+        if rule.banned_transitive.contains(&name) {
+            hits.push(format!("{} 传递树出现禁用包：{line}", rule.pkg));
+        }
+    }
+    hits
+}
+
 /// `--prefix none` 的每行形如 `<name> v<version>`，可带 `(path)` 或 `(*)`。
 /// 只认"包名 + 版本"两列，避免命中路径里出现的同名字符串。
-fn is_banned_line(line: &str) -> bool {
+fn tree_pkg_name(line: &str) -> Option<&str> {
     let mut it = line.split_whitespace();
-    let (Some(name), Some(version)) = (it.next(), it.next()) else {
-        return false;
-    };
-    BANNED.contains(&name)
-        && version
-            .strip_prefix('v')
-            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+    let (name, version) = (it.next()?, it.next()?);
+    version
+        .strip_prefix('v')
+        .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        .then_some(name)
 }
 
 /// I2 —— 禁止 `unsafe`，唯一豁免是 lint 名 `unsafe_code`。
@@ -475,5 +541,22 @@ mod tests {
         ];
         let (start, end) = isr_body(&snippet).expect("comment braces must not close the body");
         assert_eq!((start, end), (1, 4));
+    }
+
+    #[test]
+    fn dep_rule_catches_unlisted_direct_and_reverse_transitive_deps() {
+        use super::{evaluate_dep_rule, DEP_RULES};
+
+        let bsp_rule = &DEP_RULES[2];
+        assert_eq!(bsp_rule.pkg, "bsp");
+
+        let clean_direct = "bsp v0.1.0\ncontracts v0.1.0\ncortex-m v0.7.10\nembassy-stm32 v0.1.0\n";
+        let clean_full = format!("{clean_direct}stm32-metapac v15.0.0\n");
+        assert!(evaluate_dep_rule(bsp_rule, clean_direct, &clean_full).is_empty());
+
+        let reverse_direct = format!("{clean_direct}algorithms v0.1.0\n");
+        let reverse_full = format!("{clean_full}algorithms v0.1.0\nrtic v2.1.2\n");
+        let hits = evaluate_dep_rule(bsp_rule, &reverse_direct, &reverse_full);
+        assert_eq!(hits.len(), 3);
     }
 }

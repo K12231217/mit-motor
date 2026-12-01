@@ -1,4 +1,4 @@
-//! 协作卫生检查：docs/archive/agent-guardrails.md 的 H2 / H4 / H5 / H6。
+//! 协作卫生检查：docs/archive/agent-guardrails.md 的 H2 / H4 / H5 / H6 / H7。
 //!
 //! 扫描随固件发布的三个源码树，`xtask` 自身不扫（检查器里的标记字符串会被自己命中）。
 //! 注释识别是行级的：`//` 之后到行尾算注释文本，字符串字面量里出现 `//` 会误判；
@@ -30,13 +30,14 @@ const FORBIDDEN_WORDS: [&str; 5] = ["旧实现", "曾用", "已作废", "已废�
 
 type CheckResult = Result<String, (String, Vec<String>)>;
 
-/// 跑 H2 / H5 / H4 / H6 并打印报告；有 FAIL 则返回错误（main 映射成退出码 1）。
+/// 跑 H2 / H5 / H4 / H6 / H7 并打印报告；有 FAIL 则返回错误（main 映射成退出码 1）。
 pub fn run() -> Result<(), String> {
-    let checks: [(&str, CheckResult); 4] = [
+    let checks: [(&str, CheckResult); 5] = [
         ("H2", check_todo_ownership()),
         ("H5", check_comment_markers()),
         ("H4", check_module_docs()),
         ("H6", check_module_registry()),
+        ("H7", check_control_docs()),
     ];
 
     let mut failed = false;
@@ -58,7 +59,7 @@ pub fn run() -> Result<(), String> {
         println!("hygiene: FAIL —— 见上面 FAIL 行");
         Err(String::new())
     } else {
-        println!("hygiene: PASS —— H2/H4/H5/H6 全部通过");
+        println!("hygiene: PASS —— H2/H4/H5/H6/H7 全部通过");
         Ok(())
     }
 }
@@ -549,12 +550,323 @@ fn locate(path: &str, idx: usize, line: &str, why: &str) -> String {
     format!("{path}:{}: {why}\n            {}", idx + 1, line.trim())
 }
 
+const IGNORED_DOC_DIRS: [&str; 10] = [
+    ".git",
+    ".idea",
+    ".vscode",
+    ".embeddedskills",
+    "docs/archive",
+    "docs/paper",
+    "docs/ref",
+    "docs/DS_stm32g474rb",
+    "hardware",
+    "target",
+];
+const GITIGNORED_DOC_TARGETS: [&str; 2] = ["docs/ref", "docs/DS_stm32g474rb"];
+const REQUIRED_AGENTS_REFS: [&str; 3] = [
+    "docs/INDEX.md",
+    ".scratch/handoff.md",
+    ".agents/skills/mit-motor-governance/SKILL.md",
+];
+
+/// H7 —— 活跃控制文档无本机盘符路径、无断链、AGENTS 门禁表与 xtask 一致、四 workspace lock 齐全。
+fn check_control_docs() -> CheckResult {
+    let mut docs = Vec::new();
+    collect_active_md(Path::new("."), &mut docs).map_err(|e| {
+        (
+            "无法扫描活跃 Markdown 文档".to_string(),
+            vec![e.to_string()],
+        )
+    })?;
+    docs.sort();
+
+    let mut hits = Vec::new();
+    let mut link_count = 0usize;
+
+    for file in &docs {
+        let path = clean_rel(file);
+        let src = read(file)?;
+        let parent = Path::new(&path).parent().map(clean_rel).unwrap_or_default();
+
+        let mut in_fence = false;
+        for (idx, raw) in src.lines().enumerate() {
+            let trimmed = raw.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if has_drive_path(raw) {
+                hits.push(locate(
+                    &path,
+                    idx,
+                    raw,
+                    "禁止写入本机盘符绝对路径（换机器或 CI 即断链）",
+                ));
+            }
+            if in_fence {
+                continue;
+            }
+            for target in extract_md_links(raw) {
+                link_count += 1;
+                check_md_target(&path, &parent, idx, raw, &target, &mut hits);
+            }
+        }
+    }
+
+    let agents = read(Path::new("AGENTS.md"))?;
+    for req in REQUIRED_AGENTS_REFS {
+        if !agents.contains(req) {
+            hits.push(format!("AGENTS.md 缺少必读真源/技能指针 `{req}`"));
+        }
+    }
+
+    let doc_cmds = parse_agents_gate_commands(&agents);
+    let expected: BTreeSet<&str> = crate::GATE_COMMANDS.iter().copied().collect();
+    let actual: BTreeSet<&str> = doc_cmds.iter().map(String::as_str).collect();
+    for missing in expected.difference(&actual) {
+        hits.push(format!(
+            "AGENTS.md §2 门禁代码块缺少 `cargo xtask {missing}`"
+        ));
+    }
+    for extra in actual.difference(&expected) {
+        hits.push(format!(
+            "AGENTS.md §2 门禁代码块出现未登记门禁子命令 `cargo xtask {extra}`"
+        ));
+    }
+
+    for ws in crate::WORKSPACE_DIRS {
+        let lock = Path::new(ws).join("Cargo.lock");
+        if !lock.is_file() {
+            hits.push(format!(
+                "workspace `{ws}` 缺少 Cargo.lock（`--locked` 无法可复现构建）"
+            ));
+        }
+        let gi = Path::new(ws).join(".gitignore");
+        if let Ok(text) = std::fs::read_to_string(&gi) {
+            if text
+                .lines()
+                .any(|l| l.trim().trim_start_matches('/') == "Cargo.lock")
+            {
+                hits.push(format!(
+                    "{} 忽略了 Cargo.lock（四 workspace 的 lock 必须全部入库）",
+                    clean_rel(&gi)
+                ));
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        Ok(format!(
+            "{} 个活跃文档 / {link_count} 条相对链接 / AGENTS 命令表 / 4 份 Cargo.lock 一致",
+            docs.len()
+        ))
+    } else {
+        Err(("控制文档或可复现性契约漂移：".to_string(), hits))
+    }
+}
+
+fn collect_active_md(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let rel_path = clean_rel(&path);
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "target" || IGNORED_DOC_DIRS.contains(&rel_path.as_str()) {
+                continue;
+            }
+            if rel_path == ".scratch" {
+                let handoff = path.join("handoff.md");
+                if handoff.is_file() {
+                    out.push(handoff);
+                }
+                continue;
+            }
+            collect_active_md(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "md") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn clean_rel(path: &Path) -> String {
+    let raw = rel(path);
+    raw.strip_prefix("./").unwrap_or(&raw).to_string()
+}
+
+/// 识别 `C:\...`、`D:/...` 等盘符路径；排除 `https://` 等 URI scheme（冒号前有多个字母）。
+fn has_drive_path(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'/' | b'\\')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 提取一行内（排除反引号代码片段）全部 Markdown 行内链接 `[label](target)` 的 `target`。
+fn extract_md_links(line: &str) -> Vec<String> {
+    let stripped = strip_inline_code(line);
+    let mut links = Vec::new();
+    let mut rest = stripped.as_str();
+    while let Some(idx) = rest.find("](") {
+        let after = &rest[idx + 2..];
+        let Some(end) = after.find(')') else {
+            break;
+        };
+        let inner = after[..end].trim();
+        let token = inner.split_whitespace().next().unwrap_or("");
+        let token = token.trim_start_matches('<').trim_end_matches('>');
+        if !token.is_empty() {
+            links.push(token.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    links
+}
+
+fn strip_inline_code(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_code = false;
+    for ch in line.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+        } else if !in_code {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn check_md_target(
+    doc_path: &str,
+    parent: &str,
+    idx: usize,
+    raw: &str,
+    target: &str,
+    hits: &mut Vec<String>,
+) {
+    if target.starts_with('#')
+        || target.starts_with("http://")
+        || target.starts_with("https://")
+        || target.starts_with("mailto:")
+    {
+        return;
+    }
+    if target.contains("://") {
+        hits.push(locate(
+            doc_path,
+            idx,
+            raw,
+            &format!("仓库文档链接不得使用外部或本机协议 `{target}`"),
+        ));
+        return;
+    }
+    let path_part = target.split('#').next().unwrap_or("");
+    if path_part.is_empty() {
+        return;
+    }
+    let joined = if parent.is_empty() {
+        path_part.to_string()
+    } else {
+        format!("{parent}/{path_part}")
+    };
+    let Some(resolved) = normalize_rel_path(&joined) else {
+        hits.push(locate(
+            doc_path,
+            idx,
+            raw,
+            &format!("相对链接 `{target}` 越出仓库根目录"),
+        ));
+        return;
+    };
+    if GITIGNORED_DOC_TARGETS
+        .iter()
+        .any(|p| resolved == *p || resolved.starts_with(&format!("{p}/")))
+    {
+        hits.push(locate(
+            doc_path,
+            idx,
+            raw,
+            &format!("链接 `{target}` 指向被 gitignore 的目录 `{resolved}`"),
+        ));
+        return;
+    }
+    if !Path::new(&resolved).exists() {
+        hits.push(locate(
+            doc_path,
+            idx,
+            raw,
+            &format!("断链：`{target}`（解析为 `{resolved}`）不存在"),
+        ));
+    }
+}
+
+fn normalize_rel_path(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    Some(stack.join("/"))
+}
+
+/// 解析 `AGENTS.md` §2 代码块里的 `cargo xtask <subcmd>` 子命令名。
+fn parse_agents_gate_commands(agents_md: &str) -> Vec<String> {
+    let mut in_sec2 = false;
+    let mut in_fence = false;
+    let mut cmds = Vec::new();
+
+    for line in agents_md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## 2.") {
+            in_sec2 = true;
+            continue;
+        }
+        if in_sec2 && trimmed.starts_with("## ") {
+            break;
+        }
+        if !in_sec2 {
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            if in_fence {
+                break;
+            }
+            in_fence = true;
+            continue;
+        }
+        if in_fence {
+            if let Some(rest) = trimmed.strip_prefix("cargo xtask ") {
+                if let Some(sub) = rest.split_whitespace().next() {
+                    cmds.push(sub.to_string());
+                }
+            }
+        }
+    }
+    cmds
+}
+
 #[cfg(test)]
 mod tests {
-    //! H6 的格式与 state 判据必须有反例：注册表是"哪个模块、谁拥有、是否落地"的唯一真源，
-    //! 解析器放宽一格，文档就可以悄悄说谎。
+    //! H6/H7 的判据必须有反例：注册表与控制文档是唯一真源，解析器放宽一格，文档就能悄悄漂移。
 
-    use super::{parse_module_registry, todo_state, REGISTRY_END, REGISTRY_START};
+    use super::{
+        extract_md_links, has_drive_path, normalize_rel_path, parse_agents_gate_commands,
+        parse_module_registry, todo_state, REGISTRY_END, REGISTRY_START,
+    };
 
     fn doc(rows: &str) -> String {
         format!(
@@ -594,5 +906,45 @@ mod tests {
         assert!(todo_state(stub.to_str().expect("utf-8 path")).expect("scan"));
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn drive_path_detector_flags_windows_paths_but_allows_urls() {
+        assert!(has_drive_path(
+            r"参考仓库：D:\STM32_LQY\Rust\mit-motor\docs\ref"
+        ));
+        assert!(has_drive_path("上位法：`C:/Users/33696/.agents/AGENTS.md`"));
+        assert!(has_drive_path("[x](file:///d:/foo/bar.md)"));
+
+        assert!(!has_drive_path("见 <https://doc.rust-lang.org/rustdoc/>"));
+        assert!(!has_drive_path("上位法：`~/.agents/AGENTS.md`"));
+    }
+
+    #[test]
+    fn md_link_extractor_skips_inline_code_and_normalizes_paths() {
+        let line = "读 `[fake](nope.md)` 与 [`INDEX`](../docs/INDEX.md#s1)";
+        assert_eq!(extract_md_links(line), vec!["../docs/INDEX.md#s1"]);
+        assert_eq!(
+            normalize_rel_path("docs/../.scratch/handoff.md"),
+            Some(".scratch/handoff.md".to_string())
+        );
+        assert_eq!(normalize_rel_path("../outside.md"), None);
+    }
+
+    #[test]
+    fn agents_gate_parser_reads_section_two_block() {
+        let sample = "\
+## 1. 红线
+```sh
+cargo xtask fake
+```
+## 2. 门禁命令
+```sh
+cargo xtask test        # host
+cargo xtask hygiene     # H2-H7
+```
+## 3. 边界
+";
+        assert_eq!(parse_agents_gate_commands(sample), vec!["test", "hygiene"]);
     }
 }

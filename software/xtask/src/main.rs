@@ -23,48 +23,75 @@ pub(crate) const XTASK: &str = "software/xtask";
 /// `bsp` 是独立 thumb crate，自带 `.cargo/config.toml`；`fmt`/`clippy` 也要覆盖它。
 pub(crate) const BSP: &str = "software/bsp";
 
+/// 一个独立 cargo workspace，以及它在验证类命令里的目标选择。
+struct Workspace {
+    dir: &'static str,
+    /// `check` / `clippy` 的目标选择。
+    lint_targets: &'static [&'static str],
+    /// `doc` 的目标选择。
+    doc_targets: &'static [&'static str],
+}
+
+/// 验证类命令（`check` / `clippy` / `doc` / `fmt` / `fmt-check`）的唯一覆盖面。
+///
+/// 每个命令都遍历整张表，新增 workspace 只改这里；覆盖面不会在命令之间分叉。
+/// 产物类命令（`build` / `rel` / `size` / `flash` / `hil`）只针对 firmware。
+const WORKSPACES: [Workspace; 4] = [
+    // thumb bin，没有 lib：`--all-targets` 会拉需要 std 的测试装置。
+    Workspace {
+        dir: FW,
+        lint_targets: &["--bins"],
+        doc_targets: &["--bins"],
+    },
+    Workspace {
+        dir: ".",
+        lint_targets: &["--workspace", "--all-targets"],
+        doc_targets: &["--workspace"],
+    },
+    Workspace {
+        dir: XTASK,
+        lint_targets: &["--all-targets"],
+        doc_targets: &[],
+    },
+    // no_std lib：同理只查 lib。
+    Workspace {
+        dir: BSP,
+        lint_targets: &[],
+        doc_targets: &[],
+    },
+];
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".to_string());
     let rest: Vec<String> = args.collect();
 
     let result = match cmd.as_str() {
-        "check" => cargo(&["check"]),
-        "build" => cargo(&["build"]),
-        "rel" | "release" => cargo(&["build", "--release"]),
-        "fmt" => cargo(&["fmt", "--all"])
-            .and_then(|()| root_cargo(&["fmt", "--all"]))
-            .and_then(|()| xtask_cargo(&["fmt", "--all"]))
-            .and_then(|()| bsp_cargo(&["fmt", "--all"])),
-        "fmt-check" => cargo(&["fmt", "--all", "--", "--check"])
-            .and_then(|()| root_cargo(&["fmt", "--all", "--", "--check"]))
-            .and_then(|()| xtask_cargo(&["fmt", "--all", "--", "--check"]))
-            .and_then(|()| bsp_cargo(&["fmt", "--all", "--", "--check"])),
-        // `--all-targets` pulls in the test harness, which needs std on a
-        // no_std thumb target; the firmware has one bin and no lib.
-        // 根 workspace（算法层）与 xtask 也要过：`-D warnings` 把文档与 clippy
-        // 提示一律升级为错误，测试目标同样拦。
-        "clippy" => cargo(&["clippy", "--bins", "--", "-D", "warnings"])
-            .and_then(|()| {
-                root_cargo(&[
-                    "clippy",
-                    "--workspace",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ])
-            })
-            .and_then(|()| xtask_cargo(&["clippy", "--all-targets", "--", "-D", "warnings"]))
-            // bsp 是 no_std lib：`--all-targets` 会拉 host 测试装置而链接失败，只查 lib。
-            .and_then(|()| bsp_cargo(&["clippy", "--", "-D", "warnings"])),
+        "check" => each_workspace(|ws| cargo_in(ws.dir, "check", ws.lint_targets, &[], &[])),
+        "build" => cargo(&["build", "--locked"]),
+        "rel" | "release" => cargo(&["build", "--release", "--locked"]),
+        "fmt" => each_workspace(|ws| fmt_in(ws.dir, &[])),
+        "fmt-check" => each_workspace(|ws| fmt_in(ws.dir, &["--", "--check"])),
+        // `-D warnings` 把文档与 clippy 提示一律升级为错误，测试目标同样拦。
+        "clippy" => each_workspace(|ws| {
+            cargo_in(ws.dir, "clippy", ws.lint_targets, &["-D", "warnings"], &[])
+        }),
         // 根 workspace（host crate）的回归测试，不是 firmware；xtask 的检查器也要自测。
-        "test" => root_cargo(&["test", "--workspace"]).and_then(|()| xtask_cargo(&["test"])),
-        // 文档门禁：根 workspace 全量 rustdoc，任何警告即失败。
-        "doc" => doc_check(),
+        "test" => cargo_in(".", "test", &["--workspace"], &[], &[])
+            .and_then(|()| cargo_in(XTASK, "test", &[], &[], &[])),
+        // 文档门禁：四个 workspace 的 rustdoc，任何警告即失败。
+        "doc" => each_workspace(|ws| {
+            cargo_in(
+                ws.dir,
+                "doc",
+                &[&["--no-deps"], ws.doc_targets].concat(),
+                &[],
+                &[("RUSTDOCFLAGS", "-D warnings")],
+            )
+        }),
         "size" => size(),
         // `probe-rs run` comes from software/firmware/.cargo/config.toml (single source).
-        "flash" => cargo(&["run", "--release"]),
+        "flash" => cargo(&["run", "--release", "--locked"]),
         "rtt" => rtt(&rest),
         // 台架主入口：编译 + 烧录 + 从复位开始抓 RTT，同时落一份日志。
         "hil" => hil(&rest),
@@ -105,26 +132,39 @@ fn main() -> ExitCode {
     }
 }
 
+/// `AGENTS.md` §2 对外承诺的十条门禁子命令（H7 用来比对文档与分发器一致）。
+pub(crate) const GATE_COMMANDS: [&str; 10] = [
+    "test",
+    "check",
+    "fmt-check",
+    "clippy",
+    "rel",
+    "size",
+    "arch",
+    "doc",
+    "hygiene",
+    "tier",
+];
+
+/// 验证类命令覆盖的四个独立 workspace 目录（H7 用来校验 `Cargo.lock` 齐全）。
+pub(crate) const WORKSPACE_DIRS: [&str; 4] = [FW, ".", XTASK, BSP];
+
 fn help() {
     println!(
         "\
 usage: cargo xtask <command> [args]
 
-  check       cargo check (dev profile)
-  build       cargo build (dev profile)
-  rel         cargo build --release           (the acceptance profile)
-  fmt         cargo fmt --all                (firmware + root + xtask + bsp)
-  fmt-check   cargo fmt --all -- --check      (CI; same four workspaces)
-  clippy      cargo clippy --bins -- -D warnings   (firmware)
-              then cargo clippy --workspace --all-targets -- -D warnings (root)
-              then cargo clippy --all-targets -- -D warnings (xtask)
-              then cargo clippy -- -D warnings (bsp; no_std lib has no host tests)
-  test        cargo test --workspace         (root workspace, host)
-              then cargo test (xtask checker self-tests)
-  doc         cargo doc --no-deps --workspace (RUSTDOCFLAGS=-D warnings)
-  size        build --release, then print ELF sections and flash image
+  check       cargo check --locked            (firmware + root + xtask + bsp)
+  build       cargo build --locked            (firmware, dev profile)
+  rel         cargo build --release --locked  (firmware, acceptance profile)
+  fmt         cargo fmt --all                 (firmware + root + xtask + bsp)
+  fmt-check   cargo fmt --all -- --check      (same four workspaces)
+  clippy      cargo clippy --locked -- -D warnings (all four workspaces)
+  test        cargo test --locked --workspace (root) + cargo test --locked (xtask)
+  doc         cargo doc --locked --no-deps    (all four workspaces, -D warnings)
+  size        build --release --locked, then print ELF sections and flash image
               against the FLASH length in software/firmware/memory.x
-  flash       cargo run --release (probe-rs runner from .cargo/config.toml)
+  flash       cargo run --release --locked (probe-rs runner from .cargo/config.toml)
   rtt         probe-rs attach --chip <chip from .cargo/config.toml> [args]
   hil [--boot-freeze] [--enable-zero] [--encoder-fsm] [--safety]
               build + flash + RTT from reset; log to .scratch/hil/run.log
@@ -137,49 +177,56 @@ usage: cargo xtask <command> [args]
   dac <1|2> <code>
               hold DAC1 channel on the target (e.g. `dac 2 4095` for TP2)
   arch        architecture invariants, pure Rust (docs/software-
-              software-architecture.md §9): I1 dependency direction, I2 unsafe,
-              I3 no heap; FAILs if the release ELF is missing
-  hygiene     collaboration checks (docs/archive/agent-guardrails.md):
-              H2 TODO(owner, trigger), H5 comment markers,
-              H4 every module file listed in the architecture doc,
-              H6 module registry: unique four-axis ID and owner per file
-  tier [base] H3 tier gate: Tier B paths (software/firmware/, software/bsp/, system/,
-              app/) changed vs `base` (default origin/main or $TIER_BASE)
-              need a `HIL: PASS` line in .scratch/handoff.md"
+              architecture.md §9): I1 layer dependency matrix (contracts/algorithms/bsp),
+              I2 unsafe whitelist, I3 no heap, I4 20 kHz ISR purity, I7 FSM owner
+  hygiene     collaboration & control-doc checks (docs/archive/agent-guardrails.md):
+              H2 TODO(owner, trigger), H4 file tree, H5 comment markers,
+              H6 module registry, H7 control-doc links/paths/command sync
+  tier [base] H3 tier gate: code/config changes under Tier B paths vs `base`
+              (default origin/main or $TIER_BASE) require a NEW `HIL: PASS`
+              line added in `base...HEAD` of .scratch/handoff.md"
     );
 }
 
+/// firmware 产物类命令（build / rel / run）；调用方自己带 `--locked`。
 fn cargo(args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(FW).args(args);
     run(&mut cmd)
 }
 
-/// Runs cargo in the repo root workspace (contracts + algorithms), not firmware.
-fn root_cargo(args: &[&str]) -> Result<(), String> {
-    run(Command::new("cargo").args(args))
+/// 按 [`WORKSPACES`] 顺序执行，遇到第一个失败即停。
+fn each_workspace(f: impl Fn(&Workspace) -> Result<(), String>) -> Result<(), String> {
+    WORKSPACES.iter().try_for_each(|ws| {
+        println!("xtask: [{}]", ws.dir);
+        f(ws)
+    })
 }
 
-/// Runs cargo in `software/xtask`（独立 host workspace）。门禁工具自己也要过门禁：
-/// 否则 `fmt-check`/`clippy` 永远检查不到写检查器的那份代码。
-fn xtask_cargo(args: &[&str]) -> Result<(), String> {
+/// 在 `dir` 里跑 `cargo <sub> --locked <targets> [-- <tail>]`。
+///
+/// `--locked` 让每个 workspace 都按入库的 `Cargo.lock` 解析依赖：lock 过期或缺失即失败，
+/// 而不是悄悄换一套依赖版本通过门禁。
+fn cargo_in(
+    dir: &str,
+    sub: &str,
+    targets: &[&str],
+    tail: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(XTASK).args(args);
+    cmd.current_dir(dir).arg(sub).arg("--locked").args(targets);
+    if !tail.is_empty() {
+        cmd.arg("--").args(tail);
+    }
+    cmd.envs(envs.iter().copied());
     run(&mut cmd)
 }
 
-/// Runs cargo in `software/bsp`（独立 thumb workspace，目标由它自己的 `.cargo/config.toml` 决定）。
-fn bsp_cargo(args: &[&str]) -> Result<(), String> {
+/// `cargo fmt` 不解析依赖，没有 `--locked`。
+fn fmt_in(dir: &str, tail: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(BSP).args(args);
-    run(&mut cmd)
-}
-
-/// `cargo doc` 零警告：rustdoc 警告一律升级为错误。
-fn doc_check() -> Result<(), String> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["doc", "--no-deps", "--workspace"])
-        .env("RUSTDOCFLAGS", "-D warnings");
+    cmd.current_dir(dir).args(["fmt", "--all"]).args(tail);
     run(&mut cmd)
 }
 
@@ -291,7 +338,7 @@ fn build_target() -> Result<String, String> {
 }
 
 fn size() -> Result<(), String> {
-    cargo(&["build", "--release"])?;
+    cargo(&["build", "--release", "--locked"])?;
 
     let elf = elf_path()?;
     let elf = elf
@@ -387,7 +434,7 @@ fn flash_len() -> Result<u64, String> {
 }
 
 fn rtt(rest: &[String]) -> Result<(), String> {
-    cargo(&["build", "--release"])?;
+    cargo(&["build", "--release", "--locked"])?;
     let chip = chip_name()?;
     // probe-rs attach wants the ELF (for defmt symbol decoding), and paths are
     // resolved from the firmware dir, same as the `flash` runner.
@@ -503,9 +550,15 @@ fn hil(args: &[String]) -> Result<(), String> {
         features.push("hil-calib-test");
     }
     if features.is_empty() {
-        cargo(&["build", "--release"])?;
+        cargo(&["build", "--release", "--locked"])?;
     } else {
-        cargo(&["build", "--release", "--features", &features.join(",")])?;
+        cargo(&[
+            "build",
+            "--release",
+            "--locked",
+            "--features",
+            &features.join(","),
+        ])?;
     }
     let chip = chip_name()?;
     let elf = elf_path()?;

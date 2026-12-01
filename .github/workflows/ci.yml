@@ -23,19 +23,18 @@ jobs:
       # `cargo xtask size` uses llvm-size/llvm-objcopy from this component.
       - run: rustup component add llvm-tools
       - run: cargo xtask fmt-check
+      - run: cargo xtask check
       - run: cargo xtask clippy
       - run: cargo xtask rel
       - run: cargo xtask size
-      # Host workspace regression tests, then the docs and architecture invariants.
+      # Host workspace + xtask checker self-tests, four-workspace rustdoc, and arch invariants.
       - run: cargo xtask test
       - run: cargo xtask doc
       - run: cargo xtask arch
-      # H2/H4/H5/H6: no ownerless TODO, no history/process comments, every module
-      # file listed in docs/software-architecture.md.
+      # H2/H4/H5/H6/H7: TODO ownership, module tree, comment markers, registry, control-doc truth & lockfiles.
       - run: cargo xtask hygiene
-      # H3: Tier B paths (software/firmware/, software/bsp/, software/system/, software/app/) need a
-      # `HIL: PASS` line in .scratch/handoff.md. A FAIL here is the gate
-      # working: keep the change on a hil-pending branch instead.
+      # H3: Tier B build/flash inputs changed vs base require a NEW `HIL: PASS`
+      # line added in `base...HEAD` of .scratch/handoff.md.
       - name: Tier gate (push)
         if: github.event_name == 'push'
         run: cargo xtask tier "${{ github.event.before }}"
