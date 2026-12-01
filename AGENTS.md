@@ -1,9 +1,9 @@
 # mit-motor 仓库规范（工程红线 + 门禁）
 
 > 本文件是《开发规范 v2.0》`RULES.md` 的**寄生位**（§6.1：存量仓库不另建 `RULES.md`，避免多源漂移）。
-> 上位法：`C:\Users\33696\.agents\AGENTS.md`。规格事实表 → [`docs/INDEX.md`](docs/INDEX.md)。
+> 上位法：`~/.agents/AGENTS.md`。规格事实表 → [`docs/INDEX.md`](docs/INDEX.md)。
 > 活跃 Thread 与交接 → [`.scratch/handoff.md`](.scratch/handoff.md)。
->
+> 上游参考实现清单 → [`docs/archive/reference-implementations.md`](docs/archive/reference-implementations.md)。
 > 新增条款必须过三问：**没它会失效吗？能合并进现有条款吗？6 个月后还用吗？**
 
 ## 0. 开工先定模式（意图分级）
@@ -13,8 +13,8 @@
 | **A 探针** | 摸底 embassy/PAC 行为、验证寄存器映射、实测外设怪癖 | 免门禁，限时 10–30 min，代码即用即抛，只把实测事实写进 `docs/INDEX.md` |
 | **B 生产** | 算法、状态机、跨模块契约、中断/共享写 | 五步闭环：对齐 → 空壳脚手架冻结 → 派发 → 分级审核 → 归档 |
 
-**本仓库当前阶段的事实**：无 G474RBT6 实板（PCB14 上是 G491RET6，且未焊 G474）。
-因此 `bsp` 与一切"上板行为"结论只能是模式 A 或 `PENDING_HIL`，**不得报"已验证"**。
+**本仓库当前台架事实**：Schematic14_1 实板已贴装 **STM32G474RBT3**（与网表标注的 G474RBT6 同晶圆 LQFP64 双 bank 128 KB，仅温度等级 `-40..125 °C`；旧 PCB14 为 G491RET6），两片 MT6701 已焊，**未装磁铁、未接电机**。
+因此仅在 [`.scratch/handoff.md`](.scratch/handoff.md) §3 有本次新增实测记录的项可报 `HIL: PASS`；未上板或涉及磁铁/电机负载的 `bsp`/`firmware` 改动一律只能标 `PENDING_HIL`，**严禁把编译或宿主机单测通过报成“真机已验证”**。
 
 ## 1. 底层物理铁律（PRE）
 
@@ -51,26 +51,26 @@
 
 ## 2. 门禁命令（唯一入口 `cargo xtask`）
 
-**现在可用（2026-11-21 复核）**：
+**现在可用（2026-12-01 复核，全部带 `--locked`）**：
 
 ```sh
-cargo xtask test        # = cargo test --workspace：host 单测（条数以命令输出为准）
-cargo xtask check       # cargo check
-cargo xtask fmt-check   # rustfmt --check
-cargo xtask clippy      # firmware + 根 workspace 各一遍 clippy -D warnings
-cargo xtask rel         # release 构建（验收构型）
+cargo xtask test        # 根 workspace host 单测 + xtask 检查器自测（条数以命令输出为准）
+cargo xtask check       # 四个 workspace（firmware / 根 / xtask / bsp）全量 cargo check
+cargo xtask fmt-check   # 四个 workspace rustfmt --check
+cargo xtask clippy      # 四个 workspace clippy -D warnings
+cargo xtask rel         # firmware release 构建（验收构型）
 cargo xtask size        # .text/.rodata/.data/.bss + 镜像 vs memory.x
-cargo xtask arch        # 架构不变量 I1/I2/I3/I4/I7（纯 Rust：software/xtask/src/checks.rs，不经 bash）
-cargo xtask doc         # cargo doc --no-deps + RUSTDOCFLAGS=-D warnings（注释规范见 docs/archive/comment-style.md）
-cargo xtask hygiene     # H2 无主 TODO / H5 注释标记 / H4 文件架构 / H6 模块 ID+owner+state 注册表
-cargo xtask tier        # H3：Tier B 路径有改动且无 HIL 证据时 FAIL（基线缺省 origin/main 或 $TIER_BASE）
+cargo xtask arch        # 架构不变量 I1（三层依赖矩阵）/I2/I3/I4/I7（software/xtask/src/checks.rs）
+cargo xtask doc         # 四个 workspace cargo doc --no-deps + RUSTDOCFLAGS=-D warnings
+cargo xtask hygiene     # H2 无主 TODO / H4 文件树 / H5 注释标记 / H6 模块注册表 / H7 控制文档与 lockfile
+cargo xtask tier        # H3：Tier B 改动在 base...HEAD 无本次新增 HIL: PASS 记录即 FAIL
 ```
 
-H1–H6 的判定边界与已知限制、S1–S3 软协议 → [`docs/archive/agent-guardrails.md`](docs/archive/agent-guardrails.md)。
+H1–H7 的判定边界与已知限制、S1–S3 软协议 → [`docs/archive/agent-guardrails.md`](docs/archive/agent-guardrails.md)。
 本节的命令是唯一入口，本文不复写实现细节。
 
 **未落地 —— 禁止在任何文档里当作"已有"引用**：`tools/replay`、`board.yaml`、`self_test`、
-`doc_check.py`、任何 HIL 结果；`system`/`app` 未建，`bsp` 的 `bus_encoder`/`Board::init`
+`doc_check.py`、带磁铁/带电机的闭环 HIL 结果；`system`/`app` 未建，`bsp` 的 `Board::init`
 仍是 `todo!()`，`arch` 实现 I1/I2/I3/I4/I7，I5–I6 无检查实现。新建它们属于 Thread 的一部分，落地后才进本节。
 
 **Worker 交付封顶线（Level 2.5）**：上述命令全绿 + 回执附命令原文输出 + 触及文件清单。
@@ -102,5 +102,11 @@ H1–H6 的判定边界与已知限制、S1–S3 软协议 → [`docs/archive/ag
 ## 5. 上下文装载（换会话不断档）
 
 新会话固定读：本文件 → `docs/INDEX.md` → `.scratch/handoff.md` → 跑 `cargo xtask test && cargo xtask check`。
+凡涉及编码、重构、门禁、契约或代码审查，动手前必读 [`.agents/skills/mit-motor-governance/SKILL.md`](.agents/skills/mit-motor-governance/SKILL.md)。
 输出 5 行启动简报（阶段 / 本会话验收门 / 不做的事 / 门禁结果 / 待裁决项）后再动手。
 长日志外存文件，对话内只留路径指针。
+
+
+## 6. Complexity Budget
+每增加一个配置项、抽象层、模块边界或扩展接口，都必须说明它解决了什么真实问题，以及为什么现有机制无法解决。
+如果不能证明新增复杂度带来的收益大于其理解、维护、测试和组合成本，就不应该引入。

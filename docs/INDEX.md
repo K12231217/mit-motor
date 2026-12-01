@@ -7,8 +7,8 @@
 
 | 项 | 值 |
 |---|---|
-| 主控 | STM32G474RBT6，LQFP64，128 KB Flash / 128 KB SRAM；链接只用 bank 1（64 KB）+ SRAM1/2（96 KB），理由与地址洞见 `software/firmware/memory.x` |
-| 板卡 | 2026-11-27 最新网表 `hardware/pcb/Netlist_Schematic14_1_2026-11-27.tel`；PCB14 是 G491RET6 旧板 |
+| 主控 | 网表标注 STM32G474RBT6，台架实焊 **STM32G474RBT3**（同晶圆 LQFP64，双 bank 128 KB Flash / 128 KB SRAM，温度等级 `-40..125 °C`）；链接只用 bank 1（64 KB）+ SRAM1/2（96 KB），理由与地址洞见 `software/firmware/memory.x` |
+| 板卡 | 2026-11-27 最新网表 `hardware/pcb/Netlist_Schematic14_1_2026-11-27.tel`（已回板贴装 G474RBT3 + 双 MT6701，未装磁铁/电机；旧 PCB14 为 G491RET6） |
 | 驱动 | MP6540HA（`MP6540HGU-A-Z`），HS/LS 六电平输入，无 EN、无内部死区 |
 | 电流采样 | 片内 OPAMP1/2/3 follower 接 SOx；标度唯一源 `contracts::motor::config_hw::SOX_AMPS_PER_LSB` |
 | 相序 | 唯一源 HR §3.1（最新网表）；代码按该表写，本表不复写 |
@@ -46,7 +46,7 @@
 | 06 | 估计器放 `algorithms`，`contracts` 只留事实 | 已定 |
 | 07 | 论文 = Retianza 2023 复现 + 可信门控 + 可辨识性边界 | 已定 |
 | 08 | SPI1 单一所有者：aux 编码器并入 `current` | 已定 |
-| 09 | 迁移矩阵放 `algorithms`；标定档案 bank 2 双槽 | 已定 |
+| 09 | 迁移矩阵放 `algorithms`；标定档案 bank 2 双槽（48 B + CRC-32 + seq 选新） | 已实现 + HIL（`protocol_calib` / `service_calib`，2026-11-28） |
 | 10 | 驱动 move 移交；设备族 enum 静态分发 | 已定 |
 | 11 | 门禁 = 命令 + 唯一真源，不生成第二份地图 | 已定 |
 | 12 | 信号链移植 Apache-2.0，不自己推公式 | 已定 |
@@ -62,6 +62,5 @@
 ## 4. 待裁决
 
 - **nSLEEP 唤醒**：`Pwm::wake` 最多等 100 ms（10×~10 ms 轮询 nFAULT），`enable` 另等 1 ms；缺 MP6540HA 手册对唤醒时间的确认（多次 HIL 未见 nFAULT 抖动）。
-- **标定档案**：`CalibRecord` 字段（board_id/版本/零偏/OVP）+ A/B 新旧判定，决定 `bsp` flash 接口。
 
-已裁决（2026-11-28）：硬件过压 break、死区实测、NTC 三项见 §3 ADR-18/19/20；相序以 HR §3.1 为唯一事实，不列为待裁决。
+已裁决（2026-11-28）：硬件过压 break、死区实测、NTC 三项见 §3 ADR-18/19/20；标定档案 48 B 布局、CRC-32、A/B 选新与 bank 2 擦写见 `contracts::motor::protocol_calib` 与 `bsp::motor::service_calib`（ADR-09，轮次 20 HIL 通过）；相序以 HR §3.1 为唯一事实，不列为待裁决。

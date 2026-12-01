@@ -10,7 +10,7 @@
 
 | # | 不变量 | 检查 |
 |---|---|---|
-| I1 | 依赖单向：`{contracts} ← {bsp, system, algorithms} ← app` | `cargo xtask arch`：`cargo tree -p algorithms` 出现 `bsp`/`embassy-*`/`rtic` 即失败 |
+| I1 | 依赖单向：`{contracts} ← {bsp, system, algorithms} ← app` | `cargo xtask arch`：直接依赖白名单 + 传递黑名单覆盖 `contracts` / `algorithms` / `bsp` |
 | I2 | `unsafe` 只出现在 `software/bsp/src/**` 与 `software/app/src/{fault,sections}.rs` | `cargo xtask arch`：扫 `contracts`/`algorithms`；其余 crate 根写 `#![forbid(unsafe_code)]` |
 | I3 | 无堆：链接产物无 `__rust_alloc` | `cargo xtask arch`：`llvm-nm` 扫 release ELF |
 | I4 | 20 kHz 路径只由硬件事件驱动，**不含 `await`/`defmt`/锁/解包** | `cargo xtask arch`：扫 `firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体 |
@@ -74,7 +74,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `bsp.motor.service_dwt` | `software/bsp/src/motor/service_dwt.rs` | `current @8` | impl | DWT CYCCNT；先开 DCB.TRCENA，再使能计数器 |
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
 | `bsp.motor.service_trace` | `software/bsp/src/motor/service_trace.rs` | `current @8` | impl | PB6/PB7 TP_SYNC、DAC1 残差/冻结；无锁无日志 |
-| `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `init` | impl | bank 2 标定槽读取与 UID；写路径待页号确认（`CALIB_WRITE_ENABLED=false`） |
+| `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `init` | impl | bank 2 标定槽读/擦/写与 UID（`BKER=1` + bank 内页号，`CALIB_WRITE_ENABLED=true`） |
 | `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | scaffold | Board 单实例；构造后 move 移交 |
 | `lib.motor.service_gate` | `software/algorithms/src/motor/service_gate` | `calib @2` | impl | GainGate 唯一写者；组窗不写主窗 |
 | `lib.motor.service_encoder` | `software/algorithms/src/motor/service_encoder` | `current @8` | impl | MT6701 帧判据纯函数；不持有 SPI1 总线 |
@@ -409,14 +409,14 @@ const _: () = assert!(size_of::<Event>() <= 32);
 
 | # | 实现 | 扫描范围 |
 |---|---|---|
-| I1 | `check_deps` | `cargo tree -p algorithms` 的包名/版本两列 |
+| I1 | `check_deps` | `contracts` / `algorithms` / `bsp` 的直接依赖白名单与传递黑名单 |
 | I2 | `check_unsafe` | `software/{contracts,algorithms}/src`（豁免 lint 名 `unsafe_code`） |
 | I3 | `check_no_heap` | `cargo xtask rel` 的 release ELF（`llvm-nm`） |
 | I4 | `check_isr_purity` | `software/firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体 |
 | I7 | `check_fsm_single_owner` | `software/{contracts,algorithms}/src` 的 `MotorState` 命名 |
 
 - Flash/RAM 统计不在 `arch` 里：用 `cargo xtask size`（PRE-09）。
-- 协作门禁用 `cargo xtask hygiene`（H2/H4/H5/H6），细则在
+- 协作与控制文档门禁用 `cargo xtask hygiene`（H2/H4/H5/H6/H7），细则在
   [`agent-guardrails.md`](archive/agent-guardrails.md)；§1.2 的注册表由 H6 解析。
 - **未落地**：MECH-01/02/03/04 的静态 grep 与 `core::fmt` 符号审查——`system`/`app` 建好后
   才接进 `arch`，未建 crate 记 N/A，不计 PASS。

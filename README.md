@@ -4,7 +4,7 @@
 
 ## 硬件
 
-- MCU：STM32G474RBT6（LQFP64，128 KB Flash / 128 KB SRAM）
+- MCU：网表标注 STM32G474RBT6，台架实焊 **STM32G474RBT3**（同晶圆 LQFP64，双 bank 128 KB Flash / 128 KB SRAM）
 - 驱动：MP6540HA（`MP6540HGU-A-Z`，HS/LS 六电平输入，无 EN、无内部死区）
 - 电机：WK4310H，14 对极；编码：双 MT6701（SPI1）
 - 最新网表：`hardware/pcb/Netlist_Schematic14_1_2026-11-27.tel`（引脚以 `docs/hardware-requirements.md` §3.1 为准）
@@ -15,25 +15,28 @@
 software/
   contracts/     接口事实（零依赖、host 可测）
   algorithms/    算法层（gate/encoder/fsm/foc/svpwm/sense/pid/current/supervisor）
-  bsp/           thumb 板级层（clock/pwm 已实现；adc/encoder/dwt 待实现）
-  firmware/      RTIC + embassy 应用（当前 S0 bring-up）
+  bsp/           thumb 板级层（clock/pwm/adc/encoder/dwt/timebase/trace/calib；Board::init 为脚手架）
+  firmware/      RTIC + embassy 应用（bring-up 与台架探针）
   xtask/         唯一构建/门禁/台架入口
 hardware/pcb/    网表、BOM、CubeMX
 mechanical/      装配/CAD/BOM
 docs/            SPEC、硬件/软件冷数据、archive
 tools/           本地脚本
+.agents/         模块治理 skill 与生命周期门禁 hook
 ```
 
 ## 开发入口
 
 ```sh
-cargo xtask check        # cargo check
-cargo xtask rel          # release 构建（验收构型）
+cargo xtask check        # 四 workspace 全量 cargo check --locked
+cargo xtask rel          # firmware release 构建（验收构型，--locked）
 cargo xtask size         # Flash/RAM 与预算
-cargo xtask test         # host workspace 单测
-cargo xtask clippy       # -D warnings
-cargo xtask arch         # I1/I2/I3/I7
-cargo xtask hygiene      # H2/H4/H5/H6
+cargo xtask test         # host workspace 单测 + xtask 检查器自测
+cargo xtask clippy       # 四 workspace clippy -D warnings
+cargo xtask doc          # 四 workspace rustdoc -D warnings
+cargo xtask arch         # I1/I2/I3/I4/I7
+cargo xtask hygiene      # H2/H4/H5/H6/H7
+cargo xtask tier         # H3：Tier B 改动需 base...HEAD 新增 HIL: PASS 记录
 cargo xtask flash        # probe-rs（芯片名在 software/firmware/.cargo/config.toml）
 cargo xtask hil          # 编译+烧录+RTT，日志落 .scratch/hil/run.log
 cargo xtask hil --boot-freeze  # 复位后 TP2/PB7 保持约 1 s，便于探头抓

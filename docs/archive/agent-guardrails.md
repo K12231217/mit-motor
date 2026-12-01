@@ -21,16 +21,17 @@
 
 | ID | 规则 | 命令 | 状态 |
 |---|---|---|---|
-| H1 | 依赖只能按 `contracts ← user ← app` 单向 | `cargo xtask arch`（I1） | 有限：只覆盖已存在的 crate |
-| H2 | 错误与未完成项不得静默 | `cargo xtask clippy`（两个 workspace，`-D warnings`）+ `cargo xtask hygiene`（H2） | PASS |
-| H3 | 硬件耦合改动无台架证据不得进 main | `cargo xtask tier [base]` | PASS（当前分支按设计 FAIL，见 H3） |
+| H1 | 依赖只能按 `contracts ← {bsp, system, algorithms} ← app` 单向 | `cargo xtask arch`（I1：三层直接白名单 + 传递黑名单） | 有限：覆盖已存在的 `contracts`/`algorithms`/`bsp` |
+| H2 | 错误与未完成项不得静默 | `cargo xtask clippy`（四个 workspace，`-D warnings`）+ `cargo xtask hygiene`（H2） | PASS |
+| H3 | 硬件耦合改动无本次新增台架证据不得进 main | `cargo xtask tier [base]` | PASS |
 | H4 | 新模块必须写进文件架构唯一真源 | `cargo xtask hygiene`（H4） | PASS |
-| H5 | 注释不得承载历史、流程状态或补丁合理化 | `cargo xtask hygiene`（H5）+ `docs/comment-style.md` | 有限：按行级注释文本判 |
-| H6 | 模块名由四轴推导，且每个文件只有一个 owner | `cargo xtask hygiene`（H6）+ `docs/software-architecture.md` §1.1/§1.2 | PASS：31 模块 / 40 文件 |
+| H5 | 注释不得承载历史、流程状态或补丁合理化 | `cargo xtask hygiene`（H5）+ `docs/archive/comment-style.md` | 有限：按行级注释文本判 |
+| H6 | 模块名由四轴推导，且每个文件只有一个 owner | `cargo xtask hygiene`（H6）+ `docs/software-architecture.md` §1.1/§1.2 | PASS |
+| H7 | 活跃控制文档无本机路径/断链，门禁表与 xtask 一致，四份 `Cargo.lock` 齐全 | `cargo xtask hygiene`（H7） | PASS |
 
 ### H1 依赖边界
 
-- 落点：`cargo xtask arch` 的 I1（`cargo tree -p algorithms` 里不得出现 `bsp`/`embassy-*`/`rtic`）、
+- 落点：`cargo xtask arch` 的 I1（`contracts` 零依赖、`algorithms` 仅依赖 `contracts`、`bsp` 直接白名单 + 传递黑名单禁止反向依赖 `algorithms`/`mit-motor`/`rtic`/`embassy-executor`）、
   I2（`contracts` 与 `algorithms` 零 `unsafe`）。
 - 限制：`bsp` 已建（T-011 脚手架），I2 仍只扫零 `unsafe` 的 `contracts`/`algorithms`
   （`bsp` 是 `unsafe` 白名单，不进 I2）；`hygiene` 的扫描根已含 `software/bsp/src`。
@@ -53,9 +54,9 @@
 | Tier | 路径 | 合入条件 |
 |---|---|---|
 | A | 其余（`software/contracts/`、`software/algorithms/`、`docs/`、`software/xtask/`、`.github/`） | Host 测试 + 固件编译 + `arch/hygiene` 全绿；`HIL: NOT_RUN` 可接受 |
-| B | `software/firmware/`、`software/bsp/`、`software/system/`、`software/app/` | 必须有台架证据：`.scratch/handoff.md` §3 里独占一行、以 `HIL: PASS` 开头的记录 |
+| B | `software/firmware/`、`software/bsp/`、`software/system/`、`software/app/`（排除 `.gitignore`、`*.md` 与纯库 `software/bsp/Cargo.lock`） | 必须有本次台架证据：`git diff -U0 <base>...HEAD -- .scratch/handoff.md` 净新增一行 `HIL: PASS <日期/说明>` |
 
-- 命令语义：`cargo xtask tier [base]` 比较 `base...HEAD` 的改动文件名；`base` 缺省取
+- 命令语义：`cargo xtask tier [base]` 比较 `base...HEAD` 的改动文件名与 `handoff.md` 净新增证据行（存量旧记录与搬行不算）；`base` 缺省取
   `$TIER_BASE`，再退 `origin/main`。基线是空提交（新分支）直接 PASS。
 - Tier B 边界：`software/firmware/memory.x`（链接器内存区）与 `software/firmware/Cargo.toml`（目标/依赖）
   同属硬件耦合，不是「只改配置」。本分支 `feat/contracts-and-gate` 就是活例：两个文件在改动里，
@@ -87,9 +88,15 @@
 
 - 落点：`hygiene` H6 解析 `docs/software-architecture.md` §1.2 的 `module-registry` 表。
 - 判据：每个 `*.rs` 文件恰好被一个 path 前缀覆盖；模块 ID 必须是
-  `<layer>.<domain>.<role>[_<qualifier>]` 且四轴取自 §1.1 的闭集；ID 唯一；owner/contract 非空。
+  `<layer>.<domain>.<role>[_<qualifier>]` 且四轴取自 §1.1 的闭集；ID 唯一；owner/contract 非空；`state` 与裸 `todo!()` 一致。
 - 限制：path 只是存储位置，存量目录名不强制等于 qualifier；搬目录不改 ID。新增模块必须先登记，
   否则 H6 直接 FAIL——名字不能靠 review 口头约定。
+
+### H7 控制文档与可复现性契约
+
+- 落点：`hygiene` H7 扫描全部活跃 Markdown（跳过 `docs/archive`、`docs/ref`、`docs/DS_stm32g474rb`、`hardware` 与非 `handoff.md` 的 `.scratch`）。
+- 判据：活跃文档零盘符本机路径（`C:\`、`D:/` 等）；全部相对链接在仓库内存在且不指向 gitignore 目录；`AGENTS.md` 必含 `INDEX.md`、`handoff.md`、`mit-motor-governance/SKILL.md` 指针且 §2 命令代码块与 `xtask::GATE_COMMANDS` 集合完全一致；四个 workspace 的 `Cargo.lock` 均在磁盘且未被 `.gitignore` 忽略。
+- 限制：不校验散文陈述句的业务真假（如芯片尾缀、ADR 结论），这类语义漂移仍靠 S1 与人工拍板。
 
 ## 2. 软协议
 

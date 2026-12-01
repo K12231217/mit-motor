@@ -47,7 +47,7 @@ pub struct TraceFrame {
     pub ic_raw: u16,
     /// 残差，LSB（有符号）。
     pub r_lsb: i16,
-    /// [`TRACE_FLAG_FROZEN`] / [`TRACE_FLAG_SELFTEST`] 位。
+    /// [`TRACE_FLAG_FROZEN`] 位。
     pub flags: u8,
     /// 保留，写 0。
     pub _rsvd: u8,

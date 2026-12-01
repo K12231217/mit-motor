@@ -14,7 +14,7 @@
 ## 2. 当前工作区
 
 - 代码已按用途分组：`software/{contracts,algorithms,bsp,firmware,xtask}`；硬件资料 `hardware/pcb/`。
-- 最新网表：`hardware/pcb/Netlist_Schematic14_1_2026-11-27.tel`（以此为准）。
+- 最新网表：`hardware/pcb/Netlist_Schematic14_1_2026-11-27.tel`（以此为准）；台架实板贴装 **STM32G474RBT3**（与 RBT6 同晶圆双 bank 128 KB）+ 双 MT6701，未装磁铁、未接电机，§3 全部 HIL 记录均在该实板上测得。
 - T-012 的代码/文档改动与目录重排同批提交；`main` 仍只读回、不 `enable`。
 - T-010（远端）已并入：载波保持 20 kHz，`SinCos`/`PiOutput`/`1/vbus` 缓存等 P0/P1 优化保留。
 - 引脚/测试点只查 `docs/hardware-requirements.md` §3.1 / §4.3 / §5；不复制到别处。
@@ -134,5 +134,4 @@ HIL: PASS 2026-11-28 标定档案读取与 A/B 选择（`--calib-test`）
 
 - nSLEEP 唤醒时间缺 MP6540HA 手册确认（现实现：`wake` ≤100 ms 轮询 nFAULT，`enable` 另等 1 ms；多次 HIL 未见抖动）。
 - T-013 的 A/C 映射由 HR §3.1 固定（本文件不复写引脚），不作为 HIL 项。
-- `CalibRecord` 字段集与 A/B 新旧判定（决定 `bsp` flash 接口）。
-- 已裁决 2026-11-28：硬件过压 break（只做软件 OVP）、死区（暂不 LA 实测，保持 500 ns）、NTC（不装）→ INDEX §3 ADR-18/19/20。
+- 已裁决 2026-11-28：硬件过压 break（只做软件 OVP）、死区（暂不 LA 实测，保持 500 ns）、NTC（不装）→ INDEX §3 ADR-18/19/20；标定档案 `CalibRecord` 48 B 布局、CRC-32、seq A/B 选新与 bank 2 擦写 → `protocol_calib` / `service_calib`（轮次 20 HIL 通过）。
