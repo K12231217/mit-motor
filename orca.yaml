@@ -1,0 +1,18 @@
+# Orca local workspace setup for mit-motor (Windows + omp / antigravity).
+# Runs idempotently on new worktrees to verify the pinned Rust embedded target/components
+# and pre-fetch locked crates across all four independent workspaces.
+# Invokes PowerShell explicitly so setup stays resilient to cmd.exe PATH quoting quirks.
+scripts:
+  setup: >-
+    powershell -NoProfile -Command "$ErrorActionPreference='Stop';
+    foreach ($cmd in @(
+    @('rustup','target','add','thumbv7em-none-eabihf'),
+    @('rustup','component','add','rustfmt','clippy','llvm-tools'),
+    @('cargo','fetch','--locked'),
+    @('cargo','fetch','--locked','--manifest-path','software/xtask/Cargo.toml'),
+    @('cargo','fetch','--locked','--manifest-path','software/bsp/Cargo.toml'),
+    @('cargo','fetch','--locked','--manifest-path','software/firmware/Cargo.toml')
+    )) {
+    & $cmd[0] $cmd[1..($cmd.Length-1)];
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }"
