@@ -666,6 +666,14 @@ fn compile_crate_obj(
     target_dir: &str,
     emit_stack_sizes: bool,
 ) -> Result<PathBuf, String> {
+    let abs_dir = std::env::current_dir()
+        .map_err(|e| format!("cannot get cwd: {e}"))?
+        .join(target_dir);
+    std::fs::create_dir_all(&abs_dir)
+        .map_err(|e| format!("cannot create {}: {e}", abs_dir.display()))?;
+    let obj_path = abs_dir.join(format!("{}.o", pkg.replace('-', "_")));
+    let emit_arg = format!("--emit=obj={}", elf_str(&obj_path)?);
+
     let mut cmd = Command::new("cargo");
     cmd.current_dir(".").args([
         "rustc",
@@ -679,7 +687,7 @@ fn compile_crate_obj(
         pkg,
         "--lib",
         "--",
-        "--emit=obj",
+        &emit_arg,
         "-C",
         "codegen-units=1",
     ]);
@@ -688,32 +696,10 @@ fn compile_crate_obj(
     }
     crate::run(&mut cmd)?;
 
-    let deps_dir = Path::new(target_dir)
-        .join("thumbv7em-none-eabihf")
-        .join("release")
-        .join("deps");
-    let stem = format!("{}-", pkg.replace('-', "_"));
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    let entries = std::fs::read_dir(&deps_dir)
-        .map_err(|e| format!("cannot read {}: {e}", deps_dir.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with(&stem) && name.ends_with(".o") {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            candidates.push((mtime, path));
-        }
+    if !obj_path.is_file() {
+        return Err(format!("未生成目标对象 {}", obj_path.display()));
     }
-    candidates.sort_by_key(|(m, _)| *m);
-    candidates
-        .pop()
-        .map(|(_, p)| p)
-        .ok_or_else(|| format!("未在 {} 找到 `{stem}*.o`", deps_dir.display()))
+    Ok(obj_path)
 }
 
 fn check_symbol_audit_quota(info: &FnInfo, quotas: &Quotas) -> Vec<String> {
