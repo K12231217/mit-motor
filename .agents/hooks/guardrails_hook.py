@@ -5,6 +5,8 @@ Single source of truth for all path lists: `governance/policy.json`.
 Honors environment variables:
   - MIT_MOTOR_ROLE: `sandbox-prod` | `sandbox-explore` | `adjudicator` | `` (interactive human)
   - MIT_MOTOR_ALLOW_PATHS: comma/semicolon-separated path prefixes for `sandbox-prod`
+When an env var is unset, the persistent `.scratch/sandbox-role.json` at the worktree
+root supplies `{ "role": ..., "allow_paths": [...] }` so subshells stay mechanically locked.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POLICY_FILE = REPO_ROOT / "governance" / "policy.json"
+SANDBOX_ROLE_FILE = REPO_ROOT / ".scratch" / "sandbox-role.json"
 WATCHED_PATHS = ("software", "docs", "governance", "AGENTS.md", "Cargo.toml", ".agents")
 
 # Commands that touch real J-Link / STM32 / KA3005P hardware — strictly forbidden for sandbox roles.
@@ -70,6 +73,36 @@ def parse_allow_paths(raw: str) -> list[str]:
         if t:
             out.append(t)
     return out
+
+
+def load_sandbox_role() -> tuple[str, list[str]]:
+    """Read the persistent per-worktree role marker, if present and valid."""
+    try:
+        data = json.loads(SANDBOX_ROLE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", []
+    role = str(data.get("role") or "").strip()
+    allow = [
+        str(p).strip().replace("\\", "/")
+        for p in data.get("allow_paths") or []
+        if str(p).strip()
+    ]
+    return role, allow
+
+
+def runtime_role() -> str:
+    """Env var wins; otherwise the on-disk marker survives subshells and new sessions."""
+    env_role = os.environ.get("MIT_MOTOR_ROLE", "").strip()
+    if env_role:
+        return env_role
+    return load_sandbox_role()[0]
+
+
+def runtime_allow_paths() -> list[str]:
+    env_allow = os.environ.get("MIT_MOTOR_ALLOW_PATHS", "")
+    if env_allow.strip():
+        return parse_allow_paths(env_allow)
+    return load_sandbox_role()[1]
 
 
 def evaluate_file_edit(
@@ -174,7 +207,7 @@ def handle_pre_tool_use(payload: dict) -> dict:
     tool = payload.get("toolCall") or {}
     tool_name = tool.get("name", "")
     args = tool.get("args") or {}
-    role = os.environ.get("MIT_MOTOR_ROLE", "").strip()
+    role = runtime_role()
 
     if tool_name == "run_command" or "CommandLine" in args or "command" in args:
         cmd_line = str(args.get("CommandLine") or args.get("command") or "")
@@ -187,7 +220,7 @@ def handle_pre_tool_use(payload: dict) -> dict:
         return {"decision": "allow"}
 
     policy = load_policy()
-    allow_paths = parse_allow_paths(os.environ.get("MIT_MOTOR_ALLOW_PATHS", ""))
+    allow_paths = runtime_allow_paths()
     return evaluate_file_edit(rel, policy, role, allow_paths)
 
 
@@ -213,8 +246,8 @@ def handle_stop(payload: dict) -> dict:
     if status.returncode != 0 or not status.stdout.strip():
         return {"decision": "allow"}
 
-    role = os.environ.get("MIT_MOTOR_ROLE", "").strip()
-    allow_paths = parse_allow_paths(os.environ.get("MIT_MOTOR_ALLOW_PATHS", ""))
+    role = runtime_role()
+    allow_paths = runtime_allow_paths()
 
     if role == "sandbox-prod" and allow_paths:
         cmd = ["cargo", "xtask", "sandbox-check"]

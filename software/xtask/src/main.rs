@@ -10,6 +10,7 @@ mod elf_audit;
 mod fs;
 mod hil_bench;
 mod hygiene;
+mod orchestrate;
 mod policy;
 mod scope;
 mod tier;
@@ -29,6 +30,7 @@ pub(crate) const BSP: &str = "software/bsp";
 /// Distinct circuit-breaker exit codes for mechanical sandbox halting.
 pub(crate) const EXIT_CIRCUIT_SCOPE: u8 = 42;
 pub(crate) const EXIT_CIRCUIT_REPEAT: u8 = 43;
+pub(crate) const EXIT_CONSTITUTIONAL: u8 = 44;
 
 /// Structured xtask error carrying process exit code (1 = normal, 42 = scope/Tier/role break, 43 = repeat break).
 #[derive(Clone, Debug)]
@@ -171,6 +173,7 @@ pub(crate) fn dispatch(cmd: &str, rest: &[String]) -> Result<(), TaskError> {
         "scope-check" => scope::run(rest),
         "sandbox-check" => circuit::run_sandbox_check(rest),
         "circuit-reset" => circuit::run_reset(rest),
+        "orchestrate" => orchestrate::run(rest),
         "verify" => verify(rest),
         "help" | "-h" | "--help" => {
             help();
@@ -242,6 +245,9 @@ usage: cargo xtask <command> [args]
               violation, exit 43 after repeated identical failures)
   circuit-reset
               clear .scratch/circuit-state.json lock (Adjudicator / human only)
+  orchestrate <full|explore|green> [...]
+              one-click exploration -> adjudication -> clean-room prod -> verify ratchet
+              (see `cargo xtask orchestrate help` and .scratch/orchestrate/<run>/REPORT.md)
   scope-check --mode <prod|explore|adjudicator|merge> [--base <ref>] [--allow <p>]...
               [--committed-only] [--allow-constitutional]
               enforce Tier-1 Physical Survival Lock, Tier-2 Oracle/Contract Lock,

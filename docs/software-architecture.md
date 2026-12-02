@@ -426,6 +426,8 @@ const _: () = assert!(size_of::<Event>() <= 32);
 
 - 目标码、软浮点/panic（含 `do_panic`）、间接调用与逐模块配额：`cargo xtask audit [--crate <c>]` 与 `cargo xtask stack [--crate <c>]`（配额真源 `governance/quotas.json`）。
 - 路径锁与角色边界：`cargo xtask scope-check` / `cargo xtask sandbox-check`（策略真源 `governance/policy.json`）。
+- 一键多智能编排：`cargo xtask orchestrate full|explore|green`（`software/xtask/src/orchestrate.rs`），
+  以 `.scratch/orchestrate/<run>/REPORT.md` / `summary.json` / `ESCALATION.md` 为唯一结果真源。
 - Flash/RAM 统计不在 `arch` 里：用 `cargo xtask size`（PRE-09）。
 - 协作与控制文档门禁用 `cargo xtask hygiene`（H2/H4/H5/H6/H7），§1.2 的注册表由 H6 解析。
 

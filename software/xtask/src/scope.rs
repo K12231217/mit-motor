@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::fs::code_only;
-use crate::policy::{matches_any, Policy};
+use crate::policy::{matches_any, resolve_allow_paths, resolve_role, Policy, SandboxRole};
 use crate::{TaskError, EXIT_CIRCUIT_SCOPE};
 
 /// Marker written by `explore` mode so exploratory worktrees can never be merged cleanly.
@@ -58,18 +58,14 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
 
 pub fn check(opts: &ScopeOpts) -> Result<(), TaskError> {
     let policy = Policy::load().map_err(TaskError::generic)?;
-    let role = std::env::var("MIT_MOTOR_ROLE").unwrap_or_default();
+    let disk_role = SandboxRole::load_default();
+    let env_role = std::env::var("MIT_MOTOR_ROLE").ok();
+    let role = resolve_role(env_role.as_deref(), disk_role.as_ref());
 
     let mut allow = opts.allow.clone();
     if allow.is_empty() {
-        if let Ok(env_allow) = std::env::var("MIT_MOTOR_ALLOW_PATHS") {
-            for item in env_allow.split([',', ';']) {
-                let t = item.trim();
-                if !t.is_empty() {
-                    allow.push(t.replace('\\', "/"));
-                }
-            }
-        }
+        let env_allow = std::env::var("MIT_MOTOR_ALLOW_PATHS").ok();
+        allow = resolve_allow_paths(env_allow.as_deref(), disk_role.as_ref());
     }
 
     if opts.mode == Mode::Merge && Path::new(EXPLORATION_MARKER).exists() {

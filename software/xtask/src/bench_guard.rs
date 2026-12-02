@@ -26,7 +26,7 @@ pub struct BenchGuard {
 impl BenchGuard {
     /// Enforce caller role and acquire the machine-wide board lockfile (waiting up to `wait_secs`).
     pub fn acquire(wait_secs: u64) -> Result<Self, TaskError> {
-        let role = std::env::var("MIT_MOTOR_ROLE").unwrap_or_default();
+        let role = crate::policy::runtime_role();
         check_hardware_role(&role)?;
         let path = default_lock_path();
         Self::acquire_at(&path, wait_secs)

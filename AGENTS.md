@@ -39,6 +39,14 @@ cargo xtask hygiene       # H2 无主 TODO / H4 文件树 / H5 注释结构 / H6
 cargo xtask tier          # H3 动态固件依赖 Tier B 门禁 + 结构化 bench-receipt.json 绑定
 ```
 
+### 一键多智能编排（`cargo xtask orchestrate`）
+
+- `cargo xtask orchestrate full --task @task.md`：并行盲探 → Adjudicator 冻结 `orchestrate/<run>/contract` 与配额 → 干净 `prod` 沙盒 → 确定性集成 + `verify` → `orchestrate/<run>/verified`（`--apply` 且当前 checkout 无 tracked 改动时自动合并；`--with-bench` 才跑实板 bench）。
+- `cargo xtask orchestrate explore --task @task.md`：只交付探索结论与冻结契约，不写业务代码。
+- `cargo xtask orchestrate green --slice "<allow_csv>::<crate|none>::<spec>"`：既有契约不变的 Fast Green Lane。
+- 每个沙盒都写 `.scratch/sandbox-role.json`；即使 shell 丢了 `MIT_MOTOR_ROLE` / `MIT_MOTOR_ALLOW_PATHS`，`xtask` 与 `.agents/hooks/guardrails_hook.py` 仍按盘上角色机械锁死。
+- 结果只看 `.scratch/orchestrate/<run>/REPORT.md`、`summary.json`；宪法红线触发时看 `ESCALATION.md`（进程退出码 `44`）。越界/业务补丁 `42`，重复失败 `43`。
+
 ## 3. 三问棘轮过滤器（防规则膨胀）
 
 修复缺陷后，仅当以下三问全为“是”时才允许新增规则或门禁：① 会系统性复发吗？② 爆炸半径大（炸管/破 20 kHz 硬实时/隐蔽并发）吗？③ 能机械落位为编译错误或 `cargo xtask` 失败吗？——任一为“否”则**只修代码，严禁往 `AGENTS.md` 追加自然语言唠叨**。优先级：Rust 类型/可见性 > `cargo xtask` 门禁 > `docs/FOC_CONTRACT.md` 单行硬件事实 > `AGENTS.md`（一进一出）。

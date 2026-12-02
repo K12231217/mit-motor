@@ -7,6 +7,109 @@ use std::path::Path;
 
 pub const POLICY_PATH: &str = "governance/policy.json";
 pub const QUOTAS_PATH: &str = "governance/quotas.json";
+/// Persistent per-worktree role marker written by `cargo xtask orchestrate`.
+pub const SANDBOX_ROLE_PATH: &str = ".scratch/sandbox-role.json";
+
+/// On-disk sandbox role fallback for shells that lost `MIT_MOTOR_ROLE` / `MIT_MOTOR_ALLOW_PATHS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxRole {
+    pub role: String,
+    pub allow_paths: Vec<String>,
+    pub run_id: String,
+}
+
+impl SandboxRole {
+    pub fn load_default() -> Option<Self> {
+        Self::load_from(Path::new(SANDBOX_ROLE_PATH))
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let json = parse_json(&text).ok()?;
+        let role = json.get("role").and_then(Json::as_str)?.trim().to_string();
+        if role.is_empty() {
+            return None;
+        }
+        let allow_paths = json
+            .get("allow_paths")
+            .and_then(Json::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Json::as_str)
+                    .map(|s| s.trim().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let run_id = json
+            .get("run_id")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Some(Self {
+            role,
+            allow_paths,
+            run_id,
+        })
+    }
+
+    pub fn write_to(
+        path: &Path,
+        role: &str,
+        allow_paths: &[String],
+        run_id: &str,
+    ) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let paths = allow_paths
+            .iter()
+            .map(|p| format!("\"{}\"", json_escape(p)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = format!(
+            "{{\n  \"role\": \"{}\",\n  \"allow_paths\": [{}],\n  \"run_id\": \"{}\"\n}}\n",
+            json_escape(role),
+            paths,
+            json_escape(run_id),
+        );
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("cannot install {}: {e}", path.display()))
+    }
+}
+
+/// Split a comma/semicolon separated allowlist into normalized repo paths.
+pub fn parse_path_list(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(|item| item.trim().replace('\\', "/"))
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// Environment wins when non-empty; otherwise fall back to the on-disk role marker.
+pub fn resolve_role(env_role: Option<&str>, disk: Option<&SandboxRole>) -> String {
+    if let Some(role) = env_role.map(str::trim).filter(|role| !role.is_empty()) {
+        return role.to_string();
+    }
+    disk.map(|d| d.role.clone()).unwrap_or_default()
+}
+
+/// Environment wins when non-empty; otherwise fall back to the on-disk allowlist.
+pub fn resolve_allow_paths(env_allow: Option<&str>, disk: Option<&SandboxRole>) -> Vec<String> {
+    if let Some(raw) = env_allow.filter(|raw| !raw.trim().is_empty()) {
+        return parse_path_list(raw);
+    }
+    disk.map(|d| d.allow_paths.clone()).unwrap_or_default()
+}
+
+/// Resolve the effective role: non-empty env var wins, otherwise the worktree marker.
+pub fn runtime_role() -> String {
+    let env = std::env::var("MIT_MOTOR_ROLE").ok();
+    let disk = SandboxRole::load_default();
+    resolve_role(env.as_deref(), disk.as_ref())
+}
 
 /// Machine-readable Tier-1 / Tier-2 / Adjudicator path policy loaded from `governance/policy.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -519,6 +622,50 @@ mod tests {
             strip_rust_hash("foc_fast_core::motor::chain_pid::Pi::update::h7e06a17950c5903a"),
             "foc_fast_core::motor::chain_pid::Pi::update"
         );
+    }
+
+    #[test]
+    fn sandbox_role_file_round_trips_and_env_precedes() {
+        use super::{resolve_allow_paths, resolve_role, SandboxRole};
+        use std::path::Path;
+
+        let dir = std::env::temp_dir().join(format!("mit-motor-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("sandbox-role.json");
+        SandboxRole::write_to(
+            &path,
+            "sandbox-prod",
+            &["software/foc-fast-core/src/motor/chain_pid.rs".to_string()],
+            "run-42",
+        )
+        .expect("write role file");
+
+        let disk = SandboxRole::load_from(&path).expect("role file parses");
+        assert_eq!(disk.role, "sandbox-prod");
+        assert_eq!(disk.allow_paths.len(), 1);
+        assert_eq!(disk.run_id, "run-42");
+
+        assert_eq!(resolve_role(None, Some(&disk)), "sandbox-prod");
+        assert_eq!(
+            resolve_role(Some("adjudicator"), Some(&disk)),
+            "adjudicator"
+        );
+        assert!(resolve_role(Some("  "), Some(&disk)).eq("sandbox-prod"));
+        assert_eq!(resolve_role(None, None), "");
+
+        assert_eq!(
+            resolve_allow_paths(None, Some(&disk)),
+            vec!["software/foc-fast-core/src/motor/chain_pid.rs".to_string()]
+        );
+        assert_eq!(
+            resolve_allow_paths(Some("a\\b, c;d"), Some(&disk)),
+            vec!["a/b".to_string(), "c".to_string(), "d".to_string()]
+        );
+
+        assert!(
+            SandboxRole::load_from(Path::new(&format!("{}-missing", path.display()))).is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

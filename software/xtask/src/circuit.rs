@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::policy::{json_escape, parse_json};
+use crate::policy::{json_escape, parse_json, runtime_role};
 use crate::scope::{self, Mode, ScopeOpts};
 use crate::{TaskError, EXIT_CIRCUIT_REPEAT, EXIT_CIRCUIT_SCOPE};
 
@@ -31,7 +31,7 @@ pub fn run_reset(args: &[String]) -> Result<(), TaskError> {
             "usage: cargo xtask circuit-reset (takes no arguments)".to_string(),
         ));
     }
-    let role = std::env::var("MIT_MOTOR_ROLE").unwrap_or_default();
+    let role = runtime_role();
     if role.starts_with("sandbox") {
         return Err(TaskError::with_code(
             EXIT_CIRCUIT_SCOPE,

@@ -47,3 +47,12 @@ description: >
 2. **最小公开面**：无跨 crate 调用用 `pub(crate)`，无跨模块保持私有；不加 `#[allow(...)]`（I8 拦截）、不加 `static mut`/`dyn`（I9 拦截）、不在热路径引入 `f32::clamp` 等隐式 `do_panic` 分支（`audit` 拦截）。
 3. **单一所有权与量纲**：每份可变状态单一写者；物理量保留量纲后缀（`_us/_rad/_amps/_v/_raw/_lsb`）；数值常量与引脚绝不复制到文档。
 4. **独立自包含**：四个 workspace（`firmware` / 根 / `xtask` / `bsp`）均能独立 `--locked` 通过 `check`/`clippy`/`doc`。
+
+## 4. 一键编排（`cargo xtask orchestrate`）
+
+- `full --task @task.md`：三路盲探写 `.scratch/conclusion.json` → Adjudicator 冻结契约/配额并写 `.scratch/verdict.json` → 并行 `prod` 沙盒 → 集成 `verify` → `orchestrate/<run>/verified`。
+- `explore --task @task.md`：只到 Adjudicator 结论与契约，不产生业务代码。
+- `green --slice "<allow_csv>::<crate|none>::<spec>"`：Fast Green Lane；也可 `--slices-file`。
+- 所有沙盒写 `.scratch/sandbox-role.json`；env 未设时 `xtask` 与 `guardrails_hook.py` 以它为准，退出码不变：`42` 越界/业务补丁，`43` 重复失败，`44` 宪法升级。
+- 失败后只读 Adjudicator 写 `.scratch/triage.json`：`REDISPATCH_SLICE` 重派单模块，`ESCALATE`/`CONTRACT_FLAW` 写 `ESCALATION.md`。
+- 结果真源：`.scratch/orchestrate/<run>/REPORT.md`、`summary.json`；契约不变时可跑 `--with-bench`（人工电源）后再合入。
