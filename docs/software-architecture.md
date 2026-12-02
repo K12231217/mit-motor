@@ -416,17 +416,18 @@ const _: () = assert!(size_of::<Event>() <= 32);
 
 | # | 实现 | 扫描范围 |
 |---|---|---|
-| I1 | `check_deps` | `contracts` / `algorithms` / `bsp` 的直接依赖白名单与传递黑名单 |
-| I2 | `check_unsafe` | `software/{contracts,algorithms}/src`（豁免 lint 名 `unsafe_code`） |
-| I3 | `check_no_heap` | `cargo xtask rel` 的 release ELF（`llvm-nm`） |
-| I4 | `check_isr_purity` | `software/firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体 |
-| I7 | `check_fsm_single_owner` | `software/{contracts,algorithms}/src` 的 `MotorState` 命名 |
+| I1 | `check_deps` | `contracts` / `foc-fast-core` / `algorithms` / `bsp` 的直接依赖白名单与传递黑名单 |
+| I2 | `check_unsafe` | `software/{contracts,foc-fast-core,algorithms}/src`（豁免 lint 名 `unsafe_code`） |
+| I3 | `check_no_heap` | `cargo xtask rel` 的新鲜 release ELF（校验 mtime + `llvm-nm` 无 `__rust_alloc`） |
+| I4 | `check_isr_purity` | `software/firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体（另由 `audit` 扫传递机器码调用图） |
+| I7 | `check_fsm_single_owner` | `software/{contracts,foc-fast-core,algorithms}/src` 的 `MotorState` 命名 |
+| I8 | `check_no_allow_attrs` | 五源码树零未授权 `#[allow(...)]` / `#![allow(...)]` |
+| I9 | `check_no_static_mut_or_dyn` | 五源码树零 `static mut`、零 `dyn`（MECH-01/02） |
 
+- 目标码、软浮点/panic（含 `do_panic`）、间接调用与逐模块配额：`cargo xtask audit [--crate <c>]` 与 `cargo xtask stack [--crate <c>]`（配额真源 `governance/quotas.json`）。
+- 路径锁与角色边界：`cargo xtask scope-check` / `cargo xtask sandbox-check`（策略真源 `governance/policy.json`）。
 - Flash/RAM 统计不在 `arch` 里：用 `cargo xtask size`（PRE-09）。
-- 协作与控制文档门禁用 `cargo xtask hygiene`（H2/H4/H5/H6/H7），细则在
-  [`agent-guardrails.md`](archive/agent-guardrails.md)；§1.2 的注册表由 H6 解析。
-- **未落地**：MECH-01/02/03/04 的静态 grep 与 `core::fmt` 符号审查——`system`/`app` 建好后
-  才接进 `arch`，未建 crate 记 N/A，不计 PASS。
+- 协作与控制文档门禁用 `cargo xtask hygiene`（H2/H4/H5/H6/H7），§1.2 的注册表由 H6 解析。
 
 ## 10. 未定项
 

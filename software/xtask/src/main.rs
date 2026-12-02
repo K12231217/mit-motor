@@ -1,16 +1,17 @@
 //! Repo entry point: `cargo xtask <cmd>`.
 //!
-//! Every build / check / size / flash action lives here so CLion, VS Code and
-//! CI execute the same code path. No extra tools (just, make) are required.
-//!
-//! Commands: check build rel fmt fmt-check clippy test doc size flash rtt hil hil-bench
-//!           dac arch audit stack hygiene tier help
+//! Every build / check / size / audit / scope / bench action lives here so IDEs,
+//! agents and CI execute the same code path. Zero external crate dependencies.
 
+mod bench_guard;
 mod checks;
+mod circuit;
 mod elf_audit;
 mod fs;
 mod hil_bench;
 mod hygiene;
+mod policy;
+mod scope;
 mod tier;
 
 use std::collections::BTreeMap;
@@ -19,29 +20,47 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::bench_guard::BenchGuard;
+
 pub(crate) const FW: &str = "software/firmware";
-
-/// 门禁工具自己的 workspace 根；`fmt-check`/`clippy` 也必须覆盖它。
 pub(crate) const XTASK: &str = "software/xtask";
-
-/// `bsp` 是独立 thumb crate，自带 `.cargo/config.toml`；`fmt`/`clippy` 也要覆盖它。
 pub(crate) const BSP: &str = "software/bsp";
 
-/// 一个独立 cargo workspace，以及它在验证类命令里的目标选择。
+/// Distinct circuit-breaker exit codes for mechanical sandbox halting.
+pub(crate) const EXIT_CIRCUIT_SCOPE: u8 = 42;
+pub(crate) const EXIT_CIRCUIT_REPEAT: u8 = 43;
+
+/// Structured xtask error carrying process exit code (1 = normal, 42 = scope/Tier/role break, 43 = repeat break).
+#[derive(Clone, Debug)]
+pub struct TaskError {
+    pub code: u8,
+    pub message: String,
+}
+
+impl TaskError {
+    pub fn generic(message: String) -> Self {
+        Self { code: 1, message }
+    }
+
+    pub fn with_code(code: u8, message: String) -> Self {
+        Self { code, message }
+    }
+}
+
+impl From<String> for TaskError {
+    fn from(message: String) -> Self {
+        Self::generic(message)
+    }
+}
+
 struct Workspace {
     dir: &'static str,
-    /// `check` / `clippy` 的目标选择。
     lint_targets: &'static [&'static str],
-    /// `doc` 的目标选择。
     doc_targets: &'static [&'static str],
 }
 
 /// 验证类命令（`check` / `clippy` / `doc` / `fmt` / `fmt-check`）的唯一覆盖面。
-///
-/// 每个命令都遍历整张表，新增 workspace 只改这里；覆盖面不会在命令之间分叉。
-/// 产物类命令（`build` / `rel` / `size` / `flash` / `hil`）只针对 firmware。
 const WORKSPACES: [Workspace; 4] = [
-    // thumb bin，没有 lib：`--all-targets` 会拉需要 std 的测试装置。
     Workspace {
         dir: FW,
         lint_targets: &["--bins"],
@@ -57,7 +76,6 @@ const WORKSPACES: [Workspace; 4] = [
         lint_targets: &["--all-targets"],
         doc_targets: &[],
     },
-    // no_std lib：同理只查 lib。
     Workspace {
         dir: BSP,
         lint_targets: &[],
@@ -65,87 +83,11 @@ const WORKSPACES: [Workspace; 4] = [
     },
 ];
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let cmd = args.next().unwrap_or_else(|| "help".to_string());
-    let rest: Vec<String> = args.collect();
-
-    let result = match cmd.as_str() {
-        "check" => each_workspace(|ws| cargo_in(ws.dir, "check", ws.lint_targets, &[], &[])),
-        "build" => cargo(&["build", "--locked"]),
-        "rel" | "release" => cargo(&["build", "--release", "--locked"]),
-        "fmt" => each_workspace(|ws| fmt_in(ws.dir, &[])),
-        "fmt-check" => each_workspace(|ws| fmt_in(ws.dir, &["--", "--check"])),
-        // `-D warnings` 把文档与 clippy 提示一律升级为错误，测试目标同样拦。
-        "clippy" => each_workspace(|ws| {
-            cargo_in(ws.dir, "clippy", ws.lint_targets, &["-D", "warnings"], &[])
-        }),
-        // 根 workspace（host crate）的回归测试，不是 firmware；xtask 的检查器也要自测。
-        "test" => cargo_in(".", "test", &["--workspace"], &[], &[])
-            .and_then(|()| cargo_in(XTASK, "test", &[], &[], &[])),
-        // 文档门禁：四个 workspace 的 rustdoc，任何警告即失败。
-        "doc" => each_workspace(|ws| {
-            cargo_in(
-                ws.dir,
-                "doc",
-                &[&["--no-deps"], ws.doc_targets].concat(),
-                &[],
-                &[("RUSTDOCFLAGS", "-D warnings")],
-            )
-        }),
-        "size" => size(),
-        // `probe-rs run` comes from software/firmware/.cargo/config.toml (single source).
-        "flash" => flash(),
-        "rtt" => rtt(&rest),
-        // 台架主入口：编译 + 烧录 + 从复位开始抓 RTT，同时落一份日志。
-        "hil" => hil(&rest),
-        // 自动化实板 DWT 传感器：安全工况烧录 + 1 s 采数 + JSON 输出与硬约束判定。
-        "hil-bench" => hil_bench::run(&rest),
-        // probe-rs 退出后清 DEMCR.VC_CORERESET，恢复手动复位。
-        "recover" => recover(&rest),
-        "dac" => dac(&rest),
-        // 架构不变量（docs/software-architecture.md §9）的唯一实现在 checks.rs。
-        "arch" if rest.is_empty() => checks::run(),
-        "arch" => Err(format!(
-            "`arch` takes no arguments (got {})",
-            rest.join(" ")
-        )),
-        // 最终 Release ELF 审计：ISR 反汇编尺寸、基线对比、调用链禁用符号扫描。
-        "audit" => elf_audit::run_audit(&rest),
-        // ISR 栈深度门禁：-Z emit-stack-sizes 解析 .stack_sizes 与最坏累计栈消耗。
-        "stack" => elf_audit::run_stack(&rest),
-        // 协作卫生（docs/archive/agent-guardrails.md H2/H4/H5/H6）的唯一实现在 hygiene.rs。
-        "hygiene" if rest.is_empty() => hygiene::run(),
-        "hygiene" => Err(format!(
-            "`hygiene` takes no arguments (got {})",
-            rest.join(" ")
-        )),
-        // 分级门禁（H3）：Tier B 改动无 HIL 证据不得进 main。
-        "tier" => tier::run(&rest),
-        "help" | "-h" | "--help" => {
-            help();
-            Ok(())
-        }
-        other => {
-            eprintln!("xtask: unknown command `{other}`");
-            help();
-            Err(String::new())
-        }
-    };
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            if !msg.is_empty() {
-                eprintln!("xtask: {msg}");
-            }
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// `AGENTS.md` §2 对外承诺的十二条门禁子命令（H7 用来比对文档与分发器一致）。
-pub(crate) const GATE_COMMANDS: [&str; 12] = [
+/// `AGENTS.md` §2 对外承诺的门禁子命令（H7 用来比对文档与分发器一致）。
+pub(crate) const GATE_COMMANDS: [&str; 15] = [
+    "verify",
+    "sandbox-check",
+    "scope-check",
     "test",
     "check",
     "fmt-check",
@@ -163,11 +105,147 @@ pub(crate) const GATE_COMMANDS: [&str; 12] = [
 /// 验证类命令覆盖的四个独立 workspace 目录（H7 用来校验 `Cargo.lock` 齐全）。
 pub(crate) const WORKSPACE_DIRS: [&str; 4] = [FW, ".", XTASK, BSP];
 
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().unwrap_or_else(|| "help".to_string());
+    let rest: Vec<String> = args.collect();
+
+    match dispatch(&cmd, &rest) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if !err.message.is_empty() {
+                eprintln!("xtask: {}", err.message);
+            }
+            ExitCode::from(err.code)
+        }
+    }
+}
+
+pub(crate) fn dispatch(cmd: &str, rest: &[String]) -> Result<(), TaskError> {
+    match cmd {
+        "check" => each_workspace(|ws| cargo_in(ws.dir, "check", ws.lint_targets, &[], &[]))
+            .map_err(TaskError::from),
+        "build" => cargo(&["build", "--locked"]).map_err(TaskError::from),
+        "rel" | "release" => cargo(&["build", "--release", "--locked"]).map_err(TaskError::from),
+        "fmt" => each_workspace(|ws| fmt_in(ws.dir, &[])).map_err(TaskError::from),
+        "fmt-check" => {
+            each_workspace(|ws| fmt_in(ws.dir, &["--", "--check"])).map_err(TaskError::from)
+        }
+        "clippy" => each_workspace(|ws| {
+            cargo_in(ws.dir, "clippy", ws.lint_targets, &["-D", "warnings"], &[])
+        })
+        .map_err(TaskError::from),
+        "test" => cargo_in(".", "test", &["--workspace"], &[], &[])
+            .and_then(|()| cargo_in(XTASK, "test", &[], &[], &[]))
+            .map_err(TaskError::from),
+        "doc" => each_workspace(|ws| {
+            cargo_in(
+                ws.dir,
+                "doc",
+                &[&["--no-deps"], ws.doc_targets].concat(),
+                &[],
+                &[("RUSTDOCFLAGS", "-D warnings")],
+            )
+        })
+        .map_err(TaskError::from),
+        "size" => size().map_err(TaskError::from),
+        "flash" => flash(),
+        "rtt" => rtt(rest),
+        "hil" => hil(rest),
+        "bench" | "hil-bench" => hil_bench::run(rest),
+        "recover" => recover(rest),
+        "dac" => dac(rest),
+        "arch" if rest.is_empty() => checks::run().map_err(TaskError::from),
+        "arch" => Err(TaskError::generic(format!(
+            "`arch` takes no arguments (got {})",
+            rest.join(" ")
+        ))),
+        "audit" => elf_audit::run_audit(rest).map_err(TaskError::from),
+        "stack" => elf_audit::run_stack(rest).map_err(TaskError::from),
+        "hygiene" if rest.is_empty() => hygiene::run().map_err(TaskError::from),
+        "hygiene" => Err(TaskError::generic(format!(
+            "`hygiene` takes no arguments (got {})",
+            rest.join(" ")
+        ))),
+        "tier" => tier::run(rest).map_err(TaskError::from),
+        "scope-check" => scope::run(rest),
+        "sandbox-check" => circuit::run_sandbox_check(rest),
+        "circuit-reset" => circuit::run_reset(rest),
+        "verify" => verify(rest),
+        "help" | "-h" | "--help" => {
+            help();
+            Ok(())
+        }
+        other => {
+            eprintln!("xtask: unknown command `{other}`");
+            help();
+            Err(TaskError::generic(String::new()))
+        }
+    }
+}
+
+/// 一键完整软件门禁（无硬件访问）：覆盖四 workspace 检查、host+xtask 单测、ELF/crate 审计、栈深、卫生与 tier。
+fn verify(rest: &[String]) -> Result<(), TaskError> {
+    let steps: Vec<(&str, Vec<String>)> = vec![
+        ("fmt-check", vec![]),
+        ("check", vec![]),
+        ("clippy", vec![]),
+        ("rel", vec![]),
+        ("size", vec![]),
+        ("test", vec![]),
+        ("doc", vec![]),
+        ("arch", vec![]),
+        ("audit", vec![]),
+        (
+            "audit",
+            vec!["--crate".to_string(), "foc-fast-core".to_string()],
+        ),
+        (
+            "audit",
+            vec!["--crate".to_string(), "algorithms".to_string()],
+        ),
+        ("stack", vec![]),
+        (
+            "stack",
+            vec!["--crate".to_string(), "foc-fast-core".to_string()],
+        ),
+        ("hygiene", vec![]),
+        ("tier", rest.to_vec()),
+    ];
+
+    for (cmd, extra) in &steps {
+        let label = if extra.is_empty() {
+            (*cmd).to_string()
+        } else {
+            format!("{cmd} {}", extra.join(" "))
+        };
+        println!("=== verify: cargo xtask {label} ===");
+        dispatch(cmd, extra)?;
+    }
+
+    println!();
+    println!("verify: PASS (all {} gates green)", steps.len());
+    Ok(())
+}
+
 fn help() {
     println!(
         "\
 usage: cargo xtask <command> [args]
 
+  verify [tier-args]
+              run all software gates end-to-end (fmt-check, check, clippy, rel, size,
+              test, doc, arch, audit [firmware + foc-fast-core + algorithms],
+              stack [firmware + foc-fast-core], hygiene, tier)
+  sandbox-check --allow <path>... [--base <ref>] [--max-retries <2|3>] [--crate <c>]
+              Production Sandbox gate + mechanical circuit breaker (exit 42 on scope/Tier
+              violation, exit 43 after repeated identical failures)
+  circuit-reset
+              clear .scratch/circuit-state.json lock (Adjudicator / human only)
+  scope-check --mode <prod|explore|adjudicator|merge> [--base <ref>] [--allow <p>]...
+              [--committed-only] [--allow-constitutional]
+              enforce Tier-1 Physical Survival Lock, Tier-2 Oracle/Contract Lock,
+              Exploration isolation, and Adjudicator business-code read-only rule (exit 42)
   check       cargo check --locked            (firmware + root + xtask + bsp)
   build       cargo build --locked            (firmware, dev profile)
   rel         cargo build --release --locked  (firmware, acceptance profile)
@@ -178,55 +256,37 @@ usage: cargo xtask <command> [args]
   doc         cargo doc --locked --no-deps    (all four workspaces, -D warnings)
   size        build --release --locked, then print ELF sections and flash image
               against the FLASH length in software/firmware/memory.x
-  flash       cargo build --release + probe-rs run (--no-catch-reset: reset stays live)
-  rtt         probe-rs attach --chip <chip> (--no-catch-reset) [args]
-  hil [--boot-freeze] [--enable-zero] [--encoder-fsm] [--safety]
-              [--dac-ramp] [--calib-test] [--secs <N>]
-              build + flash, wait for the 1 s boot summary, capture N more
-              seconds (default 2), then exit; log to .scratch/hil/run.log.
-              Runs probe-rs with --no-catch-reset so the board's reset button
-              keeps working after/between runs.
-              --boot-freeze holds TP2/PB7 high for 1 s at reset for probe capture
-              --encoder-fsm drives EncoderMonitor with live + synthetic valid frames
-              --safety logs the safe-off snapshot and marks nSLEEP->nFAULT on PB6
-              --dac-ramp runs HR-804 (needs the J_SYNC jumper; else reports no correlation)
-              --calib-test writes a calibration record into the older bank-2 slot
-              --enable-zero sets MOE with zero vector (no motor; current-limited)
-  hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>]
-              automated safe-mode HIL sensor: flash + 1 s RTT capture -> JSON
-              with DWT isr_last/isr_max/isr_overruns/calib_dropped; non-zero on fail
-  recover [--no-reset]
-              clear DEMCR.VC_CORERESET left behind by probe-rs, then reset; use
-              this after killing `cargo xtask hil` so the reset button works again
-  dac <1|2> <code>
-              hold DAC1 channel on the target (e.g. `dac 2 4095` for TP2)
-  arch        architecture invariants, pure Rust (docs/software-
-              architecture.md §9): I1 layer dependency matrix (contracts/algorithms/bsp),
-              I2 unsafe whitelist, I3 no heap, I4 20 kHz ISR purity, I7 FSM owner
-  audit [--save-baseline]
-              final Release ELF audit: TIM1_UP_TIM16 disasm/size, baseline delta,
-              transitive ISR call-graph scan for banned symbols (core::fmt, defmt,
-              __rust_alloc, soft-float __aeabi_, panic paths)
-  stack [--max-bytes <N>]
-              ISR stack-depth gate via `-Z emit-stack-sizes` + `.stack_sizes`
-              worst-case call-chain check (default threshold <= 256 B)
-  hygiene     collaboration & control-doc checks (docs/archive/agent-guardrails.md):
-              H2 TODO(owner, trigger), H4 file tree, H5 comment markers,
+  arch        architecture invariants: I1 deps, I2 unsafe, I3 fresh no-heap, I4 ISR purity,
+              I7 FSM owner, I8 no #[allow], I9 no static mut / dyn
+  audit [--crate <foc-fast-core|algorithms>] [--save-baseline] [--json]
+              Release ELF or standalone crate thumbv7em objdump audit: banned symbols
+              (incl. do_panic & soft-float), zero indirect calls, governance/quotas.json
+  stack [--crate <foc-fast-core|algorithms>] [--max-bytes <N>] [--json]
+              -Z emit-stack-sizes worst-case call-chain & per-symbol stack quotas
+  hygiene     H2 TODO(owner, trigger), H4 file tree, H5 comment structure,
               H6 module registry, H7 control-doc links/paths/command sync
-  tier [base] H3 tier gate: code/config changes under Tier B paths vs `base`
-              (default origin/main or $TIER_BASE) require a NEW `HIL: PASS`
-              line added in `base...HEAD` of .scratch/handoff.md"
+  tier [base] [--committed-only]
+              H3 hardware-linked Tier B gate (dynamic firmware Cargo.toml deps) bound
+              to structured bench-receipt.json (hand-written HIL: PASS no longer passes)
+  bench | hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]
+              guarded Adjudicator/human safe-mode bench runner (role check + OS board mutex,
+              manual KA3005P power) -> writes .scratch/hil/bench-receipt.json
+  flash       guarded release flash via probe-rs (--no-catch-reset + board mutex)
+  rtt         guarded probe-rs attach (--no-catch-reset + board mutex)
+  hil [...]   guarded interactive bench bring-up capture (+ board mutex)
+  recover [--no-reset]
+              guarded DEMCR.VC_CORERESET clear (+ board mutex)
+  dac <1|2> <code>
+              guarded DAC1 bench hold (+ board mutex)"
     );
 }
 
-/// firmware 产物类命令（build / rel / run）；调用方自己带 `--locked`。
 pub(crate) fn cargo(args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(FW).args(args);
     run(&mut cmd)
 }
 
-/// 按 [`WORKSPACES`] 顺序执行，遇到第一个失败即停。
 fn each_workspace(f: impl Fn(&Workspace) -> Result<(), String>) -> Result<(), String> {
     WORKSPACES.iter().try_for_each(|ws| {
         println!("xtask: [{}]", ws.dir);
@@ -234,10 +294,6 @@ fn each_workspace(f: impl Fn(&Workspace) -> Result<(), String>) -> Result<(), St
     })
 }
 
-/// 在 `dir` 里跑 `cargo <sub> --locked <targets> [-- <tail>]`。
-///
-/// `--locked` 让每个 workspace 都按入库的 `Cargo.lock` 解析依赖：lock 过期或缺失即失败，
-/// 而不是悄悄换一套依赖版本通过门禁。
 fn cargo_in(
     dir: &str,
     sub: &str,
@@ -254,14 +310,13 @@ fn cargo_in(
     run(&mut cmd)
 }
 
-/// `cargo fmt` 不解析依赖，没有 `--locked`。
 fn fmt_in(dir: &str, tail: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(dir).args(["fmt", "--all"]).args(tail);
     run(&mut cmd)
 }
 
-fn run(cmd: &mut Command) -> Result<(), String> {
+pub(crate) fn run(cmd: &mut Command) -> Result<(), String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let status = cmd
         .status()
@@ -273,8 +328,6 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
-/// Release ELF 路径：从 `cargo metadata` 读目标目录、bin 名，从
-/// `software/firmware/.cargo/config.toml` 读目标三元组。改包名/文件名不再改 xtask。
 pub(crate) fn elf_path() -> Result<PathBuf, String> {
     let manifest = Path::new(FW).join("Cargo.toml");
     let out = Command::new("cargo")
@@ -330,8 +383,6 @@ fn json_string_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
-/// 找 `"kind":["bin"]` 后面的 `"name"`；`custom-build` 的 `crate_types` 也含
-/// `"bin"`，所以先检查 `kind` 与 `"bin"` 之间只有 JSON 标点。
 fn first_bin_name(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(i) = rest.find("\"kind\"") {
@@ -464,10 +515,11 @@ fn flash_len() -> Result<u64, String> {
     Err("no FLASH ... LENGTH = <n>K line in software/firmware/memory.x".to_string())
 }
 
-fn flash() -> Result<(), String> {
-    cargo(&["build", "--release", "--locked"])?;
-    let chip = chip_name()?;
-    let elf = elf_path()?;
+fn flash() -> Result<(), TaskError> {
+    let _guard = BenchGuard::acquire(0)?;
+    cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
+    let chip = chip_name().map_err(TaskError::from)?;
+    let elf = elf_path().map_err(TaskError::from)?;
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
         .arg("run")
@@ -475,15 +527,14 @@ fn flash() -> Result<(), String> {
         .args(["--chip", &chip])
         .arg(&elf);
     add_configured_probe(&mut cmd);
-    run_attached(&mut cmd)
+    run_attached(&mut cmd).map_err(TaskError::from)
 }
 
-fn rtt(rest: &[String]) -> Result<(), String> {
-    cargo(&["build", "--release", "--locked"])?;
-    let chip = chip_name()?;
-    // probe-rs attach wants the ELF (for defmt symbol decoding), and paths are
-    // resolved from the firmware dir, same as the `flash` runner.
-    let elf = elf_path()?;
+fn rtt(rest: &[String]) -> Result<(), TaskError> {
+    let _guard = BenchGuard::acquire(0)?;
+    cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
+    let chip = chip_name().map_err(TaskError::from)?;
+    let elf = elf_path().map_err(TaskError::from)?;
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
         .arg("attach")
@@ -491,10 +542,9 @@ fn rtt(rest: &[String]) -> Result<(), String> {
         .args(["--chip", &chip]);
     add_configured_probe(&mut cmd);
     cmd.arg(&elf).args(rest);
-    run_attached(&mut cmd)
+    run_attached(&mut cmd).map_err(TaskError::from)
 }
 
-/// 读 `.embeddedskills/config.json` 的 `probe-rs.probe`；多探针时不允许交互猜测。
 fn configured_probe() -> Option<String> {
     let text = std::fs::read_to_string(".embeddedskills/config.json").ok()?;
     let start = text.find("\"probe\"")?;
@@ -513,16 +563,9 @@ pub(crate) fn add_configured_probe(cmd: &mut Command) {
     }
 }
 
-/// `DEMCR`：bit0 = `VC_CORERESET`，probe-rs 运行后会被留在核里。
 const DEMCR: u32 = 0xE000_EDFC;
-/// `DHCSR`：bit1 = `C_HALT`，bit25 = `S_RESET_ST`。
 const DHCSR: u32 = 0xE000_EDF0;
 
-/// 清掉 probe-rs 留下的 `DEMCR.VC_CORERESET`；返回是否真的改了寄存器。
-///
-/// 该位为 1 时，手动按复位会把核停在 Reset（NRST 已释放、PC 不进固件），
-/// 现象是“板子像死了”。断电或清位后恢复。`hil`/`hil-bench` 已用
-/// `--no-catch-reset` 从源头避免；此函数供旧会话或 `recover` 兜底。
 pub(crate) fn clear_reset_vector_catch(chip: &str) -> Result<bool, String> {
     let demcr = probe_read_u32(chip, DEMCR)?;
     if demcr & 1 == 0 {
@@ -588,20 +631,21 @@ fn probe_write_u32(chip: &str, address: u32, value: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// `recover [--no-reset]`：清 `DEMCR.VC_CORERESET`，默认再 reset 一次并回读 DHCSR。
-///
-/// 用途：`cargo xtask hil` 被 Ctrl-C 或 `hil-bench` 杀掉 probe-rs 之后，
-/// 手动复位键会失效；先跑这个，再按复位就正常。
-fn recover(args: &[String]) -> Result<(), String> {
+fn recover(args: &[String]) -> Result<(), TaskError> {
+    let _guard = BenchGuard::acquire(0)?;
     let mut reset = true;
     for arg in args {
         match arg.as_str() {
             "--no-reset" => reset = false,
-            _ => return Err("usage: cargo xtask recover [--no-reset]".to_string()),
+            _ => {
+                return Err(TaskError::generic(
+                    "usage: cargo xtask recover [--no-reset]".to_string(),
+                ))
+            }
         }
     }
-    let chip = chip_name()?;
-    let cleared = clear_reset_vector_catch(&chip)?;
+    let chip = chip_name().map_err(TaskError::from)?;
+    let cleared = clear_reset_vector_catch(&chip).map_err(TaskError::from)?;
     println!(
         "recover: DEMCR.VC_CORERESET {}",
         if cleared { "cleared" } else { "already clear" }
@@ -610,10 +654,10 @@ fn recover(args: &[String]) -> Result<(), String> {
         let mut cmd = Command::new("probe-rs");
         cmd.args(["reset", "--chip", &chip]).stdout(Stdio::null());
         add_configured_probe(&mut cmd);
-        run(&mut cmd)?;
+        run(&mut cmd).map_err(TaskError::from)?;
         println!("recover: target reset released");
     }
-    let dhcsr = probe_read_u32(&chip, DHCSR)?;
+    let dhcsr = probe_read_u32(&chip, DHCSR).map_err(TaskError::from)?;
     println!(
         "recover: DHCSR=0x{dhcsr:08x} C_HALT={} S_RESET_ST={}",
         (dhcsr >> 1) & 1,
@@ -622,26 +666,26 @@ fn recover(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Hold a DAC1 channel for bench measurement; no firmware rebuild/reset.
-///
-/// DAC1 DHR12R1 = 0x5000_0808, DHR12R2 = 0x5000_0814 (G474).
-fn dac(args: &[String]) -> Result<(), String> {
+fn dac(args: &[String]) -> Result<(), TaskError> {
+    let _guard = BenchGuard::acquire(0)?;
     if args.len() != 2 {
-        return Err("usage: cargo xtask dac <1|2> <0..4095>".to_string());
+        return Err(TaskError::generic(
+            "usage: cargo xtask dac <1|2> <0..4095>".to_string(),
+        ));
     }
     let channel = match args[0].as_str() {
         "1" => 1usize,
         "2" => 2usize,
-        _ => return Err("DAC channel must be 1 or 2".to_string()),
+        _ => return Err(TaskError::generic("DAC channel must be 1 or 2".to_string())),
     };
     let code: u16 = args[1]
         .parse()
-        .map_err(|_| "DAC code must be an integer 0..4095".to_string())?;
+        .map_err(|_| TaskError::generic("DAC code must be an integer 0..4095".to_string()))?;
     if code > 4095 {
-        return Err("DAC code must be 0..4095".to_string());
+        return Err(TaskError::generic("DAC code must be 0..4095".to_string()));
     }
     let address = 0x5000_0800u32 + 8 + (channel - 1) as u32 * 12;
-    let chip = chip_name()?;
+    let chip = chip_name().map_err(TaskError::from)?;
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
         .args(["write", "b32"])
@@ -649,14 +693,11 @@ fn dac(args: &[String]) -> Result<(), String> {
         .arg(code.to_string())
         .args(["--chip", &chip]);
     add_configured_probe(&mut cmd);
-    run(&mut cmd)
+    run(&mut cmd).map_err(TaskError::from)
 }
 
-/// 台架主入口：release 构型 + 烧录 + 从复位开始抓 RTT，并落盘。
-///
-/// `probe-rs run` 同时完成 flash 和 RTT，避免“先 flash、再 attach，启动日志已丢”的
-/// 常见操作失误。固定测试点只认 `docs/instrumentation.md`，本命令不引入新探针。
-fn hil(args: &[String]) -> Result<(), String> {
+fn hil(args: &[String]) -> Result<(), TaskError> {
+    let _guard = BenchGuard::acquire(0)?;
     let mut boot_freeze = false;
     let mut enable_zero = false;
     let mut encoder_fsm = false;
@@ -675,18 +716,18 @@ fn hil(args: &[String]) -> Result<(), String> {
             "--calib-test" => calib = true,
             "--secs" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err("--secs needs a value (1..60)".to_string());
+                    return Err(TaskError::generic("--secs needs a value (1..60)".to_string()));
                 };
                 secs = val
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid --secs: `{val}`"))?
+                    .map_err(|_| TaskError::generic(format!("invalid --secs: `{val}`")))?
                     .clamp(1, 60);
                 i += 1;
             }
             other => {
-                return Err(format!(
+                return Err(TaskError::generic(format!(
                     "usage: cargo xtask hil [--boot-freeze] [--enable-zero] [--encoder-fsm] [--safety] [--dac-ramp] [--calib-test] [--secs <N>] (got `{other}`)"
-                ))
+                )))
             }
         }
         i += 1;
@@ -722,7 +763,7 @@ fn hil(args: &[String]) -> Result<(), String> {
         features.push("hil-calib-test");
     }
     if features.is_empty() {
-        cargo(&["build", "--release", "--locked"])?;
+        cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
     } else {
         cargo(&[
             "build",
@@ -730,25 +771,24 @@ fn hil(args: &[String]) -> Result<(), String> {
             "--locked",
             "--features",
             &features.join(","),
-        ])?;
+        ])
+        .map_err(TaskError::from)?;
     }
-    let chip = chip_name()?;
-    let elf = elf_path()?;
+    let chip = chip_name().map_err(TaskError::from)?;
+    let elf = elf_path().map_err(TaskError::from)?;
     let log_dir = std::env::current_dir()
-        .map_err(|e| format!("cannot get cwd: {e}"))?
+        .map_err(|e| TaskError::generic(format!("cannot get cwd: {e}")))?
         .join(".scratch")
         .join("hil");
     std::fs::create_dir_all(&log_dir)
-        .map_err(|e| format!("cannot create {}: {e}", log_dir.display()))?;
+        .map_err(|e| TaskError::generic(format!("cannot create {}: {e}", log_dir.display())))?;
     let log = log_dir.join("run.log");
-    // probe-rs 的 `--target-output-file` 是追加写；不清空会把上一次启动的日志混进来。
     let _ = std::fs::remove_file(&log);
     println!("RTT log: {}", log.display());
 
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
         .arg("run")
-        // 关键：不设 DEMCR.VC_CORERESET，之后随时按复位都能正常启动。
         .arg("--no-catch-reset")
         .args(["--chip", &chip]);
     add_configured_probe(&mut cmd);
@@ -757,11 +797,9 @@ fn hil(args: &[String]) -> Result<(), String> {
         .arg(&elf)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 probe-rs（检查探针连接与 PATH）: {e}"))?;
-    // 先等固件跑到 1 s 汇总行（此时烧录早已完成），再多采 `secs` 秒；
-    // 固定从 spawn 计时会在烧录中途杀掉 probe-rs，留下半截镜像/停核。
+    let mut child = cmd.spawn().map_err(|e| {
+        TaskError::generic(format!("无法启动 probe-rs（检查探针连接与 PATH）: {e}"))
+    })?;
     let start = Instant::now();
     let mut early: Option<ExitStatus> = None;
     let mut saw_summary = false;
@@ -814,16 +852,17 @@ fn hil(args: &[String]) -> Result<(), String> {
         }
     }
     match early {
-        Some(status) if !status.success() => Err(format!("probe-rs run exited early ({status})")),
-        _ if !saw_summary => Err(format!(
+        Some(status) if !status.success() => Err(TaskError::generic(format!(
+            "probe-rs run exited early ({status})"
+        ))),
+        _ if !saw_summary => Err(TaskError::generic(format!(
             "25 s 内未收到 `current errors=` 汇总行（日志：{}）",
             log.display()
-        )),
+        ))),
         _ => Ok(()),
     }
 }
 
-/// RTT 会话以 Ctrl+C 结束；Windows 返回 `STATUS_CONTROL_C_EXIT`，Unix 返回 130。
 fn run_attached(cmd: &mut Command) -> Result<(), String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let status = cmd
@@ -840,8 +879,6 @@ fn is_ctrl_c(status: ExitStatus) -> bool {
     matches!(status.code(), Some(130) | Some(-1_073_741_510))
 }
 
-/// Reads the probe-rs chip name out of the firmware runner, so the chip name
-/// exists in exactly one place.
 pub(crate) fn chip_name() -> Result<String, String> {
     let path = Path::new(FW).join(".cargo").join("config.toml");
     let src = std::fs::read_to_string(&path)

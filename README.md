@@ -48,12 +48,8 @@ cargo xtask dac 2 4095   # 台架静态拉高 DAC2/TP2，便于万用表测
 
 ## 文档
 
-只有三个控制文件：
+- `AGENTS.md` — 宪法：三类结论（`PASS`/`REJECT`/`ESCALATE`）、双角色（Local Sandbox / Adjudicator）、两级机械锁与门禁命令。
+- `governance/policy.json` & `governance/quotas.json` — Tier-1/Tier-2 路径锁与目标码/栈配额机器真源。
+- `docs/FOC_CONTRACT.md` — 硅片与实时物理事实；`docs/INDEX.md` — 一页事实、ADR、冷数据指针；`.scratch/handoff.md` — 活跃说明。
 
-- `AGENTS.md` — RULES：物理/机制铁律、门禁、Router/Worker 边界。
-- `docs/INDEX.md` — SPEC：一页事实、ADR、冷数据指针。
-- `.scratch/handoff.md` — STATE：活跃 Thread、当前基线、HIL、待裁决。
-
-任务执行协议：`docs/engineering/AGENT_TASK_PROTOCOL.md` — 动手前的理解门（Task Brief）、证据分级与完成判据。
-
-冷数据：`docs/hardware-requirements.md`（引脚/采样/测试点）、`docs/software-architecture.md`（模块/门禁）、`docs/motor-wk4310h.md`（电机参数）。历史与研究资料在 `docs/archive/`，不参与冷启动。
+冷数据：`docs/hardware-requirements.md`（引脚/采样/测试点）、`docs/software-architecture.md`（模块/门禁）、`docs/motor-wk4310h.md`（电机参数）。历史与归档资料在 `docs/archive/`（含已归档的 `AGENT_TASK_PROTOCOL.md`）。

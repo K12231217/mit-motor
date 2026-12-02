@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "isr_stack_limit_bytes": 256,
+  "crate_stack_limit_bytes": {
+    "foc-fast-core": 128,
+    "algorithms": 576
+  },
+  "symbols": [
+    {
+      "prefix": "TIM1_UP_TIM16",
+      "max_bytes": 1800,
+      "max_insns": 560,
+      "max_stack_bytes": 128
+    },
+    {
+      "prefix": "bsp::motor::bus_adc::Adc::take_sample",
+      "max_bytes": 360,
+      "max_insns": 130,
+      "max_stack_bytes": 48
+    },
+    {
+      "prefix": "bsp::motor::bus_pwm::Pwm::coast",
+      "max_bytes": 96,
+      "max_insns": 32,
+      "max_stack_bytes": 24
+    },
+    {
+      "prefix": "bsp::motor::service_trace::Trace::dac_codes",
+      "max_bytes": 64,
+      "max_insns": 24,
+      "max_stack_bytes": 24
+    },
+    {
+      "prefix": "bsp::motor::service_trace::Trace::freeze_level",
+      "max_bytes": 64,
+      "max_insns": 24,
+      "max_stack_bytes": 24
+    },
+    {
+      "prefix": "foc_fast_core::motor::chain_fast::FastLoop::new",
+      "max_bytes": 480,
+      "max_insns": 150,
+      "max_stack_bytes": 96
+    },
+    {
+      "prefix": "foc_fast_core::motor::chain_current::CurrentLoop::new",
+      "max_bytes": 420,
+      "max_insns": 130,
+      "max_stack_bytes": 48
+    },
+    {
+      "prefix": "foc_fast_core::motor::chain_current::clamp_vq_saturated",
+      "max_bytes": 260,
+      "max_insns": 75,
+      "max_stack_bytes": 32
+    },
+    {
+      "prefix": "foc_fast_core::motor::chain_foc::park",
+      "max_bytes": 280,
+      "max_insns": 75,
+      "max_stack_bytes": 32
+    },
+    {
+      "prefix": "foc_fast_core::motor::chain_foc::inverse_park",
+      "max_bytes": 280,
+      "max_insns": 75,
+      "max_stack_bytes": 32
+    },
+    {
+      "prefix": "foc_fast_core::motor::chain_pid::Pi::update",
+      "max_bytes": 160,
+      "max_insns": 50,
+      "max_stack_bytes": 32
+    },
+    {
+      "prefix": "algorithms::joint::service_fsm::step",
+      "max_bytes": 480,
+      "max_insns": 180,
+      "max_stack_bytes": 48
+    },
+    {
+      "prefix": "algorithms::joint::service_supervisor::Supervisor::poll",
+      "max_bytes": 160,
+      "max_insns": 64,
+      "max_stack_bytes": 32
+    },
+    {
+      "prefix": "algorithms::motor::service_encoder::frame::parse",
+      "max_bytes": 180,
+      "max_insns": 64,
+      "max_stack_bytes": 32
+    },
+    {
+      "prefix": "algorithms::motor::service_encoder::monitor::EncoderMonitor::update",
+      "max_bytes": 1150,
+      "max_insns": 420,
+      "max_stack_bytes": 64
+    },
+    {
+      "prefix": "algorithms::motor::service_gate::GainGate::step",
+      "max_bytes": 4600,
+      "max_insns": 1400,
+      "max_stack_bytes": 576
+    }
+  ]
+}

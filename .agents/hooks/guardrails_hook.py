@@ -1,95 +1,194 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle hook: mit-motor protected-zone guard and stop-time gate."""
+"""Antigravity lifecycle hook: mit-motor Tier-1/Tier-2/role guard and stop verification gate.
+
+Single source of truth for all path lists: `governance/policy.json`.
+Honors environment variables:
+  - MIT_MOTOR_ROLE: `sandbox-prod` | `sandbox-explore` | `adjudicator` | `` (interactive human)
+  - MIT_MOTOR_ALLOW_PATHS: comma/semicolon-separated path prefixes for `sandbox-prod`
+"""
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+POLICY_FILE = REPO_ROOT / "governance" / "policy.json"
+WATCHED_PATHS = ("software", "docs", "governance", "AGENTS.md", "Cargo.toml", ".agents")
 
-# 硬件 / 工具链 / 厂商资料：任何编辑都必须由人显式确认（不吃 Always Allow 缓存）。
-PROTECTED_PREFIXES = (
-    "hardware/",
-    "docs/DS_stm32g474rb/",
-    "docs/ref/",
-    ".github/workflows/",
-)
-PROTECTED_FILES = frozenset(
-    {
-        "software/firmware/memory.x",
-        "software/firmware/build.rs",
-        "rust-toolchain.toml",
-        ".cargo/config.toml",
-    }
+# Commands that touch real J-Link / STM32 / KA3005P hardware — strictly forbidden for sandbox roles.
+SANDBOX_HW_PATTERNS = (
+    re.compile(r"\bprobe-rs\b", re.IGNORECASE),
+    re.compile(r"\bopenocd\b", re.IGNORECASE),
+    re.compile(r"\bovp_check\.py\b", re.IGNORECASE),
+    re.compile(r"\bmcu\.py\b", re.IGNORECASE),
+    re.compile(
+        r"\bcargo\s+xtask\s+(flash|rtt|hil|hil-bench|bench|recover|dac)\b",
+        re.IGNORECASE,
+    ),
 )
 
-# 对外契约与门禁自身：改签名 / 布局 / 数值 / 判据前要确认。
-FROZEN_CONTRACT_FILES = frozenset(
-    {
-        "software/contracts/src/joint/protocol_icd.rs",
-        "software/contracts/src/joint/protocol_wire.rs",
-        "software/contracts/src/joint/protocol_snapshot.rs",
-        "software/contracts/src/motor/protocol_calib.rs",
-        "software/contracts/src/motor/protocol_types.rs",
-        "software/contracts/src/motor/config_hw.rs",
-        "software/contracts/src/joint/config_budget.rs",
-        "docs/hardware-requirements.md",
-    }
-)
-GATE_PREFIXES = ("software/xtask/src/",)
 
-# 有改动才跑 Stop 门禁的路径。
-WATCHED_PATHS = ("software", "docs", "AGENTS.md", "Cargo.toml", ".agents")
+def load_policy() -> dict:
+    return json.loads(POLICY_FILE.read_text(encoding="utf-8"))
+
+
+def matches_path(rel_path: str, entry: str) -> bool:
+    norm_path = rel_path.lstrip("./")
+    norm_entry = entry.lstrip("./")
+    if norm_entry.endswith("/"):
+        return norm_path.startswith(norm_entry)
+    return norm_path == norm_entry or norm_path.startswith(f"{norm_entry}/")
+
+
+def matches_any(rel_path: str, entries: list[str]) -> bool:
+    return any(matches_path(rel_path, e) for e in entries)
 
 
 def repo_relative(raw_path: str) -> str | None:
     if not raw_path:
         return None
     try:
-        resolved = Path(raw_path).resolve()
-        return resolved.relative_to(REPO_ROOT.resolve()).as_posix()
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = (REPO_ROOT / p).resolve()
+        else:
+            p = p.resolve()
+        return p.relative_to(REPO_ROOT.resolve()).as_posix()
     except (OSError, ValueError):
         return None
 
 
-def handle_pre_tool_use(payload: dict) -> dict:
-    tool = payload.get("toolCall") or {}
-    args = tool.get("args") or {}
-    rel = repo_relative(args.get("Path", ""))
-    if rel is None:
-        return {"decision": "allow"}
+def parse_allow_paths(raw: str) -> list[str]:
+    out = []
+    for item in re.split(r"[,;]", raw):
+        t = item.strip().replace("\\", "/")
+        if t:
+            out.append(t)
+    return out
 
-    if rel in PROTECTED_FILES or rel.startswith(PROTECTED_PREFIXES):
+
+def evaluate_file_edit(
+    rel: str, policy: dict, role: str, allow_paths: list[str]
+) -> dict:
+    is_agent = role.startswith("sandbox") or role == "adjudicator"
+    is_oracle = any(rel.endswith(s) for s in policy.get("oracle_suffixes", []))
+    is_tier1 = matches_any(rel, policy.get("tier1_frozen_paths", []))
+    is_tier2 = matches_any(rel, policy.get("tier2_locked_paths", []))
+    is_biz = (
+        rel.endswith(".rs")
+        and not is_oracle
+        and matches_any(rel, policy.get("business_code_prefixes", []))
+    )
+
+    if is_tier1:
+        if is_agent:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Tier-1 Physical Survival Lock `{rel}`: frozen in ALL agent modes "
+                    f"(role=`{role}`). Escalate to Human Owner for Constitutional Amendment."
+                ),
+            }
         return {
             "decision": "force_ask",
             "reason": (
-                f"MCU protected zone `{rel}`: linker script, toolchain, CI, "
-                "hardware netlist and vendor/third-party docs require explicit approval."
+                f"Tier-1 Physical Survival Lock `{rel}`: software/bsp, linker, toolchain, "
+                "CI, hardware and governance/policy.json require explicit owner approval."
             ),
         }
 
-    if rel in FROZEN_CONTRACT_FILES:
-        return {
-            "decision": "ask",
-            "reason": (
-                f"Frozen contract `{rel}`: wire/calib layout, device facts, budgets "
-                "and the pin table change only with user confirmation (PRE-07/PRE-10)."
-            ),
-        }
+    if role == "sandbox-prod":
+        if is_tier2 or is_oracle:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Tier-2 Architecture/Oracle Lock `{rel}`: forbidden in sandbox-prod mode. "
+                    "Halt and return to Adjudicator."
+                ),
+            }
+        if allow_paths and not matches_any(rel, allow_paths):
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Out-of-sandbox path `{rel}` (assigned allowlist: {', '.join(allow_paths)}). "
+                    "Halt and return to Adjudicator."
+                ),
+            }
+        return {"decision": "allow"}
 
-    if rel.startswith(GATE_PREFIXES):
+    if role == "sandbox-explore":
+        # Tier-1 already denied above; Tier-2 is open in exploration sandboxes.
+        return {"decision": "allow"}
+
+    if role == "adjudicator":
+        if is_biz:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Adjudicator read-only violation on business code `{rel}`: "
+                    "never patch business code across modules; add regression tests and re-dispatch a sandbox."
+                ),
+            }
+        if not (
+            matches_any(rel, policy.get("adjudicator_writable_paths", [])) or is_oracle
+        ):
+            return {
+                "decision": "deny",
+                "reason": f"Path `{rel}` is outside adjudicator_writable_paths in governance/policy.json.",
+            }
+        return {"decision": "allow"}
+
+    # Interactive human session (role unset): prompt on Tier-2 governance/contracts.
+    if is_tier2:
         return {
             "decision": "ask",
             "reason": (
-                f"Gate tooling `{rel}`: xtask checks may only be tightened or bug-fixed, "
-                "never relaxed to let a change pass."
+                f"Tier-2 locked contract/gate `{rel}`: confirm contract, quota, or xtask gate modification."
             ),
         }
 
     return {"decision": "allow"}
+
+
+def evaluate_command(cmd_line: str, role: str) -> dict:
+    if not role.startswith("sandbox"):
+        return {"decision": "allow"}
+    for pattern in SANDBOX_HW_PATTERNS:
+        if pattern.search(cmd_line):
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Hardware access blocked for role `{role}` (`{pattern.pattern}`): "
+                    "sandbox agents never touch J-Link/STM32/KA3005P hardware directly."
+                ),
+            }
+    return {"decision": "allow"}
+
+
+def handle_pre_tool_use(payload: dict) -> dict:
+    tool = payload.get("toolCall") or {}
+    tool_name = tool.get("name", "")
+    args = tool.get("args") or {}
+    role = os.environ.get("MIT_MOTOR_ROLE", "").strip()
+
+    if tool_name == "run_command" or "CommandLine" in args or "command" in args:
+        cmd_line = str(args.get("CommandLine") or args.get("command") or "")
+        if cmd_line:
+            return evaluate_command(cmd_line, role)
+        return {"decision": "allow"}
+
+    rel = repo_relative(str(args.get("Path") or args.get("path") or ""))
+    if rel is None:
+        return {"decision": "allow"}
+
+    policy = load_policy()
+    allow_paths = parse_allow_paths(os.environ.get("MIT_MOTOR_ALLOW_PATHS", ""))
+    return evaluate_file_edit(rel, policy, role, allow_paths)
 
 
 def run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
@@ -114,12 +213,38 @@ def handle_stop(payload: dict) -> dict:
     if status.returncode != 0 or not status.stdout.strip():
         return {"decision": "allow"}
 
+    role = os.environ.get("MIT_MOTOR_ROLE", "").strip()
+    allow_paths = parse_allow_paths(os.environ.get("MIT_MOTOR_ALLOW_PATHS", ""))
+
+    if role == "sandbox-prod" and allow_paths:
+        cmd = ["cargo", "xtask", "sandbox-check"]
+        for p in allow_paths:
+            cmd.extend(["--allow", p])
+        try:
+            res = run(cmd, timeout=110)
+        except subprocess.TimeoutExpired:
+            return {
+                "decision": "continue",
+                "reason": "mit-motor stop-gate: `cargo xtask sandbox-check` timed out after 110s.",
+            }
+        if res.returncode != 0:
+            detail = (res.stdout + res.stderr).strip()
+            return {
+                "decision": "continue",
+                "reason": (
+                    f"mit-motor sandbox stop-gate failed (exit {res.returncode}):\n"
+                    f"{detail[-1200:]}"
+                ),
+            }
+        return {"decision": "allow"}
+
     failures: list[str] = []
     gates = (
         (["git", "diff", "--check"], 5, 400),
         (["cargo", "xtask", "fmt-check"], 20, 800),
         (["cargo", "xtask", "hygiene"], 20, 800),
-        (["cargo", "xtask", "test"], 40, 1000),
+        (["cargo", "xtask", "test"], 45, 1000),
+        (["cargo", "xtask", "arch"], 20, 800),
     )
     for cmd, timeout, tail in gates:
         try:

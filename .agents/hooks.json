@@ -3,11 +3,11 @@
     "enabled": true,
     "PreToolUse": [
       {
-        "matcher": "edit_file|write_file",
+        "matcher": "edit_file|write_file|run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "python hooks/guardrails_hook.py",
+            "command": "python -c \"import os, subprocess, sys; p = 'hooks/guardrails_hook.py' if os.path.exists('hooks/guardrails_hook.py') else '.agents/hooks/guardrails_hook.py'; raise SystemExit(subprocess.call([sys.executable, p]))\"",
             "timeout": 10
           }
         ]
@@ -19,8 +19,8 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python hooks/guardrails_hook.py",
-        "timeout": 90
+        "command": "python -c \"import os, subprocess, sys; p = 'hooks/guardrails_hook.py' if os.path.exists('hooks/guardrails_hook.py') else '.agents/hooks/guardrails_hook.py'; raise SystemExit(subprocess.call([sys.executable, p]))\"",
+        "timeout": 120
       }
     ]
   }

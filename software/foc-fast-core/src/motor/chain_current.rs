@@ -165,7 +165,7 @@ impl CurrentLoop {
         }
 
         // d 轴优先：先把 vd 夹到 max_v_mag，再用剩余长度夹 vq。
-        let vd_v = vd_unclamped.clamp(-max_v_mag, max_v_mag);
+        let vd_v = clamp_symmetric(vd_unclamped, max_v_mag);
         let remaining_v2 = max_v_mag * max_v_mag - vd_v * vd_v;
         // 线性区（多数拍）不调 sqrt：q 轴装得下就原样通过。
         let vq_v = if vq_unclamped * vq_unclamped <= remaining_v2 {
@@ -196,7 +196,19 @@ fn clamp_vq_saturated(vq_unclamped: f32, remaining_v2: f32) -> f32 {
     } else {
         0.0
     };
-    vq_unclamped.clamp(-max_vq, max_vq)
+    clamp_symmetric(vq_unclamped, max_vq)
+}
+
+/// 无 panic 对称夹紧：`f32::clamp` 在无法静态证明上下界非 NaN 时会生成 `do_panic` 分支。
+#[inline]
+fn clamp_symmetric(x: f32, limit: f32) -> f32 {
+    if x > limit {
+        limit
+    } else if x < -limit {
+        -limit
+    } else {
+        x
+    }
 }
 
 /// 入口唯一一次有限性检查。

@@ -1,55 +1,44 @@
-# mit-motor 仓库规范（硬规则 + 门禁）
+# mit-motor 仓库宪法与机械门禁
 
-> 控制文档三真源：本文件（硬规则） · [`docs/FOC_CONTRACT.md`](docs/FOC_CONTRACT.md)（硬件/实时契约） · [`docs/INDEX.md`](docs/INDEX.md)（项目事实） · [`.scratch/handoff.md`](.scratch/handoff.md)（活跃状态与 HIL 记录）。
-> 编码/重构/审查治理细节见 [`.agents/skills/mit-motor-governance/SKILL.md`](.agents/skills/mit-motor-governance/SKILL.md) 与 [`docs/engineering/AGENT_TASK_PROTOCOL.md`](docs/engineering/AGENT_TASK_PROTOCOL.md)。
+> 真源指针：本文件（宪法与双角色路由） · [`governance/policy.json`](governance/policy.json)（Tier-1/2 路径锁） · [`governance/quotas.json`](governance/quotas.json)（目标码/栈配额） · [`docs/FOC_CONTRACT.md`](docs/FOC_CONTRACT.md)（硅片与实时物理事实） · [`docs/INDEX.md`](docs/INDEX.md)（项目事实与 ADR） · [`.scratch/handoff.md`](.scratch/handoff.md)（活跃说明） · [`.agents/skills/mit-motor-governance/SKILL.md`](.agents/skills/mit-motor-governance/SKILL.md)（角色作业手册与去封装判据）。
 
-## 1. 不可违反硬规则
+## 1. 极简架构：三结论、双角色、双泳道、两级锁
 
-1. **改代码前必读契约**：动手前必须先读本文件、[`docs/FOC_CONTRACT.md`](docs/FOC_CONTRACT.md)、[`docs/INDEX.md`](docs/INDEX.md)、[`.scratch/handoff.md`](.scratch/handoff.md) 与治理技能；先输出 Task Brief（目标、调用链、所有权、风险、验证计划）通过理解门后再改代码。
-2. **单次 PR / 批次只解决一个独立目标**：不夹带无关重构、不顺手改签名、不新增未过复杂度预算的抽象层；同一批次修补超过 2 轮不收敛即熔断回滚并标 `BLOCKED`。
-3. **禁止将未实测的周期估算标为 `FACT`**：只有附带最终 Release ELF sha256 与实板 DWT 遥测（`LAST` / `MAX` / `OVERRUNS`）的周期数才是 `FACT`；指令计数或静态推导一律标 `INFERENCE` / `HYPOTHESIS`。Flash/RAM 数字只由 `cargo xtask size` 产生，禁止手写。
-4. **涉及中断 / DMA / PWM / 外设 / 控制输出必须标明 `HIL_REQUIRED`**：未在 [`.scratch/handoff.md`](.scratch/handoff.md) §3 留下本次新增实板证据前，交付状态封顶 `PENDING_HIL`；**严禁把编译或 host 单测通过报成“真机已验证”**（当前实板：STM32G474RBT3 + 双 MT6701，未装磁铁、未接电机）。
-5. **物理与机制底线（PRE / MECH）**：
-   - 无堆（零 `__rust_alloc`）；`unsafe` 仅限 `software/bsp/src/**`，其余 crate 根 `#![forbid(unsafe_code)]`；热路径零隐式 panic（`unwrap`/`expect`/`indexing_slicing`）。
-   - 20 kHz ISR 纯净且有界（禁 `await` / `defmt` / `core::fmt` / `.lock()` / 软浮点 `__aeabi_` / 校准回归 / 无超时轮询；栈深与调用链受 `xtask audit` / `xtask stack` 门禁约束）。
-   - 驱动对象不设全局 `static`，`init` 内 move 移交；异构设备用 `enum` 静态分发（禁 `dyn`）；跨优先级控制只走单写者 `Snapshot<T>` 或有界队列（满即丢并计数）；诊断通道遵守 ADR-16。
-   - 数值唯一源：`config_hw.rs` / `config_budget.rs` / `config_policy.rs`；引脚唯一源：[`docs/hardware-requirements.md`](docs/hardware-requirements.md) §3.1；模块注册表唯一源：[`docs/software-architecture.md`](docs/software-architecture.md) §1.2；量纲后缀进标识符（`_us/_rad/_amps/_v/_raw/_lsb`）。
-   - 上电安全默认态（六路低、`nSLEEP` 低、`MOE=0`），唯一输出边界在 `Q15::from_ratio` / `ClampedModulation`；故障一律锁存。
+1. **只认三类实证结果**：`PASS`（门禁/台架通过）、`REJECT`（打回单沙盒或熔断重探）、`ESCALATE`（触发宪法红线交人裁决）。**废除** `PROVISIONAL` / `PENDING_*` / 理解门表格等形式主义状态机；证据只分**实测**（带最终 Release ELF sha256 + DWT 或 host 测试输出）与**估算**，严禁把编译或 host 单测当成真机验证。
+2. **双角色边界（禁止跨模块补丁经理）**：
+   - **Local Sandbox Agent**（`MIT_MOTOR_ROLE=sandbox-explore` | `sandbox-prod`）：严格隔离在独立 worktree 与模块范围内，**永不直接碰真实硬件**。
+     - *探索模式（`explore`）*：可自由调整内部软件接口跑实验，但**严禁合入代码**（`scope-check --mode explore` 写 `.scratch/EXPLORATION_ONLY` 禁合标记），只交付结构化结论（数学/状态机规格 + 显式物理假设 + 破坏性边界场景），探索代码随后删除。
+     - *生产模式（`prod`）*：严锁 `--allow` 指定模块路径，仅跑 host 数学测试与 `thumbv7em-none-eabihf` ELF/反汇编/栈深/符号门禁（`cargo xtask sandbox-check`）。
+   - **Adjudicator Agent**（`MIT_MOTOR_ROLE=adjudicator`）：对生产业务代码**全局只读**（`scope-check --mode adjudicator` 机械拦截业务 `.rs` 编辑）。前端通过横向实验（host 非理想模型 + 目标码 `--json` 对比）冻结内部模块契约与 `governance/quotas.json`；后端执行确定性集成与受控台架验收（`cargo xtask bench`）。台架失败时只做全局只读根因分流：① 单模块实现缺口 → 补 host 回归测试并打回该单沙盒；② 跨模块契约缺陷 → 熔断集成、重开探索或发起宪法升级。
+3. **双泳道与机械熔断**：
+   - **Fast Green Lane**（既有契约不变）→ 单一 `prod` 沙盒 → `sandbox-check` → 集成验收。
+   - **Exploration Lane**（缺契约 / 跨模块改签名 / 台架耦合失败）→ 2–3 路盲探沙盒交付结论 → Adjudicator 对比冻结契约与配额 → 删探索代码 → 洁净 `prod` 沙盒实现。
+   - **机械熔断**：`sandbox-check` 遇 **1 次**越界/红区改动即以退出码 `42` 锁死；连续 **2–3 次**相同断言或配额失败即以退出码 `43` 锁死 `.scratch/circuit-state.json`，立即停机交回 Adjudicator。
+4. **两级机械红区锁（由 `xtask` 与 Hook 强制，非口头劝导）**：
+   - **Tier-1 物理生存锁（全模式永久冻结）**：`software/bsp/**`（时钟、PWM 死区、ADC-TIM 触发链、安全关断）、`memory.x`、`build.rs`、工具链、CI、`hardware/**`、`governance/policy.json`。全部硬件访问命令（`bench`/`hil`/`flash`/`rtt`/`recover`/`dac`）受单板 OS 互斥锁保护且拒绝 `sandbox-*` 角色；KA3005P 电源由人类 Owner 手工操控，不由 Agent 自动控制。
+   - **Tier-2 架构与真值锁（探索开放、生产锁死）**：`software/contracts/**`、Oracle `**/tests.rs`、`software/xtask/**`、`.agents/**`、`AGENTS.md`、`docs/FOC_CONTRACT.md`、`governance/quotas.json`。热路径零堆、零未授权 `#[allow]`、零 `static mut`/`dyn`、零软浮点 `__aeabi_*`、零 panic（含 `do_panic`）与间接调用，受 `arch`/`audit`/`stack` 强制拦截。
+5. **四条宪法红线（仅以下情形向人类 Owner `ESCALATE`）**：① 触碰 Tier-1 冻结区；② 修改物理脊梁不变量（20 kHz 周期预算、故障关断原则、外部 CAN 协议语义、根 `xtask` 门禁规则）；③ 安全余量与峰值性能的价值权衡；④ 连续 2 轮台架分流重派仍无法闭环。
 
-## 2. 门禁命令（唯一入口 `cargo xtask`）
-
-全部带 `--locked`，缺一不可交付：
+## 2. 门禁命令（唯一入口 `cargo xtask`，全部 `--locked`）
 
 ```sh
-cargo xtask test        # 根 workspace host 单测 + xtask 检查器自测
-cargo xtask check       # 四个 workspace（firmware / 根 / xtask / bsp）全量 cargo check
-cargo xtask fmt-check   # 四个 workspace rustfmt --check
-cargo xtask clippy      # 四个 workspace clippy -D warnings
-cargo xtask rel         # firmware release 构建（验收构型）
-cargo xtask size        # .text/.rodata/.data/.bss + 镜像 vs memory.x
-cargo xtask arch        # 架构不变量 I1/I2/I3/I4/I7
-cargo xtask audit       # 最终 Release ELF 审计：ISR 反汇编/尺寸基线 + 调用链禁用符号扫描
-cargo xtask stack       # ISR 栈深度门禁（-Z emit-stack-sizes + .stack_sizes，默认 <= 256 B）
-cargo xtask doc         # 四个 workspace cargo doc --no-deps + RUSTDOCFLAGS=-D warnings
-cargo xtask hygiene     # H2 无主 TODO / H4 文件树 / H5 注释 / H6 模块注册表 / H7 控制文档与 lockfile
-cargo xtask tier        # H3：Tier B 改动在 base...HEAD 无本次新增 HIL: PASS 记录即 FAIL
+cargo xtask verify        # 一键全量软件门禁（四 ws 检查/单测/ELF+crate 审计/栈深/卫生/tier）
+cargo xtask sandbox-check # 生产沙盒门禁 + 机械熔断器（越界 exit 42 / 重复失败 exit 43）
+cargo xtask scope-check   # Tier-1/Tier-2/角色/探索隔离路径 diff 门禁（exit 42）
+cargo xtask test          # 根 workspace host 单测 + xtask 检查器自测
+cargo xtask check         # 四 workspace（firmware / 根 / xtask / bsp）全量 cargo check
+cargo xtask fmt-check     # 四 workspace rustfmt --check
+cargo xtask clippy        # 四 workspace clippy -D warnings
+cargo xtask rel           # firmware release 构建（验收构型）
+cargo xtask size          # .text/.rodata/.data/.bss + 镜像 vs memory.x
+cargo xtask arch          # 架构不变量 I1/I2/I3(新鲜度)/I4/I7/I8(禁 allow)/I9(禁 static mut/dyn)
+cargo xtask audit         # Release ELF 及 --crate 目标码审计（禁 panic/do_panic/软浮点/间接调用/配额）
+cargo xtask stack         # -Z emit-stack-sizes 最坏累计栈深 + 逐符号配额门禁
+cargo xtask doc           # 四 workspace cargo doc --no-deps + RUSTDOCFLAGS=-D warnings
+cargo xtask hygiene       # H2 无主 TODO / H4 文件树 / H5 注释结构 / H6 模块注册表 / H7 控制文档同步
+cargo xtask tier          # H3 动态固件依赖 Tier B 门禁 + 结构化 bench-receipt.json 绑定
 ```
 
-## 3. 协作与双会话审计
+## 3. 三问棘轮过滤器（防规则膨胀）
 
-- **验证权责分工**：依赖图（`foc-fast-core` + I1）审架构边界，`f64` 差分性质测试审数学等价，`xtask audit/stack/hil-bench` 审汇编、栈深与实板 DWT 周期；**会话 B（独立审计）**在干净上下文中仅审机器无法编码的语义层（物理意图、控制律动态特性、隐藏状态耦合与未经证实的 `FACT`）。
-- 历史台账与旧细则已归档至 [`docs/archive/agent-guardrails.md`](docs/archive/agent-guardrails.md) 与 [`docs/archive/lessons.md`](docs/archive/lessons.md)。
-
-## 4. 规则准入与防膨胀（每次合并前 30 秒）
-
-踩坑或审计发现问题后，按**三问准入 → 四级分流**决定是否制度化：
-
-- **三问准入**：① 会复发吗？② 爆炸半径大（炸管/破硬实时/隐蔽并发）吗？③ 能机械拦截吗？——全“否”只修代码，不加任何规则；非致命问题遵循**二次复发再立规**。
-- **四级分流（从上往下优先落位）**：
-
-| 优先级 | 落位位置 | 适用问题 |
-|---|---|---|
-| 1（首选） | Rust 类型 / 可见性约束 | 能在编译期消灭非法状态与错误所有权的问题 |
-| 2（次选） | `cargo xtask` 门禁 | 能从 ELF、汇编、调用链或栈帧静态拦住的退化 |
-| 3（兜底） | [`docs/FOC_CONTRACT.md`](docs/FOC_CONTRACT.md) | 模型反复产生幻觉的硬件/架构客观事实（只加 1 行） |
-| 4（慎用） | `AGENTS.md` 红线 | 跨模块通用纪律；执行**一进一出**，被门禁接管的条款直接删除 |
+修复缺陷后，仅当以下三问全为“是”时才允许新增规则或门禁：① 会系统性复发吗？② 爆炸半径大（炸管/破 20 kHz 硬实时/隐蔽并发）吗？③ 能机械落位为编译错误或 `cargo xtask` 失败吗？——任一为“否”则**只修代码，严禁往 `AGENTS.md` 追加自然语言唠叨**。优先级：Rust 类型/可见性 > `cargo xtask` 门禁 > `docs/FOC_CONTRACT.md` 单行硬件事实 > `AGENTS.md`（一进一出）。

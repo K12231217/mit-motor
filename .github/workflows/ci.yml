@@ -20,26 +20,28 @@ jobs:
           # no base to diff against.
           fetch-depth: 0
       - run: rustup target add thumbv7em-none-eabihf
-      # `cargo xtask size` uses llvm-size/llvm-objcopy from this component.
+      # `cargo xtask size` and `audit` use llvm-size/llvm-objcopy/llvm-objdump/llvm-nm.
       - run: rustup component add llvm-tools
       - run: cargo xtask fmt-check
       - run: cargo xtask check
       - run: cargo xtask clippy
       - run: cargo xtask rel
       - run: cargo xtask size
-      # Host workspace + xtask checker self-tests, four-workspace rustdoc, and arch invariants.
+      # Host workspace + xtask checker self-tests, four-workspace rustdoc, arch & ELF/crate audits.
       - run: cargo xtask test
       - run: cargo xtask doc
       - run: cargo xtask arch
-      # H2/H4/H5/H6/H7: TODO ownership, module tree, comment markers, registry, control-doc truth & lockfiles.
+      - run: cargo xtask audit
+      - run: cargo xtask audit --crate foc-fast-core
+      - run: cargo xtask audit --crate algorithms
+      # H2/H4/H5/H6/H7: TODO ownership, module tree, comment structure, registry, control-doc truth & lockfiles.
       - run: cargo xtask hygiene
-      # H3: Tier B build/flash inputs changed vs base require a NEW `HIL: PASS`
-      # line added in `base...HEAD` of .scratch/handoff.md.
+      # H3: Dynamic firmware-dependency Tier B gate bound to structured bench-receipt.json.
       - name: Tier gate (push)
         if: github.event_name == 'push'
-        run: cargo xtask tier "${{ github.event.before }}"
+        run: cargo xtask tier "${{ github.event.before }}" --committed-only
       - name: Tier gate (pull_request)
         if: github.event_name == 'pull_request'
         run: |
           git fetch --no-tags origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
-          cargo xtask tier "origin/${{ github.base_ref }}"
+          cargo xtask tier "origin/${{ github.base_ref }}" --committed-only

@@ -1,19 +1,36 @@
 //! 架构不变量检查（docs/software-architecture.md §9）。
 //!
-//! I1 / I2 / I3 全部在本进程内实现，不经过 shell：命令的可用性不取决于 PATH
-//! 里哪个 bash 先命中。检查没法执行时（命令失败、产物缺失）一律 FAIL，不降级
-//! 成 N/A —— N/A 不是通过。
+//! I1 / I2 / I3 / I4 / I7 / I8 / I9 全部在本进程内实现，不经过 shell：检查没法执行时
+//! （命令失败、产物缺失或过期）一律 FAIL，不降级成 N/A —— N/A 不是通过。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
-use crate::fs::{collect_rs, rel};
+use crate::fs::{code_only, collect_rs, rel};
 use crate::{elf_path, host_triple, rustc_output, tool};
 
 const SCAN_ROOTS: [&str; 3] = [
     "software/contracts/src",
     "software/foc-fast-core/src",
     "software/algorithms/src",
+];
+
+const ALL_FIRMWARE_SRC_ROOTS: [&str; 5] = [
+    "software/contracts/src",
+    "software/foc-fast-core/src",
+    "software/algorithms/src",
+    "software/bsp/src",
+    "software/firmware/src",
+];
+
+const ELF_INPUT_FILES: [&str; 6] = [
+    "software/contracts/Cargo.toml",
+    "software/foc-fast-core/Cargo.toml",
+    "software/algorithms/Cargo.toml",
+    "software/bsp/Cargo.toml",
+    "software/firmware/Cargo.toml",
+    "software/firmware/memory.x",
 ];
 
 /// 单层依赖契约：直接依赖走白名单（防止悄悄挂新 crate），全传递树走黑名单（防止跨层反向穿透）。
@@ -25,9 +42,6 @@ struct DepRule {
 }
 
 /// I1 分层依赖矩阵：`contracts ← foc-fast-core ← algorithms`，`contracts ← bsp`。
-///
-/// `foc-fast-core` 是 20 kHz 快环纯计算内核：在依赖图上物理断绝对 `algorithms`（含
-/// `GainGate`/`service_fsm`）、`bsp`、HAL、`rtic` 与 `defmt` 的访问。
 const DEP_RULES: [DepRule; 4] = [
     DepRule {
         dir: ".",
@@ -117,6 +131,14 @@ pub fn run() -> Result<(), String> {
             id: "I7",
             outcome: check_fsm_single_owner(),
         },
+        Report {
+            id: "I8",
+            outcome: check_no_allow_attrs(),
+        },
+        Report {
+            id: "I9",
+            outcome: check_no_static_mut_or_dyn(),
+        },
     ];
 
     let mut failed = false;
@@ -136,15 +158,14 @@ pub fn run() -> Result<(), String> {
     println!();
     if failed {
         println!("arch_check: FAIL —— 见上面 FAIL 行");
-        // 报告已经打印过，这里不再让 main 追加一条没信息量的 `xtask: `。
         Err(String::new())
     } else {
-        println!("arch_check: PASS —— I1/I2/I3/I4/I7 全部通过");
+        println!("arch_check: PASS —— I1/I2/I3/I4/I7/I8/I9 全部通过");
         Ok(())
     }
 }
 
-/// I1 —— 分层依赖矩阵：`contracts` 零依赖、`algorithms` 仅依赖 `contracts`、`bsp` 不反向依赖上层或运行时。
+/// I1 —— 分层依赖矩阵。
 fn check_deps() -> Outcome {
     let mut violations = Vec::new();
 
@@ -213,8 +234,6 @@ fn evaluate_dep_rule(rule: &DepRule, direct_tree: &str, full_tree: &str) -> Vec<
     hits
 }
 
-/// `--prefix none` 的每行形如 `<name> v<version>`，可带 `(path)` 或 `(*)`。
-/// 只认"包名 + 版本"两列，避免命中路径里出现的同名字符串。
 fn tree_pkg_name(line: &str) -> Option<&str> {
     let mut it = line.split_whitespace();
     let (name, version) = (it.next()?, it.next()?);
@@ -271,10 +290,7 @@ fn check_unsafe() -> Outcome {
     }
 }
 
-/// I3 —— 无堆：链接产物里没有分配器符号。
-///
-/// ELF 路径由 `cargo metadata` 推出（`cargo xtask rel` 的产物）。不存在就直接
-/// FAIL 并给出下一步命令，不自动构建、不静默通过。
+/// I3 —— 无堆 + ELF 新鲜度校验：链接产物必须不旧于任何源码/清单/memory.x，且无分配器符号。
 fn check_no_heap() -> Outcome {
     let elf = match elf_path() {
         Ok(path) => path,
@@ -289,6 +305,25 @@ fn check_no_heap() -> Outcome {
         return Outcome::Fail {
             summary: format!("release ELF 不存在：{}", elf.display()),
             details: vec!["先跑 `cargo xtask rel` 生成 ELF（本检查不自动构建）".to_string()],
+        };
+    }
+
+    let elf_mtime = match std::fs::metadata(&elf).and_then(|m| m.modified()) {
+        Ok(t) => t,
+        Err(e) => {
+            return Outcome::Fail {
+                summary: format!("无法读取 ELF 时间戳：{}", elf.display()),
+                details: vec![e.to_string()],
+            }
+        }
+    };
+    if let Some((newer_path, _)) = newest_input_after(elf_mtime) {
+        return Outcome::Fail {
+            summary: format!("release ELF 过期：{} 晚于 ELF 构建时间", newer_path),
+            details: vec![
+                "源码或构建输入已变更，禁止拿旧 ELF 报 PASS；请先运行 `cargo xtask rel`"
+                    .to_string(),
+            ],
         };
     }
 
@@ -330,7 +365,7 @@ fn check_no_heap() -> Outcome {
         .collect();
     if hits.is_empty() {
         Outcome::Pass(format!(
-            "llvm-nm {}：无 __rust_alloc/__rg_alloc",
+            "llvm-nm {}（新鲜）：无 __rust_alloc/__rg_alloc",
             elf.display()
         ))
     } else {
@@ -341,10 +376,31 @@ fn check_no_heap() -> Outcome {
     }
 }
 
+fn newest_input_after(elf_mtime: SystemTime) -> Option<(String, SystemTime)> {
+    let mut files = Vec::new();
+    for root in ALL_FIRMWARE_SRC_ROOTS {
+        let _ = collect_rs(Path::new(root), &mut files);
+    }
+    for extra in ELF_INPUT_FILES {
+        files.push(PathBuf::from(extra));
+    }
+    find_newer_file(elf_mtime, &files)
+}
+
+fn find_newer_file(elf_mtime: SystemTime, inputs: &[PathBuf]) -> Option<(String, SystemTime)> {
+    let mut newest: Option<(String, SystemTime)> = None;
+    for path in inputs {
+        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if mtime > elf_mtime && newest.as_ref().is_none_or(|(_, t)| mtime > *t) {
+            newest = Some((rel(path), mtime));
+        }
+    }
+    newest
+}
+
 /// I4 —— 20 kHz 任务只由硬件事件驱动：ISR 函数体内无 `defmt`/`await`/锁/解包。
-///
-/// 只看 `#[task(binds = TIM1_UP…)]` 的函数体，不看整个文件：`init`/`monitor` 本来
-/// 就用 `defmt`。锚点找不到即 FAIL —— 任务改名或挪走不能让这条不变量悄悄失效。
 fn check_isr_purity() -> Outcome {
     const SOURCE: &str = "software/firmware/src/bin/main.rs";
     const NEEDLES: [&str; 5] = ["defmt", ".await", ".lock(", "unwrap(", "expect("];
@@ -401,7 +457,6 @@ fn check_isr_purity() -> Outcome {
     }
 }
 
-/// 从 `#[task(binds = TIM1_UP…)]` 之后的 `fn current(` 起，按花括号配对截出函数体。
 fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
     let anchor = lines
         .iter()
@@ -414,7 +469,7 @@ fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
     let mut depth = 0i32;
     let mut opened = false;
     for (offset, line) in lines[start..].iter().enumerate() {
-        for ch in crate::fs::code_only(line).chars() {
+        for ch in code_only(line).chars() {
             match ch {
                 '{' => {
                     depth += 1;
@@ -432,9 +487,6 @@ fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
 }
 
 /// I7 —— 状态迁移只有一处：`MotorState` 只允许在 `fsm.rs`、其测试模块与 crate 根出现。
-///
-/// 判据是"命名"而不是"语义"：只要别处拿到 `MotorState`，就能写出第二条迁移路径。
-/// 一条 grep 挡不住逻辑错误，但能挡住"在 CAN 任务里顺手改一下状态"这种最贵的退化。
 fn check_fsm_single_owner() -> Outcome {
     const ALLOWED: [&str; 5] = [
         "software/contracts/src/joint/protocol_fsm.rs",
@@ -495,6 +547,137 @@ fn check_fsm_single_owner() -> Outcome {
     }
 }
 
+/// I8 —— 禁止未授权 `#[allow(...)]` / `#![allow(...)]`（防止绕过 clippy/panic 门禁）。
+fn check_no_allow_attrs() -> Outcome {
+    let mut files = Vec::new();
+    for root in ALL_FIRMWARE_SRC_ROOTS {
+        if let Err(e) = collect_rs(Path::new(root), &mut files) {
+            return Outcome::Fail {
+                summary: format!("无法扫描 {root}"),
+                details: vec![e.to_string()],
+            };
+        }
+    }
+    files.sort();
+
+    let mut hits = Vec::new();
+    for file in &files {
+        let src = match std::fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                return Outcome::Fail {
+                    summary: format!("无法读取 {}", rel(file)),
+                    details: vec![e.to_string()],
+                }
+            }
+        };
+        let path = rel(file);
+        for (idx, line) in src.lines().enumerate() {
+            if line_has_allow_attr(line) {
+                hits.push(format!("{path}:{}:{}", idx + 1, line.trim()));
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        Outcome::Pass(format!(
+            "{} 个固件/算法源码文件零未授权 #[allow(...)]",
+            files.len()
+        ))
+    } else {
+        Outcome::Fail {
+            summary: "出现未授权 #[allow(...)] / #![allow(...)]：".to_string(),
+            details: hits,
+        }
+    }
+}
+
+/// I9 —— MECH-01/02 静态禁止 `static mut` 与 `dyn `（零全局可变静态与动态分发）。
+fn check_no_static_mut_or_dyn() -> Outcome {
+    let mut files = Vec::new();
+    for root in ALL_FIRMWARE_SRC_ROOTS {
+        if let Err(e) = collect_rs(Path::new(root), &mut files) {
+            return Outcome::Fail {
+                summary: format!("无法扫描 {root}"),
+                details: vec![e.to_string()],
+            };
+        }
+    }
+    files.sort();
+
+    let mut hits = Vec::new();
+    for file in &files {
+        let src = match std::fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                return Outcome::Fail {
+                    summary: format!("无法读取 {}", rel(file)),
+                    details: vec![e.to_string()],
+                }
+            }
+        };
+        let path = rel(file);
+        for (idx, line) in src.lines().enumerate() {
+            if let Some(reason) = line_has_static_mut_or_dyn(line) {
+                hits.push(format!("{path}:{}: {reason}: {}", idx + 1, line.trim()));
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        Outcome::Pass(format!(
+            "{} 个固件/算法源码文件零 `static mut`、零 `dyn`",
+            files.len()
+        ))
+    } else {
+        Outcome::Fail {
+            summary: "违反 MECH-01/02（禁止 static mut 与 dyn）：".to_string(),
+            details: hits,
+        }
+    }
+}
+
+fn line_has_allow_attr(line: &str) -> bool {
+    let code = code_only(line);
+    code.contains("#[allow(") || code.contains("#![allow(")
+}
+
+fn line_has_static_mut_or_dyn(line: &str) -> Option<&'static str> {
+    let code = code_only(line);
+    if has_keyword_pair(&code, "static", "mut") {
+        return Some("static mut");
+    }
+    if has_keyword_dyn(&code) {
+        return Some("dyn");
+    }
+    None
+}
+
+fn has_keyword_pair(code: &str, a: &str, b: &str) -> bool {
+    let tokens: Vec<&str> = code
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.windows(2).any(|w| w[0] == a && w[1] == b)
+}
+
+fn has_keyword_dyn(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    for (idx, _) in code.match_indices("dyn") {
+        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let next_pos = idx + 3;
+        let next_is_ws = next_pos < bytes.len() && bytes[next_pos].is_ascii_whitespace();
+        if prev_ok && next_is_ws {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn llvm_nm() -> Result<PathBuf, String> {
     let host = host_triple()?;
     let sysroot = rustc_output(&["--print", "sysroot"])?;
@@ -508,12 +691,10 @@ fn llvm_nm() -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    //! 门禁的判据本身也要有反例：I4 的锚点或花括号配对写错时，
-    //! 正确的代码会 PASS、错误的代码也会 PASS，这比没有检查更危险。
+    use std::time::{Duration, SystemTime};
 
-    use super::isr_body;
+    use super::{find_newer_file, isr_body, line_has_allow_attr, line_has_static_mut_or_dyn};
 
-    /// 外层是真实的 `#[task]` 锚点，`monitor` 里的 `defmt` 必须落在区间之外。
     const SNIPPET: &[&str] = &[
         "    #[task(binds = TIM1_UP_TIM16, priority = 8, local = [current])]",
         "    fn current(cx: current::Context) {",
@@ -589,11 +770,48 @@ mod tests {
         let hits = evaluate_dep_rule(bsp_rule, &reverse_direct, &reverse_full);
         assert_eq!(hits.len(), 3);
 
-        // foc-fast-core 必须物理隔离 algorithms / defmt / bsp。
         let fast_clean = "foc-fast-core v0.1.0\ncontracts v0.1.0\n";
         assert!(evaluate_dep_rule(fast_rule, fast_clean, fast_clean).is_empty());
         let fast_bad =
             "foc-fast-core v0.1.0\ncontracts v0.1.0\nalgorithms v0.1.0\ndefmt v0.3.101\n";
         assert!(!evaluate_dep_rule(fast_rule, fast_bad, fast_bad).is_empty());
+    }
+
+    #[test]
+    fn allow_and_static_mut_dyn_scanners_catch_code_and_ignore_comments() {
+        assert!(line_has_allow_attr("#[allow(clippy::indexing_slicing)]"));
+        assert!(line_has_allow_attr("  #![allow(dead_code)]"));
+        assert!(!line_has_allow_attr("// #[allow(clippy::unwrap_used)]"));
+
+        assert_eq!(
+            line_has_static_mut_or_dyn("static mut STATE: u32 = 0;"),
+            Some("static mut")
+        );
+        assert_eq!(
+            line_has_static_mut_or_dyn("fn run(d: &dyn Motor) {}"),
+            Some("dyn")
+        );
+        assert_eq!(line_has_static_mut_or_dyn("let dynamic_gain = 1.0;"), None);
+        assert_eq!(
+            line_has_static_mut_or_dyn("// static mut & dyn Trait"),
+            None
+        );
+    }
+
+    #[test]
+    fn elf_freshness_catches_newer_source_file() {
+        let dir = std::env::temp_dir().join(format!("mit-motor-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let src = dir.join("edited.rs");
+        std::fs::write(&src, "pub fn f() {}\n").expect("write");
+
+        let stale_elf = SystemTime::now() - Duration::from_secs(60);
+        assert!(find_newer_file(stale_elf, std::slice::from_ref(&src)).is_some());
+
+        let fresh_elf = SystemTime::now() + Duration::from_secs(60);
+        assert!(find_newer_file(fresh_elf, std::slice::from_ref(&src)).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

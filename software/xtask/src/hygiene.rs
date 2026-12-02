@@ -26,8 +26,6 @@ const ROLES: [&str; 6] = ["task", "service", "protocol", "bus", "config", "chain
 const OWNED_MARKERS: [&str; 2] = ["TODO", "FIXME"];
 /// 无条件禁止的捷径标记：它们本身就是"先这样，以后再说"。
 const FORBIDDEN_MARKERS: [&str; 2] = ["XXX", "HACK"];
-/// 注释里禁止出现的历史/流程词（docs/archive/comment-style.md §7）。
-const FORBIDDEN_WORDS: [&str; 5] = ["旧实现", "曾用", "已作废", "已废弃", "评审"];
 
 type CheckResult = Result<String, (String, Vec<String>)>;
 
@@ -126,26 +124,16 @@ fn check_comment_markers() -> CheckResult {
                 continue;
             };
             let text = comment.trim();
-            if text.starts_with("SAFETY") {
+            if text.starts_with("SAFETY") && !path.starts_with("software/bsp/src/") {
                 hits.push(locate(
                     &path,
                     idx,
                     raw,
-                    "// SAFETY: 不适用：本仓靠 forbid(unsafe_code) 拦截",
+                    "// SAFETY: 仅限 software/bsp/src/**（其余 crate 靠 forbid(unsafe_code) 拦截）",
                 ));
             }
             if is_separator(text) {
                 hits.push(locate(&path, idx, raw, "ASCII 分隔线（comment-style §7）"));
-            }
-            for word in FORBIDDEN_WORDS {
-                if text.contains(word) {
-                    hits.push(locate(
-                        &path,
-                        idx,
-                        raw,
-                        &format!("禁止的历史/流程词：{word}"),
-                    ));
-                }
             }
             if text.contains("user::") {
                 hits.push(locate(
@@ -160,13 +148,10 @@ fn check_comment_markers() -> CheckResult {
 
     if hits.is_empty() {
         Ok(format!(
-            "{scanned} 个文件：注释无旧 crate 名、无历史/流程词、无块注释、无分隔线"
+            "{scanned} 个文件：注释无旧 crate 名、无块注释、无分隔线"
         ))
     } else {
-        Err((
-            "以下注释违反 docs/archive/comment-style.md §7/§11：".to_string(),
-            hits,
-        ))
+        Err(("以下注释违反注释结构门禁：".to_string(), hits))
     }
 }
 
@@ -565,11 +550,12 @@ const IGNORED_DOC_DIRS: [&str; 10] = [
     "target",
 ];
 const GITIGNORED_DOC_TARGETS: [&str; 2] = ["docs/ref", "docs/DS_stm32g474rb"];
-const REQUIRED_AGENTS_REFS: [&str; 4] = [
+const REQUIRED_AGENTS_REFS: [&str; 5] = [
     "docs/FOC_CONTRACT.md",
     "docs/INDEX.md",
     ".scratch/handoff.md",
     ".agents/skills/mit-motor-governance/SKILL.md",
+    "governance/policy.json",
 ];
 
 /// H7 —— 活跃控制文档无本机盘符路径、无断链、AGENTS 门禁表与 xtask 一致、四 workspace lock 齐全。

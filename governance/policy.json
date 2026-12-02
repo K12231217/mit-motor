@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "tier1_frozen_paths": [
+    "software/bsp/",
+    "software/firmware/memory.x",
+    "software/firmware/build.rs",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    ".github/workflows/",
+    "hardware/",
+    "governance/policy.json"
+  ],
+  "tier2_locked_paths": [
+    "software/contracts/",
+    "software/xtask/",
+    ".agents/",
+    "AGENTS.md",
+    "docs/FOC_CONTRACT.md",
+    "governance/quotas.json"
+  ],
+  "oracle_suffixes": [
+    "/tests.rs"
+  ],
+  "adjudicator_writable_paths": [
+    "software/contracts/",
+    "governance/quotas.json",
+    "docs/FOC_CONTRACT.md",
+    "docs/INDEX.md",
+    "docs/software-architecture.md",
+    ".scratch/handoff.md"
+  ],
+  "business_code_prefixes": [
+    "software/foc-fast-core/src/",
+    "software/algorithms/src/",
+    "software/bsp/src/",
+    "software/firmware/src/"
+  ]
+}
