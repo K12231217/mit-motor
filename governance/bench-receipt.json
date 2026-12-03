@@ -1,19 +1,19 @@
 {
-  "git_head": "9df9d401834ebecc49a3029ebc480f0ee53d7b8b",
-  "mode": "enable-zero",
-  "elf_sha256": "ab4870988fbb1db5",
+  "git_head": "6f949d66c61b362899810999586eff388a3aa387",
+  "mode": "safe-off",
+  "elf_sha256": "513b5f862ed6bf5c",
   "pass": true,
-  "timestamp_utc": 1796279031,
+  "timestamp_utc": 1796289826,
   "max_cycles_cap": null,
   "dwt": {
-    "isr_last": 1029,
-    "isr_max": 1317,
+    "isr_last": 1317,
+    "isr_max": 1608,
     "isr_overruns": 0,
     "isr_budget": 4250,
-    "isr_count": 20004,
+    "isr_count": 20003,
     "adc_errors": 0,
-    "ovp": 1,
-    "calib_steps": 19985,
+    "ovp": 0,
+    "calib_steps": 19984,
     "calib_dropped": 0
   },
   "log": "D:/STM32_LQY/Rust/mit-motor/.scratch/hil/bench.log"
