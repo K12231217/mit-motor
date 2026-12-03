@@ -133,7 +133,9 @@ impl Pwm {
         });
         r.psc().write(|w| w.set_psc(0));
         r.arr().write(|w| w.set_arr(PWM_ARR));
-        r.rcr().write(|w| w.set_rep(1));
+        // 先用 RCR=0 + UG=1 把活动重复计数器装为 0，随后写 RCR=1 进影子寄存器：
+        // 首次到顶峰 CNT=ARR 即触发 UEV+TRGO2 并载入 RCR=1，此后每周期精准锁定在 CNT=ARR（低边共导中心）。
+        r.rcr().write(|w| w.set_rep(0));
 
         r.ccmr_output(0).modify(|w| {
             w.set_ocm(0, Ocm::PWMMODE1);
@@ -177,10 +179,7 @@ impl Pwm {
             w.set_ossr(Ossr::IDLELEVEL);
         });
         r.egr().write(|w| w.set_ug(true));
-        // 相位钉死在低边共导中心（CNT = ARR）：UG 后置 CNT=1 且 DIR=DOWN，使首次过 0 只消耗
-        // RCR(1->0) 不发 UEV，此后每次到达顶峰 CNT=ARR（PWM1 下三路高边全关、低边共导）才发 UEV+TRGO2。
-        r.cnt().write(|w| w.set_cnt(1));
-        r.cr1().modify(|w| w.set_dir(Dir::DOWN));
+        r.rcr().write(|w| w.set_rep(1));
         // 20 kHz 电流环由 TIM1 更新事件驱动；清掉 UG 产生的 pending。
         r.sr().modify(|w| w.set_uif(false));
         r.dier().modify(|w| w.set_uie(true));
