@@ -17,6 +17,7 @@ const SCAN_ROOTS: [&str; 6] = [
     "software/motor-safety/src",
     "software/firmware/src",
 ];
+const COMMENT_EXTRA_ROOTS: [&str; 2] = ["software/sim-replay/src", "software/sim-replay/tests"];
 const ARCH_DOC: &str = "docs/software-architecture.md";
 const REGISTRY_START: &str = "<!-- module-registry:start -->";
 const REGISTRY_END: &str = "<!-- module-registry:end -->";
@@ -27,6 +28,75 @@ const ROLES: [&str; 6] = ["task", "service", "protocol", "bus", "config", "chain
 const OWNED_MARKERS: [&str; 2] = ["TODO", "FIXME"];
 /// 无条件禁止的捷径标记：它们本身就是"先这样，以后再说"。
 const FORBIDDEN_MARKERS: [&str; 2] = ["XXX", "HACK"];
+/// 禁止出现在源码注释中的历史叙事、补丁辩词、过程工单号与 AI 背景废话。
+const FORBIDDEN_COMMENT_PHRASES: [&str; 60] = [
+    "旧实现",
+    "旧版本",
+    "旧方案",
+    "旧口径",
+    "旧逻辑",
+    "旧代码",
+    "新方案",
+    "本次修复",
+    "此次修复",
+    "本轮修复",
+    "本次改动",
+    "改成了",
+    "之前是",
+    "以前是",
+    "原来是",
+    "曾用",
+    "曾经",
+    "不再像",
+    "而不是像",
+    "为修复",
+    "为了修复",
+    "打补丁",
+    "临时补丁",
+    "避免死锁",
+    "修掉",
+    "修好",
+    "历史原因",
+    "历史遗留",
+    "背景知识",
+    "需要注意的是",
+    "值得注意",
+    "综上所述",
+    "总而言之",
+    "换句话说",
+    "也就是说",
+    "事实上",
+    "正如前面",
+    "如前所述",
+    "这里之所以",
+    "原因在于",
+    "P0-",
+    "P1-",
+    "P2-",
+    "Fix A",
+    "Fix B",
+    "Fix C",
+    "Fix D",
+    "Fix E",
+    "Round 1",
+    "Round 2",
+    "Round 3",
+    "Step 1",
+    "Step 2",
+    "old implementation",
+    "previous implementation",
+    "previously",
+    "used to be",
+    "workaround for",
+    "quick fix",
+    "band-aid",
+];
+/// 实现内 `//` 连续注释块最大行数（只准写 1–5 行精炼不变量，禁止长篇背景墙）。
+const MAX_INLINE_COMMENT_LINES: usize = 5;
+/// 项级 `///` 连续文档块最大纯散文行数（不含标题、列表、表格、代码围栏）。
+const MAX_ITEM_DOC_PROSE_LINES: usize = 10;
+/// 模块头 `//!` 连续文档块最大纯散文行数（不含标题、列表、表格、代码围栏）。
+const MAX_MODULE_DOC_PROSE_LINES: usize = 14;
 
 type CheckResult = Result<String, (String, Vec<String>)>;
 
@@ -107,9 +177,19 @@ fn check_todo_ownership() -> CheckResult {
     }
 }
 
-/// H5 —— 注释只允许 // / /// / //!，且不得承载历史、流程状态或 ASCII 分隔线。
+/// H5 —— 注释只允许 // / /// / //!，禁止历史/补丁辩词、ASCII 分隔线与长篇背景散文墙。
 fn check_comment_markers() -> CheckResult {
-    let files = rust_files()?;
+    let mut files = rust_files()?;
+    for root in COMMENT_EXTRA_ROOTS {
+        let dir = Path::new(root);
+        if dir.exists() {
+            collect_rs(dir, &mut files)
+                .map_err(|e| (format!("无法扫描 {root}"), vec![e.to_string()]))?;
+        }
+    }
+    files.sort();
+    files.dedup();
+
     let mut hits = Vec::new();
     let mut scanned = 0usize;
 
@@ -117,42 +197,197 @@ fn check_comment_markers() -> CheckResult {
         let path = rel(file);
         let src = read(file)?;
         scanned += 1;
-        for (idx, raw) in src.lines().enumerate() {
-            if raw.trim_start().starts_with("/*") {
-                hits.push(locate(&path, idx, raw, "块注释：只允许 // / /// / //!"));
-            }
-            let Some(comment) = comment_text(raw) else {
-                continue;
-            };
+        scan_comment_source(&path, &src, &mut hits);
+    }
+
+    if hits.is_empty() {
+        Ok(format!(
+            "{scanned} 个文件：注释无块注释/分隔线/补丁历史辩词，且无超长散文墙"
+        ))
+    } else {
+        Err(("以下注释违反注释结构与精简门禁：".to_string(), hits))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommentKind {
+    ModuleDoc,
+    ItemDoc,
+    Inline,
+}
+
+fn classify_comment_line(trimmed: &str) -> Option<(CommentKind, &str)> {
+    if let Some(rest) = trimmed.strip_prefix("//!") {
+        Some((CommentKind::ModuleDoc, rest.trim()))
+    } else if let Some(rest) = trimmed.strip_prefix("///") {
+        Some((CommentKind::ItemDoc, rest.trim()))
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        Some((CommentKind::Inline, rest.trim()))
+    } else {
+        None
+    }
+}
+
+fn is_structured_doc_line(text: &str) -> bool {
+    text.is_empty()
+        || text.starts_with('#')
+        || text.starts_with("- ")
+        || text.starts_with("* ")
+        || text.contains('|')
+        || text.contains("──")
+        || text
+            .split_once(". ")
+            .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn flush_comment_block(
+    path: &str,
+    kind: CommentKind,
+    start_idx: usize,
+    first_line: &str,
+    raw_lines: usize,
+    prose_lines: usize,
+    hits: &mut Vec<String>,
+) {
+    match kind {
+        CommentKind::Inline if raw_lines > MAX_INLINE_COMMENT_LINES => {
+            hits.push(locate(
+                path,
+                start_idx,
+                first_line,
+                &format!(
+                    "连续 `//` 注释 {raw_lines} 行 > {MAX_INLINE_COMMENT_LINES} 行（禁背景废话墙，改用代码自解释）"
+                ),
+            ));
+        }
+        CommentKind::ItemDoc if prose_lines > MAX_ITEM_DOC_PROSE_LINES => {
+            hits.push(locate(
+                path,
+                start_idx,
+                first_line,
+                &format!(
+                    "`///` 纯散文 {prose_lines} 行 > {MAX_ITEM_DOC_PROSE_LINES} 行（只写契约/公式/量纲）"
+                ),
+            ));
+        }
+        CommentKind::ModuleDoc if prose_lines > MAX_MODULE_DOC_PROSE_LINES => {
+            hits.push(locate(
+                path,
+                start_idx,
+                first_line,
+                &format!(
+                    "`//!` 纯散文 {prose_lines} 行 > {MAX_MODULE_DOC_PROSE_LINES} 行（只写模块边界与不变量）"
+                ),
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn scan_comment_source(path: &str, src: &str, hits: &mut Vec<String>) {
+    let mut active: Option<(CommentKind, usize, &str, usize, usize, bool)> = None;
+
+    for (idx, raw) in src.lines().enumerate() {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("/*") {
+            hits.push(locate(path, idx, raw, "块注释：只允许 // / /// / //!"));
+        }
+
+        if let Some(comment) = comment_text(raw) {
             let text = comment.trim();
             if text.starts_with("SAFETY") && !path.starts_with("software/bsp/src/") {
                 hits.push(locate(
-                    &path,
+                    path,
                     idx,
                     raw,
                     "// SAFETY: 仅限 software/bsp/src/**（其余 crate 靠 forbid(unsafe_code) 拦截）",
                 ));
             }
             if is_separator(text) {
-                hits.push(locate(&path, idx, raw, "ASCII 分隔线（comment-style §7）"));
+                hits.push(locate(path, idx, raw, "ASCII 分隔线（comment-style §7）"));
             }
             if text.contains("user::") {
                 hits.push(locate(
-                    &path,
+                    path,
                     idx,
                     raw,
                     "旧 crate 名 `user::`：已改名 contracts / algorithms",
                 ));
             }
+            for phrase in FORBIDDEN_COMMENT_PHRASES {
+                if text.contains(phrase) {
+                    hits.push(locate(
+                        path,
+                        idx,
+                        raw,
+                        &format!("禁止历史/补丁辩词注释 `{phrase}`（注释只写当前物理模型与契约）"),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        match classify_comment_line(trimmed) {
+            Some((kind, body)) => {
+                let is_fence = body.starts_with("```");
+                if let Some((cur_kind, start_idx, first_line, raw_lines, prose_lines, in_fence)) =
+                    active
+                {
+                    if cur_kind == kind {
+                        let next_fence = if is_fence { !in_fence } else { in_fence };
+                        let add_prose =
+                            usize::from(!in_fence && !is_fence && !is_structured_doc_line(body));
+                        active = Some((
+                            cur_kind,
+                            start_idx,
+                            first_line,
+                            raw_lines + 1,
+                            prose_lines + add_prose,
+                            next_fence,
+                        ));
+                        continue;
+                    }
+                    flush_comment_block(
+                        path,
+                        cur_kind,
+                        start_idx,
+                        first_line,
+                        raw_lines,
+                        prose_lines,
+                        hits,
+                    );
+                }
+                let add_prose = usize::from(!is_fence && !is_structured_doc_line(body));
+                active = Some((kind, idx, raw, 1, add_prose, is_fence));
+            }
+            None => {
+                if let Some((cur_kind, start_idx, first_line, raw_lines, prose_lines, _)) =
+                    active.take()
+                {
+                    flush_comment_block(
+                        path,
+                        cur_kind,
+                        start_idx,
+                        first_line,
+                        raw_lines,
+                        prose_lines,
+                        hits,
+                    );
+                }
+            }
         }
     }
 
-    if hits.is_empty() {
-        Ok(format!(
-            "{scanned} 个文件：注释无旧 crate 名、无块注释、无分隔线"
-        ))
-    } else {
-        Err(("以下注释违反注释结构门禁：".to_string(), hits))
+    if let Some((cur_kind, start_idx, first_line, raw_lines, prose_lines, _)) = active {
+        flush_comment_block(
+            path,
+            cur_kind,
+            start_idx,
+            first_line,
+            raw_lines,
+            prose_lines,
+            hits,
+        );
     }
 }
 
@@ -856,7 +1091,7 @@ mod tests {
 
     use super::{
         extract_md_links, has_drive_path, normalize_rel_path, parse_agents_gate_commands,
-        parse_module_registry, todo_state, REGISTRY_END, REGISTRY_START,
+        parse_module_registry, scan_comment_source, todo_state, REGISTRY_END, REGISTRY_START,
     };
 
     fn doc(rows: &str) -> String {
@@ -937,5 +1172,47 @@ cargo xtask hygiene     # H2-H7
 ## 3. 边界
 ";
         assert_eq!(parse_agents_gate_commands(sample), vec!["test", "hygiene"]);
+    }
+
+    #[test]
+    fn comment_gate_blocks_patch_history_and_prose_walls() {
+        let mut hits = Vec::new();
+        let bad_history =
+            "// 旧实现这里会把速度拉死\n/// 本次修复 P0-1 的方向问题\n// 需要注意的是，也就是说这里有背景知识\nfn f() {}\n";
+        scan_comment_source("software/algorithms/src/demo.rs", bad_history, &mut hits);
+        assert_eq!(hits.len(), 3, "expected 3 history/fluff hits, got {hits:?}");
+
+        hits.clear();
+        let bad_inline = "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\nfn g() {}\n";
+        scan_comment_source("software/algorithms/src/demo.rs", bad_inline, &mut hits);
+        assert_eq!(hits.len(), 1, "expected 1 inline wall hit, got {hits:?}");
+
+        hits.clear();
+        let bad_doc = "/// 1\n/// 2\n/// 3\n/// 4\n/// 5\n/// 6\n/// 7\n/// 8\n/// 9\n/// 10\n/// 11\npub fn h() {}\n";
+        scan_comment_source("software/algorithms/src/demo.rs", bad_doc, &mut hits);
+        assert_eq!(hits.len(), 1, "expected 1 doc prose hit, got {hits:?}");
+
+        hits.clear();
+        let ok_doc = "\
+/// 状态迁移纯函数（避免下游看到陈旧值）。
+///
+/// # Errors
+/// - a
+/// - b
+/// - c
+/// - d
+/// - e
+/// - f
+/// - g
+/// - h
+/// - i
+/// - j
+/// - k
+pub fn ok() {
+    // 单行物理公式：r = cᵀd。
+}
+";
+        scan_comment_source("software/algorithms/src/demo.rs", ok_doc, &mut hits);
+        assert!(hits.is_empty(), "valid doc should pass, got {hits:?}");
     }
 }
