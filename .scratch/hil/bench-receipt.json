@@ -1,0 +1,20 @@
+{
+  "git_head": "024228fada2cb1d55f22034481a7a0b09933af4f",
+  "mode": "enable-zero",
+  "elf_sha256": "57592de6258a4a55",
+  "pass": true,
+  "timestamp_utc": 1796297065,
+  "max_cycles_cap": null,
+  "dwt": {
+    "isr_last": 2972,
+    "isr_max": 3282,
+    "isr_overruns": 0,
+    "isr_budget": 4250,
+    "isr_count": 20003,
+    "adc_errors": 0,
+    "ovp": 0,
+    "calib_steps": 19989,
+    "calib_dropped": 0
+  },
+  "log": "D:/STM32_LQY/Rust/mit-motor/.scratch/hil/bench.log"
+}
