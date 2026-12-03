@@ -30,7 +30,7 @@ const DAC4_CR_EN2: u32 = 1 << 16;
 const DAC4_CR_TEN2: u32 = 1 << 17;
 
 const COMP6_CSR_EN: u32 = 1 << 0;
-const COMP6_CSR_INMSEL_DAC4_CH2: u32 = 0b101 << 4;
+const COMP6_CSR_INMSEL_DAC4_CH2: u32 = 0b100 << 4;
 const COMP6_CSR_HYST_20MV: u32 = 0b010 << 16;
 const COMP6_CSR_VALUE: u32 = 1 << 30;
 
