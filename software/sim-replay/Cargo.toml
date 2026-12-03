@@ -1,0 +1,11 @@
+[package]
+name = "sim-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+contracts = { path = "../contracts" }
+foc-fast-core = { path = "../foc-fast-core" }
+algorithms = { path = "../algorithms" }
+motor-safety = { path = "../motor-safety" }

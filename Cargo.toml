@@ -21,5 +21,6 @@ members = [
     "software/foc-fast-core",
     "software/algorithms",
     "software/motor-safety",
+    "software/sim-replay",
 ]
 exclude = ["software/firmware", "software/xtask", "software/bsp"]

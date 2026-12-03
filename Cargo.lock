@@ -27,3 +27,13 @@ version = "0.1.0"
 dependencies = [
  "contracts",
 ]
+
+[[package]]
+name = "sim-replay"
+version = "0.1.0"
+dependencies = [
+ "algorithms",
+ "contracts",
+ "foc-fast-core",
+ "motor-safety",
+]
