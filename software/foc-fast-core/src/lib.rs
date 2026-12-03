@@ -24,6 +24,12 @@ pub mod motor;
 pub use crate::motor::chain_current::{CurrentLoop, MotorParams};
 pub use crate::motor::chain_fast::{FastInput, FastLoop, FastOutput};
 pub use crate::motor::chain_foc::{AlphaBeta, AlphaBetaVolts, Dq, SinCos};
+pub use crate::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits, MitOutput};
 pub use crate::motor::chain_pid::{Pi, PiOutput};
+pub use crate::motor::chain_sampling::{
+    classify_windows, reconstruct_ctl, SampleClass, SampledCurrent, WindowMask,
+};
 pub use crate::motor::chain_sense::SenseParams;
-pub use crate::motor::chain_svpwm::{normalize_volts_with_inv, Sector};
+pub use crate::motor::chain_svpwm::{
+    apply_deadtime_comp, normalize_volts_with_inv, DeadtimeCompConfig, DeadtimeCompState, Sector,
+};
