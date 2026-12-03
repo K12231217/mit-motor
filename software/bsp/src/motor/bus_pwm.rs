@@ -133,18 +133,18 @@ impl Pwm {
         });
         r.psc().write(|w| w.set_psc(0));
         r.arr().write(|w| w.set_arr(PWM_ARR));
-        // 先用 RCR=0 + UG=1 把活动重复计数器装为 0，随后写 RCR=1 进影子寄存器：
-        // 首次到顶峰 CNT=ARR 即触发 UEV+TRGO2 并载入 RCR=1，此后每周期精准锁定在 CNT=ARR（低边共导中心）。
-        r.rcr().write(|w| w.set_rep(0));
+        // RCR=1 使中心对齐下 UEV+TRGO2 稳定落在 CNT=0 谷底；配合 PWMMODE2（CNT < CCR 低边共导），
+        // 低边共导窗以 CNT=0 为对称中心，实测 tim1_cnt≈138 正落低边窗正中。
+        r.rcr().write(|w| w.set_rep(1));
 
         r.ccmr_output(0).modify(|w| {
-            w.set_ocm(0, Ocm::PWMMODE1);
+            w.set_ocm(0, Ocm::PWMMODE2);
             w.set_ocpe(0, true);
-            w.set_ocm(1, Ocm::PWMMODE1);
+            w.set_ocm(1, Ocm::PWMMODE2);
             w.set_ocpe(1, true);
         });
         r.ccmr_output(1).modify(|w| {
-            w.set_ocm(0, Ocm::PWMMODE1);
+            w.set_ocm(0, Ocm::PWMMODE2);
             w.set_ocpe(0, true);
         });
 
@@ -179,7 +179,6 @@ impl Pwm {
             w.set_ossr(Ossr::IDLELEVEL);
         });
         r.egr().write(|w| w.set_ug(true));
-        r.rcr().write(|w| w.set_rep(1));
         // 20 kHz 电流环由 TIM1 更新事件驱动；清掉 UG 产生的 pending。
         r.sr().modify(|w| w.set_uif(false));
         r.dier().modify(|w| w.set_uie(true));
@@ -316,10 +315,10 @@ impl Pwm {
     }
 }
 
-/// `Duty` 调制量 → 中心对齐比较值 `CCR = (m + 1) / 2 · ARR`。
+/// `Duty` 调制量 → `PWMMODE2` 中心对齐比较值 `CCR = ARR · (1 - duty)`（谷底 `CNT=0` 为低边共导中心）。
 fn ccr_from_modulation(m: ClampedModulation) -> u16 {
     let duty = modulation_to_duty_norm(m);
-    let raw = duty * f32::from(PWM_ARR) + 0.5;
+    let raw = (1.0 - duty) * f32::from(PWM_ARR) + 0.5;
     let max = f32::from(PWM_ARR);
     if raw <= 0.0 {
         0
