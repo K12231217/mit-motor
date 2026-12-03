@@ -3,7 +3,8 @@
   "isr_stack_limit_bytes": 256,
   "crate_stack_limit_bytes": {
     "foc-fast-core": 128,
-    "algorithms": 576
+    "algorithms": 576,
+    "motor-safety": 96
   },
   "symbols": [
     {
@@ -101,6 +102,24 @@
       "max_bytes": 4600,
       "max_insns": 1400,
       "max_stack_bytes": 576
+    },
+    {
+      "prefix": "motor_safety::motor::service_safety::CalibrationBank::publish",
+      "max_bytes": 160,
+      "max_insns": 50,
+      "max_stack_bytes": 48
+    },
+    {
+      "prefix": "motor_safety::motor::service_safety::CalibrationBank::snapshot",
+      "max_bytes": 512,
+      "max_insns": 160,
+      "max_stack_bytes": 96
+    },
+    {
+      "prefix": "motor_safety::motor::service_safety::SafetySupervisor::authorize_promotion",
+      "max_bytes": 64,
+      "max_insns": 24,
+      "max_stack_bytes": 16
     }
   ]
 }

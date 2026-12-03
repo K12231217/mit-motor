@@ -8,7 +8,9 @@
 - **内核无 Cache**：台架实焊 **STM32G474RBT3**（网表同晶圆 G474RBT6，Cortex-M4F `FPv4-SP-D16`），**无 D-Cache / 无 I-Cache**（严禁套用 Cortex-M7 缓存维护假设）；取指依赖 **Flash ART Accelerator**。
 - **双 Bank Flash 非连续 RWW**：`DBANK=1` 下 Bank 1（`0x0800_0000`, 64 KB）放固件代码，Bank 2（`0x0804_0000`, 64 KB）放 A/B 标定槽，擦写 Bank 2 不阻塞 Bank 1 取指；`0x0801_0000..0x0803_FFFF` 为地址空洞，禁止跨 64 KB 连续链接（`software/firmware/memory.x`）。
 - **CCM SRAM 别名限制**：`0x1000_0000`（32 KB）仅 CPU I/D-Code 零等待，**DMA 不可达**；DMA1/DMA2 只能经 SBUS 访问其别名 **`0x2001_8000`**。当前 `memory.x` 仅链接 SRAM1+SRAM2（96 KB @ `0x2000_0000`）。
-- **板级物理边界**：关注 AHB/APB 总线仲裁（CPU/DMA/ADC1-3/TIM1）；MP6540HA 无内部死区与 EN；本板**无 TIM1_BKIN 硬件过压 break**（ADR-18，仅软件 OVP）、无 NTC（ADR-19）；当前台架**未装磁铁、未接电机**。
+- **板级物理边界**：关注 AHB/APB 总线仲裁（CPU/DMA/ADC1-3/TIM1）；MP6540HA 无内部死区与 EN；本板**无外部 `TIM1_BKIN` 引脚**（ADR-18），但片上 `COMP6 (PB11=VBUS) → TIM1_AF1.BKCMP6E` 硬件异步 latch 硅片可行（RC 限制瞬态 ~0.76–2.5 ms，CPU 无关），待 Wave 2 BSP + HIL 验证，不做 PCB 改动；无 NTC（ADR-19）；当前台架**未装磁铁、未接电机**。
+- **钳位与测试点**：D2（BAT54S）已物理拆除，`VBUS_ADC` 无钳位二极管，Wave 2 启动必须先做母线合理性检查；网表只有 TP1/TP2/TP3（TP3 未连接），无 TP4、无 J_SYNC，VREF+ 在 U1.28 直接测量。
+- **采样前端**：`SOx` 前端 RC ≈ 260 ns（(2495 + 100) Ω × 100 pF）；`VBUS_ADC` RC ≈ 0.756 ms；ADC 采样时间寄存器 0b101 在 G4 上实际为 92.5 cycles（`stm32-metapac` 误名为 `CYCLES64_5`）；R11 = 470 Ω 位于 VDDA–VREF+，不在 `SOx` 分压内。
 
 ## 2. DWT 测量边界与硬件压栈因果
 

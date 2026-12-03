@@ -2,5 +2,6 @@
 
 pub mod config_hw;
 pub mod protocol_calib;
+pub mod protocol_safety;
 pub mod protocol_trust;
 pub mod protocol_types;

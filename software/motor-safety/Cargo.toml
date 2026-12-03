@@ -1,0 +1,16 @@
+# motor-safety —— S-Plane 安全内核（包名 motor-safety）。
+#
+# 只依赖 `contracts`（星形拓扑）：`foc-fast-core`、`algorithms`、`motor-safety` 三个
+# 纯 crate 互不依赖，全部只指向契约层。`#![no_std]`、无堆、零 unsafe、零第三方依赖。
+[package]
+name = "motor-safety"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+contracts = { path = "../contracts" }

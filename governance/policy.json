@@ -32,6 +32,7 @@
   "business_code_prefixes": [
     "software/foc-fast-core/src/",
     "software/algorithms/src/",
+    "software/motor-safety/src/",
     "software/bsp/src/",
     "software/firmware/src/"
   ]

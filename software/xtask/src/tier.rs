@@ -157,6 +157,9 @@ pub(crate) fn active_tier_b_prefixes(firmware_cargo_toml: &str) -> Vec<&'static 
     if cargo_toml_has_dep(firmware_cargo_toml, "algorithms") {
         prefixes.push("software/algorithms/src/");
     }
+    if cargo_toml_has_dep(firmware_cargo_toml, "motor-safety") {
+        prefixes.push("software/motor-safety/src/");
+    }
     prefixes
 }
 
@@ -448,6 +451,10 @@ contracts = { path = \"../contracts\" }
             "software/algorithms/src/motor/config_policy.rs",
             &p_unlinked
         ));
+        assert!(!is_tier_b_path(
+            "software/motor-safety/src/motor/service_safety.rs",
+            &p_unlinked
+        ));
 
         let linked = "\
 [package]
@@ -456,6 +463,7 @@ name = \"mit-motor\"
 bsp = { path = \"../bsp\" }
 foc-fast-core = { path = \"../foc-fast-core\" }
 algorithms = { path = \"../algorithms\" }
+motor-safety = { path = \"../motor-safety\" }
 ";
         let p_linked = active_tier_b_prefixes(linked);
         assert!(is_tier_b_path(
@@ -464,6 +472,10 @@ algorithms = { path = \"../algorithms\" }
         ));
         assert!(is_tier_b_path(
             "software/algorithms/src/motor/config_policy.rs",
+            &p_linked
+        ));
+        assert!(is_tier_b_path(
+            "software/motor-safety/src/motor/service_safety.rs",
             &p_linked
         ));
         // Host-only test Oracles never compile into target firmware ELF.

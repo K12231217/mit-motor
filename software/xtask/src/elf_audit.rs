@@ -1,12 +1,12 @@
 //! 最终 Release ELF 与独立 crate 目标码审计（`cargo xtask audit` / `cargo xtask stack`）。
 //!
 //! 复用工具链自带的 `llvm-objdump`、`llvm-nm` 与 `llvm-readobj`（零外部 crate 依赖）：
-//! - `audit [--crate <foc-fast-core|algorithms>] [--save-baseline] [--json]`：
+//! - `audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]`：
 //!   反汇编最终 Release ELF（`TIM1_UP_TIM16` 可达调用图）或独立 crate `thumbv7em-none-eabihf`
 //!   目标对象（`--emit=obj`），强制拦截禁用符号（`core::fmt`、`defmt`、`__rust_alloc`、
 //!   软浮点 `__aeabi_*`、`core::panicking` / `rust_begin_unwind` / `panic_probe` / `do_panic`）、
 //!   间接调用（`blx rN` / 非 `lr` 的 `bx`）与 `governance/quotas.json` 尺寸/指令配额超限。
-//! - `stack [--crate <foc-fast-core|algorithms>] [--max-bytes <N>] [--json]`：
+//! - `stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]`：
 //!   开启 `-Z emit-stack-sizes` 解析 `.stack_sizes` 段并校验最坏累计栈深与逐符号栈配额。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -34,7 +34,7 @@ const CRATE_AUDIT_TARGET_DIR: &str = "target/audit-crate";
 const CRATE_STACK_TARGET_DIR: &str = "target/stack-crate";
 
 /// 支持独立 `--crate` 目标审计的纯算 crate 白名单。
-const ALLOWED_AUDIT_CRATES: [&str; 2] = ["foc-fast-core", "algorithms"];
+const ALLOWED_AUDIT_CRATES: [&str; 3] = ["foc-fast-core", "algorithms", "motor-safety"];
 
 /// 单个函数的反汇编摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +58,7 @@ struct AuditBaseline {
     reachable_fns: usize,
 }
 
-/// 入口：`cargo xtask audit [--crate <foc-fast-core|algorithms>] [--save-baseline] [--json]`。
+/// 入口：`cargo xtask audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]`。
 pub fn run_audit(args: &[String]) -> Result<(), String> {
     let mut save_baseline = false;
     let mut crate_name: Option<String> = None;
@@ -383,7 +383,7 @@ fn run_crate_audit(pkg: &str, quotas: &Quotas, json_out: bool) -> Result<(), Str
     }
 }
 
-/// 入口：`cargo xtask stack [--crate <foc-fast-core|algorithms>] [--max-bytes <N>] [--json]`。
+/// 入口：`cargo xtask stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]`。
 pub fn run_stack(args: &[String]) -> Result<(), String> {
     let quotas = Quotas::load()?;
     let mut limit_override: Option<u64> = None;
@@ -772,12 +772,12 @@ fn format_audit_json(
 }
 
 fn audit_usage() -> String {
-    "usage: cargo xtask audit [--crate <foc-fast-core|algorithms>] [--save-baseline] [--json]"
+    "usage: cargo xtask audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]"
         .to_string()
 }
 
 fn stack_usage() -> String {
-    "usage: cargo xtask stack [--crate <foc-fast-core|algorithms>] [--max-bytes <N>] [--json]"
+    "usage: cargo xtask stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]"
         .to_string()
 }
 

@@ -8,17 +8,17 @@
 | 项 | 值 |
 |---|---|
 | 主控 | 网表标注 STM32G474RBT6，台架实焊 **STM32G474RBT3**（同晶圆 LQFP64，双 bank 128 KB Flash / 128 KB SRAM，温度等级 `-40..125 °C`）；链接只用 bank 1（64 KB）+ SRAM1/2（96 KB），理由与地址洞见 `software/firmware/memory.x` |
-| 板卡 | 2026-11-27 最新网表 `hardware/pcb/Netlist_Schematic14_1_2026-11-27.tel`（已回板贴装 G474RBT3 + 双 MT6701，未装磁铁/电机；旧 PCB14 为 G491RET6） |
+| 板卡 | 2026-11-27 最新网表 `hardware/pcb/Netlist_Schematic14_1_2026-11-27.tel`（已回板贴装 G474RBT3 + 双 MT6701，未装磁铁/电机；旧 PCB14 为 G491RET6）；**D2（BAT54S）已物理拆除**，`VBUS_ADC` 无钳位；网表只有 TP1/TP2/TP3（TP3 未连接），无 TP4、无 J_SYNC |
 | 驱动 | MP6540HA（`MP6540HGU-A-Z`），HS/LS 六电平输入，无 EN、无内部死区 |
 | 电流采样 | 片内 OPAMP1/2/3 follower 接 SOx；标度唯一源 `contracts::motor::config_hw::SOX_AMPS_PER_LSB` |
 | 相序 | 唯一源 HR §3.1（最新网表）；代码按该表写，本表不复写 |
 | 时钟 | `config_hw::HSE_HZ` → `config_budget::SYS_CLK_HZ`；PLL 参数与读回在 `bsp::motor::service_clock`（编译期断言钉死） |
-| PWM | TIM1 中心对齐 `config_budget::CURRENT_LOOP_HZ`；`config_hw::PWM_ARR`、`PWM_DEADTIME_NS`；`AOE=0`；**本板无 BKIN** |
-| 安全脚 | 脚位唯一源 HR §3.1；`BKE=0`，硬件过压 break 缺口 |
+| PWM | TIM1 中心对齐 `config_budget::CURRENT_LOOP_HZ`；`config_hw::PWM_ARR`、`PWM_DEADTIME_NS`；`AOE=0`；**无外部 `TIM1_BKIN` 引脚** |
+| 安全脚 | 脚位唯一源 HR §3.1；`BKE=0`；片上 `COMP6 (PB11=VBUS) → TIM1_AF1.BKCMP6E` 异步 break 硅片可行，待 Wave 2 BSP + HIL 验证（不做 PCB 改动） |
 | 调试 | RTT only；TP_SYNC/DAC 脚位见 HR §5；不启用 USART3 |
 | 工具链 | `nightly-2025-11-05-x86_64-pc-windows-gnu` + `thumbv7em-none-eabihf` |
 | 构建 | `cargo xtask <cmd>`，唯一实现 `software/xtask/src/main.rs` |
-| workspace | 根 workspace = `software/contracts` + `software/algorithms`；`software/firmware`/`bsp`/`xtask` 独立 |
+| workspace | 根 workspace = `software/contracts` + `software/foc-fast-core` + `software/algorithms` + `software/motor-safety`；`software/firmware`/`bsp`/`xtask` 独立 |
 | 当前状态 | 活跃 Thread 与 HIL 证据唯一在 [`.scratch/handoff.md`](../.scratch/handoff.md) §1/§3；本表不复写 |
 
 > 测试数、镜像大小、门禁结果不写死：跑 `cargo xtask test` / `size` / `arch` / `hygiene`，以命令输出为准。
@@ -57,12 +57,13 @@
 | 15 | 载波保持 20 kHz；P0/P1 热路径优化（SinCos/PiOutput/1/vbus 缓存） | 已实现（host） |
 | 16 | 诊断通道：只读录波环与原子计数不走 Snapshot/队列，见架构 §3.4 | 已定 |
 | 17 | seqlock 协议收在私有 `Snapshot<V, N>`，三个视图只保留"谁能重试"的差异 | 已定（轮次 6） |
-| 18 | 过压保护只做软件 OVP 停机；本板无 TIM1_BKIN/硬件 break，不补硬件 | 已实现 + HIL（27.5 V 跳闸，2026-11-28） |
+| 18 | 过压保护：本板无外部 `TIM1_BKIN` 引脚，不做 PCB 改动；片上 `COMP6 (PB11=VBUS) → TIM1_AF1.BKCMP6E` 硬件异步 latch 硅片可行（RC 限制瞬态 ~0.76–2.5 ms，CPU 无关），待 Wave 2 BSP + HIL 验证；软件 OVP 停机保留 | 软件 OVP 已实现 + HIL（27.5 V 跳闸，2026-11-28） |
 | 19 | 不装 NTC 通道；网表 `ADC12_IN6` 悬空且脚 11 无匹配通道，固件不得使用 | 已定（2026-11-28） |
 | 20 | 死区暂不做 LA 实测；DTG 保持 500 ns（HR-302 上限），具备 LA 后再定 | 已定（2026-11-28） |
 
 ## 4. 待裁决
 
 - **nSLEEP 唤醒**：`Pwm::wake` 最多等 100 ms（10×~10 ms 轮询 nFAULT），`enable` 另等 1 ms；缺 MP6540HA 手册对唤醒时间的确认（多次 HIL 未见 nFAULT 抖动）。
+- **VBUS 启动合理性检查**：D2（BAT54S）已物理拆除，`VBUS_ADC` 无钳位二极管；Wave 2 启动必须先做母线电压合理性检查（超量程/贴轨拒绝使能），不得假设外部保护。
 
 已裁决（2026-11-28）：硬件过压 break、死区实测、NTC 三项见 §3 ADR-18/19/20；标定档案 48 B 布局、CRC-32、A/B 选新与 bank 2 擦写见 `contracts::motor::protocol_calib` 与 `bsp::motor::service_calib`（ADR-09，轮次 20 HIL 通过）；相序以 HR §3.1 为唯一事实，不列为待裁决。

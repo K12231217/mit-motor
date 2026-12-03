@@ -10,24 +10,27 @@ use std::time::SystemTime;
 use crate::fs::{code_only, collect_rs, rel};
 use crate::{elf_path, host_triple, rustc_output, tool};
 
-const SCAN_ROOTS: [&str; 3] = [
+const SCAN_ROOTS: [&str; 4] = [
     "software/contracts/src",
     "software/foc-fast-core/src",
     "software/algorithms/src",
+    "software/motor-safety/src",
 ];
 
-const ALL_FIRMWARE_SRC_ROOTS: [&str; 5] = [
+const ALL_FIRMWARE_SRC_ROOTS: [&str; 6] = [
     "software/contracts/src",
     "software/foc-fast-core/src",
     "software/algorithms/src",
+    "software/motor-safety/src",
     "software/bsp/src",
     "software/firmware/src",
 ];
 
-const ELF_INPUT_FILES: [&str; 6] = [
+const ELF_INPUT_FILES: [&str; 7] = [
     "software/contracts/Cargo.toml",
     "software/foc-fast-core/Cargo.toml",
     "software/algorithms/Cargo.toml",
+    "software/motor-safety/Cargo.toml",
     "software/bsp/Cargo.toml",
     "software/firmware/Cargo.toml",
     "software/firmware/memory.x",
@@ -41,8 +44,9 @@ struct DepRule {
     banned_transitive: &'static [&'static str],
 }
 
-/// I1 分层依赖矩阵：`contracts ← foc-fast-core ← algorithms`，`contracts ← bsp`。
-const DEP_RULES: [DepRule; 4] = [
+/// I1 分层依赖矩阵（星形拓扑）：`contracts` 在中心，
+/// `foc-fast-core` / `algorithms` / `motor-safety` 三个纯 crate 互不依赖，`contracts ← bsp`。
+const DEP_RULES: [DepRule; 5] = [
     DepRule {
         dir: ".",
         pkg: "contracts",
@@ -55,6 +59,7 @@ const DEP_RULES: [DepRule; 4] = [
         allowed_direct: &["contracts"],
         banned_transitive: &[
             "algorithms",
+            "motor-safety",
             "bsp",
             "system",
             "app",
@@ -70,10 +75,30 @@ const DEP_RULES: [DepRule; 4] = [
         pkg: "algorithms",
         allowed_direct: &["contracts", "foc-fast-core"],
         banned_transitive: &[
+            "motor-safety",
             "bsp",
             "system",
             "app",
             "mit-motor",
+            "embassy-stm32",
+            "embassy-executor",
+            "rtic",
+        ],
+    },
+    DepRule {
+        dir: ".",
+        pkg: "motor-safety",
+        allowed_direct: &["contracts"],
+        banned_transitive: &[
+            "foc-fast-core",
+            "algorithms",
+            "bsp",
+            "firmware",
+            "mit-motor",
+            "stm32",
+            "stm32-metapac",
+            "cortex-m",
+            "embassy",
             "embassy-stm32",
             "embassy-executor",
             "rtic",
@@ -86,6 +111,7 @@ const DEP_RULES: [DepRule; 4] = [
         banned_transitive: &[
             "foc-fast-core",
             "algorithms",
+            "motor-safety",
             "system",
             "app",
             "mit-motor",
@@ -183,7 +209,7 @@ fn check_deps() -> Outcome {
 
     if violations.is_empty() {
         Outcome::Pass(
-            "contracts 零依赖；foc-fast-core → {contracts}；algorithms → {contracts, foc-fast-core}；bsp → {contracts, cortex-m, embassy-stm32} 且无反向依赖"
+            "contracts 零依赖；foc-fast-core → {contracts}；algorithms → {contracts, foc-fast-core}；motor-safety → {contracts}；三个纯 crate 互不依赖；bsp → {contracts, cortex-m, embassy-stm32} 且无反向依赖"
                 .to_string(),
         )
     } else {

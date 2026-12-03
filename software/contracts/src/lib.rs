@@ -38,6 +38,9 @@ pub use crate::joint::protocol_icd::{CmdFrame, DecodeError, FbFrame, SlowFrame, 
 pub use crate::joint::protocol_snapshot::{
     CmdSnapshot, CmdView, FastSnapshot, FastView, GainSnapshot, GainView,
 };
+pub use crate::motor::protocol_safety::{
+    ActiveCalibration, RawTraceFrame, SafetyState, SafetyVerdict, ShadowCandidate, TripReason,
+};
 pub use crate::motor::protocol_trust::Trust;
 pub use crate::motor::protocol_types::{
     CalibStep, ClampedModulation, DqTarget, Duty, Mode, PhaseCurrent, RawSample3, Q15,

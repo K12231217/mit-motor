@@ -207,10 +207,18 @@ fn verify(rest: &[String]) -> Result<(), TaskError> {
             "audit",
             vec!["--crate".to_string(), "algorithms".to_string()],
         ),
+        (
+            "audit",
+            vec!["--crate".to_string(), "motor-safety".to_string()],
+        ),
         ("stack", vec![]),
         (
             "stack",
             vec!["--crate".to_string(), "foc-fast-core".to_string()],
+        ),
+        (
+            "stack",
+            vec!["--crate".to_string(), "motor-safety".to_string()],
         ),
         ("hygiene", vec![]),
         ("tier", rest.to_vec()),
@@ -238,8 +246,8 @@ usage: cargo xtask <command> [args]
 
   verify [tier-args]
               run all software gates end-to-end (fmt-check, check, clippy, rel, size,
-              test, doc, arch, audit [firmware + foc-fast-core + algorithms],
-              stack [firmware + foc-fast-core], hygiene, tier)
+              test, doc, arch, audit [firmware + foc-fast-core + algorithms + motor-safety],
+              stack [firmware + foc-fast-core + motor-safety], hygiene, tier)
   sandbox-check --allow <path>... [--base <ref>] [--max-retries <2|3>] [--crate <c>]
               Production Sandbox gate + mechanical circuit breaker (exit 42 on scope/Tier
               violation, exit 43 after repeated identical failures)
@@ -264,10 +272,10 @@ usage: cargo xtask <command> [args]
               against the FLASH length in software/firmware/memory.x
   arch        architecture invariants: I1 deps, I2 unsafe, I3 fresh no-heap, I4 ISR purity,
               I7 FSM owner, I8 no #[allow], I9 no static mut / dyn
-  audit [--crate <foc-fast-core|algorithms>] [--save-baseline] [--json]
+  audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]
               Release ELF or standalone crate thumbv7em objdump audit: banned symbols
               (incl. do_panic & soft-float), zero indirect calls, governance/quotas.json
-  stack [--crate <foc-fast-core|algorithms>] [--max-bytes <N>] [--json]
+  stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]
               -Z emit-stack-sizes worst-case call-chain & per-symbol stack quotas
   hygiene     H2 TODO(owner, trigger), H4 file tree, H5 comment structure,
               H6 module registry, H7 control-doc links/paths/command sync

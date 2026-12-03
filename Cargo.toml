@@ -1,7 +1,9 @@
 # 仓库根 workspace：只包含 host 侧、可单元测试的 crate。
 #
 # - `contracts`：接口事实表，零依赖。
-# - `algorithms`：算法层（增益闸门/估计器），只依赖 `contracts`。
+# - `foc-fast-core`：20 kHz 快环纯计算，只依赖 `contracts`。
+# - `algorithms`：算法层（增益闸门/估计器），只依赖 `contracts` + `foc-fast-core`。
+# - `motor-safety`：S-Plane 安全内核（令牌/锁存/双缓冲标定库），只依赖 `contracts`。
 #
 # `software/firmware` 与 `software/xtask` 都是**独立 workspace**，必须 exclude：
 # firmware 是 thumbv7em-none-eabihf 的 no_std 应用（自己的 `[workspace]` 保证
@@ -14,5 +16,10 @@
 # host 上编译 `embassy-stm32`。`system` / `app` 仍未建：无代码，空 crate 就是死代码。
 [workspace]
 resolver = "2"
-members = ["software/contracts", "software/foc-fast-core", "software/algorithms"]
+members = [
+    "software/contracts",
+    "software/foc-fast-core",
+    "software/algorithms",
+    "software/motor-safety",
+]
 exclude = ["software/firmware", "software/xtask", "software/bsp"]

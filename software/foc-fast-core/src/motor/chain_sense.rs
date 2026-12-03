@@ -10,23 +10,36 @@
 //! 不引入 `shunt_ohms`/`opamp_gain` 两个参数。
 
 use contracts::motor::config_hw as hw;
+use contracts::motor::protocol_safety::ActiveCalibration;
 use contracts::motor::protocol_types::PhaseCurrent;
 
-/// 每相零位码与折算后的标度。
+/// 每相零位码、相对增益与折算后的标度。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SenseParams {
     /// 三相零位码，顺序 A/B/C（C0 取平均后非整数）。
     pub offset_code: [f32; 3],
     /// 每个 ADC 码对应的相电流，单位 A/LSB。
     pub amps_per_count: f32,
+    /// 三相相对增益，对称归一化 `Σ g_k = 3`；未标定时为 `[1.0; 3]`。
+    pub gain: [f32; 3],
 }
 
 impl SenseParams {
-    /// 标定缺失时的复位值：`ADC_MIDSCALE_CODE` + HR-203 标度。
+    /// 标定缺失时的复位值：`ADC_MIDSCALE_CODE` + HR-203 标度 + 单位增益。
     pub const fn nominal() -> Self {
         Self {
             offset_code: [hw::ADC_MIDSCALE_CODE; 3],
             amps_per_count: hw::SOX_AMPS_PER_LSB,
+            gain: [1.0; 3],
+        }
+    }
+
+    /// 从 S-Plane 发布的标定快照取零位与相对增益；标度仍来自器件事实。
+    pub const fn from_active_calibration(cal: &ActiveCalibration) -> Self {
+        Self {
+            offset_code: cal.offset_lsb,
+            amps_per_count: hw::SOX_AMPS_PER_LSB,
+            gain: cal.gain,
         }
     }
 }
@@ -46,12 +59,13 @@ impl Default for SenseParams {
 pub fn currents(params: &SenseParams, code: [u16; 3]) -> PhaseCurrent {
     let [code_a, code_b, code_c] = code;
     let [offset_a, offset_b, offset_c] = params.offset_code;
+    let [gain_a, gain_b, gain_c] = params.gain;
     let scale = params.amps_per_count;
 
     PhaseCurrent {
-        a_amps: (code_a as f32 - offset_a) * scale,
-        b_amps: (code_b as f32 - offset_b) * scale,
-        c_amps: (code_c as f32 - offset_c) * scale,
+        a_amps: (code_a as f32 - offset_a) * scale * gain_a,
+        b_amps: (code_b as f32 - offset_b) * scale * gain_b,
+        c_amps: (code_c as f32 - offset_c) * scale * gain_c,
     }
 }
 

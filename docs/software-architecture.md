@@ -65,6 +65,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.motor.protocol_types` | `software/contracts/src/motor/protocol_types.rs` | `lib` | impl | 物理量与定点类型；无策略 |
 | `lib.motor.config_hw` | `software/contracts/src/motor/config_hw.rs` | `lib` | impl | 器件事实与电气硬约束；编译期断言 |
 | `lib.motor.protocol_calib` | `software/contracts/src/motor/protocol_calib.rs` | `lib` | impl | 标定档案 48 B 布局、CRC-32、A/B 选择；纯函数 |
+| `lib.motor.protocol_safety` | `software/contracts/src/motor/protocol_safety.rs` | `lib` | impl | 标定快照/安全状态/跳闸原因/录波帧；纯值类型、无策略 |
 | `lib.joint.config_budget` | `software/contracts/src/joint/config_budget.rs` | `lib` | impl | 系统预算；只读 |
 | `lib.joint.service_contracts` | `software/contracts/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `bsp.motor.service_clock` | `software/bsp/src/motor/service_clock.rs` | `init` | impl | HSE 16M/PLL 170M 配置与读回；不匹配进 fault |
@@ -89,6 +90,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.motor.chain_fast` | `software/foc-fast-core/src/motor/chain_fast` | `current @8` | impl | 20 kHz 快环纯状态转移入口（零 HAL/标定依赖） |
 | `lib.joint.service_supervisor` | `software/algorithms/src/joint/service_supervisor` | `supervisor @7` | impl | 心跳与超时锁存；clear 显式 |
 | `lib.motor.service_math` | `software/foc-fast-core/src/motor/service_math.rs` | `lib` | impl | 无 libm 数值；纯函数 |
+| `lib.motor.service_safety` | `software/motor-safety/src/motor/service_safety.rs` | `safety @8` | impl | S-Plane 私有令牌/锁存/双缓冲标定库；只依赖 contracts |
 | `lib.joint.service_user` | `software/algorithms/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `app.motor.task_bringup` | `software/firmware/src/bin/main.rs` | `bringup` | impl | S0 探针；单 Board owner；无电机输出 |
 | `app.motor.service_trace` | `software/firmware/src/bin/trace/mod.rs` | `current @8` | impl | 20 kHz 预/后触发录波环；原子槽单写者，锁存后只读 |
@@ -104,7 +106,9 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 # Cargo.toml（仓库根）
 [workspace]
 resolver = "2"
-members = ["software/contracts", "software/foc-fast-core", "software/algorithms"]          # system/app 落地后再加入
+members = [
+    "software/contracts", "software/foc-fast-core", "software/algorithms", "software/motor-safety",
+]                                                                                        # system/app 落地后再加入
 exclude = ["software/firmware", "software/xtask", "software/bsp"]         # 独立 thumb / host 工具 workspace
 ```
 
@@ -124,6 +128,7 @@ software/contracts/            # 零依赖、零 unsafe、host+target 双用（�
   src/motor/protocol_types.rs    #   Duty / DqTarget / RawSample3 / PhaseCurrent / Mode
   src/motor/config_hw.rs         #   器件事实与电气硬约束（D_MAX、采样窗口、MT6701 位宽）
   src/motor/protocol_calib.rs    #   标定档案 48 B 布局、CRC-32、A/B 选择
+  src/motor/protocol_safety.rs   #   ActiveCalibration / SafetyState / TripReason / RawTraceFrame
 
 software/bsp/                  # 唯一 unsafe 层（包名 bsp）[clock/pwm/adc/dwt/timebase/trace 已实现]
   src/lib.rs            #   Board 类型与所有权表；init 仍是 todo!()
@@ -189,7 +194,12 @@ software/algorithms/                 # 纯算法（包名 algorithms），no_std
   src/motor/service_encoder/frame.rs #   24 bit 帧/CRC-6/状态位 [已实现]
   src/motor/service_encoder/monitor.rs # 接受判据/丢失拍放宽 [已实现]
   src/motor/service_encoder/tests.rs #   编码器回归测试 [已实现]
-  # calib/safety 不另建：相对增益估计与可信性判据已在 service_gate（ADR-12）
+  # 相对增益估计与可信性判据在 service_gate（ADR-12）；安全内核独立在 motor-safety
+
+software/motor-safety/         # S-Plane 安全内核（包名 motor-safety），只依赖 contracts
+  src/lib.rs            #   #![no_std] #![forbid(unsafe_code)]；公共头
+  src/motor/mod.rs      #   motor 模块树
+  src/motor/service_safety.rs  #   PromotionPermit/PwmGateToken、CalibrationBank、SafetySupervisor
 
 software/app/                  # 装配（包名 app，bin）[未建]
   src/main.rs           #   #[app(device = ..., peripherals = false)]
@@ -416,13 +426,13 @@ const _: () = assert!(size_of::<Event>() <= 32);
 
 | # | 实现 | 扫描范围 |
 |---|---|---|
-| I1 | `check_deps` | `contracts` / `foc-fast-core` / `algorithms` / `bsp` 的直接依赖白名单与传递黑名单 |
-| I2 | `check_unsafe` | `software/{contracts,foc-fast-core,algorithms}/src`（豁免 lint 名 `unsafe_code`） |
+| I1 | `check_deps` | `contracts` / `foc-fast-core` / `algorithms` / `motor-safety` / `bsp` 的直接依赖白名单与传递黑名单；三个纯 crate 互不依赖 |
+| I2 | `check_unsafe` | `software/{contracts,foc-fast-core,algorithms,motor-safety}/src`（豁免 lint 名 `unsafe_code`） |
 | I3 | `check_no_heap` | `cargo xtask rel` 的新鲜 release ELF（校验 mtime + `llvm-nm` 无 `__rust_alloc`） |
 | I4 | `check_isr_purity` | `software/firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体（另由 `audit` 扫传递机器码调用图） |
-| I7 | `check_fsm_single_owner` | `software/{contracts,foc-fast-core,algorithms}/src` 的 `MotorState` 命名 |
-| I8 | `check_no_allow_attrs` | 五源码树零未授权 `#[allow(...)]` / `#![allow(...)]` |
-| I9 | `check_no_static_mut_or_dyn` | 五源码树零 `static mut`、零 `dyn`（MECH-01/02） |
+| I7 | `check_fsm_single_owner` | `software/{contracts,foc-fast-core,algorithms,motor-safety}/src` 的 `MotorState` 命名 |
+| I8 | `check_no_allow_attrs` | 六源码树零未授权 `#[allow(...)]` / `#![allow(...)]` |
+| I9 | `check_no_static_mut_or_dyn` | 六源码树零 `static mut`、零 `dyn`（MECH-01/02） |
 
 - 目标码、软浮点/panic（含 `do_panic`）、间接调用与逐模块配额：`cargo xtask audit [--crate <c>]` 与 `cargo xtask stack [--crate <c>]`（配额真源 `governance/quotas.json`）。
 - 路径锁与角色边界：`cargo xtask scope-check` / `cargo xtask sandbox-check`（策略真源 `governance/policy.json`）。

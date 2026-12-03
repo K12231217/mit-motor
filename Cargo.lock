@@ -20,3 +20,10 @@ version = "0.1.0"
 dependencies = [
  "contracts",
 ]
+
+[[package]]
+name = "motor-safety"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+]

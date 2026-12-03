@@ -18,9 +18,13 @@ pub const PWM_DEADTIME_NS: u32 = 500;
 /// 采样窗口下限，单位 ns。
 ///
 /// 推导（HR-202 + HR-303，不是手册直接给的值）：MP6540HA 低边开通到 `SOx` 稳定
-/// 2.0 µs（hardware-facts.md §2.3，前端 τ ≈ 110 ns 不是瓶颈）+ ADC 采样 92.5 cyc
-/// @ 42.5 MHz = 2.176 µs + 转换 12.5 cyc = 0.294 µs = 4.47 µs，再留 0.5 µs 余量
-/// ⇒ 5.0 µs。
+/// 2.0 µs（hardware-facts.md §2.3，前端 τ ≈ 260 ns = (2495 + 100) Ω × 100 pF，
+/// 不是瓶颈）+ ADC 采样 92.5 cyc @ 42.5 MHz = 2.176 µs + 转换 12.5 cyc = 0.294 µs
+/// = 4.47 µs，再留 0.5 µs 余量 ⇒ 5.0 µs。
+///
+/// 采样时间寄存器写的是 0b101：`stm32-metapac` 15.0.0 的 `adc_v4::SampleTime`
+/// 把 0b101 命名为 `CYCLES64_5`，但 STM32G4（RM0440）该编码实际是 **92.5 cycles**；
+/// 命名与硅片事实不一致，以 RM0440 为准。当前 `bsp::motor::bus_adc` 即用该编码。
 pub const SAMPLE_WINDOW_MIN_NS: u32 = 5_000;
 
 /// PWM 半周期，单位 ns（中心对齐 20 kHz，HR-302：ARR = 4250 @ 170 MHz）。
@@ -51,7 +55,9 @@ pub const ADC_PAIR_SKEW_MAX_NS: u16 = 50;
 
 /// ADC 参考电压，单位 V（VREF+ = TL431 2.5 V，不是 3V3）。
 ///
-/// 2026-11-27 实测：U1.28/TP4 = 2.4948 V，六点 1.2474 V。
+/// 2026-11-27 实测：U1.28（VREF+）= 2.4948 V，六点 1.2474 V。
+/// 本板没有 TP4：`Schematic14_1` 网表只导出 TP1/TP2（DAC）与 TP3（未连接），
+/// VREF+ 只能直接在 U1.28 测量。R11 = 470 Ω 位于 VDDA–VREF+ 之间，不在 `SOx` 分压内。
 pub const VREF_V: f32 = 2.5;
 
 /// 12 bit ADC 的满量程码数（`2^12`）。
@@ -70,6 +76,8 @@ pub const SOX_RATIO_PER_AMP: f32 = 1.0 / 9_200.0;
 /// `SOx` 节点的戴维南等效负载，单位 Ω。
 ///
 /// 4.99 kΩ/4.99 kΩ 分压偏置的并联值（HR-203），静态偏置 `VREF/2`。
+/// 串联 100 Ω 与 100 pF 构成前端低通：τ = (2495 + 100) Ω × 100 pF ≈ 260 ns。
+/// R11 = 470 Ω 是 VDDA–VREF+ 的滤波电阻，不属于本分压网络。
 pub const SOX_LOAD_OHMS: f32 = 2_495.0;
 
 /// 电流采样标度，单位 V/A：`SOX_RATIO_PER_AMP × SOX_LOAD_OHMS ≈ 0.2712`。
@@ -116,6 +124,11 @@ pub const VBUS_DIV_LOW_OHM: u32 = 8_060;
 ///
 /// 由网表阻值与 2.5 V 参考推出，不依赖标定；单点实测用来验证它
 /// （`cargo xtask hil` 的 `vbus` 行 vs 电源设定值）。
+///
+/// 前端：R15 = 100 kΩ、R23 = 8.06 kΩ、R21 = 100 Ω、C23 = 100 nF，τ ≈
+/// (100 kΩ∥8.06 kΩ + 100 Ω) × 100 nF ≈ 0.756 ms，母线阶跃后需约 5τ 才稳定。
+/// 当前板上 D2（BAT54S）已物理拆除：`VBUS_ADC` 没有钳位二极管，Wave 2 启动
+/// 必须做母线电压合理性检查（超量程或贴轨即拒绝使能），不得假设有外部保护。
 pub const VBUS_MV_PER_LSB: f32 = VREF_V * 1_000.0 / ADC_FULL_SCALE_CODE
     * (VBUS_DIV_HIGH_OHM + VBUS_DIV_LOW_OHM) as f32
     / VBUS_DIV_LOW_OHM as f32;

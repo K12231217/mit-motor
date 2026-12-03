@@ -50,7 +50,7 @@ pub fn run_reset(args: &[String]) -> Result<(), TaskError> {
     Ok(())
 }
 
-/// CLI entry: `cargo xtask sandbox-check --allow <path>... [--base <ref>] [--max-retries <2|3>] [--crate <foc-fast-core|algorithms>]`.
+/// CLI entry: `cargo xtask sandbox-check --allow <path>... [--base <ref>] [--max-retries <2|3>] [--crate <foc-fast-core|algorithms|motor-safety>]`.
 pub fn run_sandbox_check(args: &[String]) -> Result<(), TaskError> {
     let mut allow: Vec<String> = Vec::new();
     let mut base: Option<String> = None;
@@ -261,7 +261,7 @@ fn normalize_signature(step: &str, detail: &str) -> String {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask sandbox-check --allow <path-prefix>... [--base <ref>] [--max-retries <2|3>] [--crate <foc-fast-core|algorithms>]"
+    "usage: cargo xtask sandbox-check --allow <path-prefix>... [--base <ref>] [--max-retries <2|3>] [--crate <foc-fast-core|algorithms|motor-safety>]"
         .to_string()
 }
 

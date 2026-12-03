@@ -31,6 +31,7 @@ fn channels_are_mapped_in_a_b_c_order() {
     let params = SenseParams {
         offset_code: [2_000.0, 2_100.0, 2_200.0],
         amps_per_count: hw::SOX_AMPS_PER_LSB,
+        gain: [1.0; 3],
     };
     let c = currents(&params, [2_010, 2_110, 2_210]);
     let expected = 10.0 * hw::SOX_AMPS_PER_LSB;
@@ -40,10 +41,40 @@ fn channels_are_mapped_in_a_b_c_order() {
 }
 
 #[test]
+fn relative_gain_scales_each_phase_independently() {
+    let params = SenseParams {
+        offset_code: [hw::ADC_MIDSCALE_CODE; 3],
+        amps_per_count: 0.001,
+        gain: [1.0, 0.9, 1.1],
+    };
+    let mid = hw::ADC_MIDSCALE_CODE as u16;
+    let c = currents(&params, [mid + 500; 3]);
+    assert!(close(c.a_amps, 0.5));
+    assert!(close(c.b_amps, 0.45));
+    assert!(close(c.c_amps, 0.55));
+}
+
+#[test]
+fn active_calibration_supplies_offsets_and_gain() {
+    let cal = contracts::ActiveCalibration::new(1, [1.0, 0.95, 1.05], [hw::ADC_MIDSCALE_CODE; 3]);
+    let params = SenseParams::from_active_calibration(&cal);
+    assert_eq!(params.gain, cal.gain);
+    assert_eq!(params.offset_code, cal.offset_lsb);
+    assert_eq!(params.amps_per_count, hw::SOX_AMPS_PER_LSB);
+
+    let mid = hw::ADC_MIDSCALE_CODE as u16;
+    let c = currents(&params, [mid + 1, mid + 1, mid + 1]);
+    assert!(close(c.a_amps, hw::SOX_AMPS_PER_LSB));
+    assert!(close(c.b_amps, 0.95 * hw::SOX_AMPS_PER_LSB));
+    assert!(close(c.c_amps, 1.05 * hw::SOX_AMPS_PER_LSB));
+}
+
+#[test]
 fn scale_is_configurable_for_calibration() {
     let params = SenseParams {
         offset_code: [hw::ADC_MIDSCALE_CODE; 3],
         amps_per_count: 0.001,
+        gain: [1.0; 3],
     };
     let mid = hw::ADC_MIDSCALE_CODE as u16;
     let c = currents(&params, [mid + 500; 3]);
