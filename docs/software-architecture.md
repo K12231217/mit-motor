@@ -88,6 +88,8 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.motor.chain_pid` | `software/foc-fast-core/src/motor/chain_pid` | `current @8` | impl | PI 状态唯一写者；抗饱和 |
 | `lib.motor.chain_current` | `software/foc-fast-core/src/motor/chain_current` | `current @8` | impl | dq 电流环；电压圆唯一限幅 |
 | `lib.motor.chain_fast` | `software/foc-fast-core/src/motor/chain_fast` | `current @8` | impl | 20 kHz 快环纯状态转移入口（零 HAL/标定依赖） |
+| `lib.motor.chain_sampling` | `software/foc-fast-core/src/motor/chain_sampling.rs` | `current @8` | impl | 控制面 `G_ctl` 窗口分类与 3-of-3/2-of-3 投影；与标定面 `G_cal` 物理分离 |
+| `lib.motor.chain_mit` | `software/foc-fast-core/src/motor/chain_mit.rs` | `current @8` | impl | SI 单位 MIT 阻抗控制律；零 pu、显式力矩限幅 |
 | `lib.joint.service_supervisor` | `software/algorithms/src/joint/service_supervisor` | `supervisor @7` | impl | 心跳与超时锁存；clear 显式 |
 | `lib.motor.service_math` | `software/foc-fast-core/src/motor/service_math.rs` | `lib` | impl | 无 libm 数值；纯函数 |
 | `lib.motor.service_safety` | `software/motor-safety/src/motor/service_safety.rs` | `safety @8` | impl | S-Plane 私有令牌/锁存/双缓冲标定库；只依赖 contracts |
@@ -174,6 +176,8 @@ software/foc-fast-core/        # 20 kHz 快环纯计算内核（包名 foc-fast-
   src/motor/chain_current/tests.rs # 一阶 RL/电压圆/接管预置 [已实现]
   src/motor/chain_fast.rs        #   20 kHz 快环纯状态转移入口 [已实现]
   src/motor/chain_fast/tests.rs  #   100k 组 f64 Oracle 差分性质测试 [已实现]
+  src/motor/chain_sampling.rs    #   控制面 G_ctl 窗口分类与 3-of-3/2-of-3 投影 [已实现]
+  src/motor/chain_mit.rs         #   SI 单位 MIT 阻抗控制律 [已实现]
   src/motor/service_math.rs      #   共享无 libm 原语 [已实现]
 
 software/algorithms/                 # 纯算法（包名 algorithms），no_std + forbid(unsafe)，x86 可测
@@ -189,6 +193,7 @@ software/algorithms/                 # 纯算法（包名 algorithms），no_std
   src/motor/service_gate.rs      #   四维结构门 + χ² [已实现]
   src/motor/service_gate/accum.rs#   正规方程累加器/组窗/半窗 [已实现]
   src/motor/service_gate/math.rs #   闸门专用常量 [已实现]
+  src/motor/service_gate/tls.rs  #   i64 中心化散度 + 3×3 TLS 标定面与五层可信闸门 [已实现]
   src/motor/service_gate/tests.rs#   门控回归测试 [已实现]
   src/motor/service_encoder.rs       #   MT6701 帧解析 + 监控器 [已实现]
   src/motor/service_encoder/frame.rs #   24 bit 帧/CRC-6/状态位 [已实现]

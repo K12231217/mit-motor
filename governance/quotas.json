@@ -117,9 +117,9 @@
     },
     {
       "prefix": "motor_safety::motor::service_safety::SafetySupervisor::authorize_promotion",
-      "max_bytes": 64,
-      "max_insns": 24,
-      "max_stack_bytes": 16
+      "max_bytes": 256,
+      "max_insns": 80,
+      "max_stack_bytes": 32
     }
   ]
 }

@@ -12,6 +12,7 @@ mod accum;
 mod math;
 #[cfg(test)]
 mod tests;
+pub mod tls;
 
 use self::accum::{chi2_estimates, GainAccum, GroupWindow};
 use self::math::{do2_from_half_width, powi_f32};
