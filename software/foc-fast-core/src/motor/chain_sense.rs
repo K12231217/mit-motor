@@ -20,7 +20,9 @@ pub struct SenseParams {
     pub offset_code: [f32; 3],
     /// 每个 ADC 码对应的相电流，单位 A/LSB。
     pub amps_per_count: f32,
-    /// 三相相对增益，对称归一化 `Σ g_k = 3`；未标定时为 `[1.0; 3]`。
+    /// 三相增益**校正因子** `c_k ∝ 1/S_k`，对称归一化 `Σ c_k = 3`；未标定时为
+    /// `[1.0; 3]`。它直接乘在标称灵敏度 `amps_per_count` 上，把传感器灵敏度
+    /// `S_k` 拉回同一相对尺度；共模尺度不可观测。
     pub gain: [f32; 3],
 }
 
@@ -34,7 +36,9 @@ impl SenseParams {
         }
     }
 
-    /// 从 S-Plane 发布的标定快照取零位与相对增益；标度仍来自器件事实。
+    /// 从 S-Plane 发布的标定快照取零位与增益校正因子；标度仍来自器件事实。
+    ///
+    /// 契约方向唯一：`ActiveCalibration.gain = c ∝ 1/S`，`currents()` 直接相乘。
     pub const fn from_active_calibration(cal: &ActiveCalibration) -> Self {
         Self {
             offset_code: cal.offset_lsb,

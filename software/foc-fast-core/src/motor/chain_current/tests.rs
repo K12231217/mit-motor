@@ -1,6 +1,8 @@
-use super::{CurrentLoop, MotorParams};
+use super::{CurrentLoop, MotorParams, MAX_VOLTS_PER_VBUS};
 use crate::motor::chain_foc::Dq;
+use crate::motor::chain_svpwm::space_vector_pwm;
 use crate::motor::service_math::SQRT3;
+use contracts::joint::protocol_wire::modulation_to_duty_norm;
 use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_types::{DqTarget, DqVolts};
 
@@ -29,7 +31,7 @@ fn new_loop() -> CurrentLoop {
 }
 
 fn voltage_limit(vbus_v: f32) -> f32 {
-    hw::D_MAX * vbus_v / SQRT3
+    (2.0 * hw::D_MAX - 1.0) * vbus_v / SQRT3
 }
 
 /// 简化 d 轴被控对象：`Ld·di/dt = v − R·i`（ω = 0，q 轴不参与）。
@@ -206,6 +208,8 @@ fn non_finite_inputs_fall_back_to_zero() {
 #[test]
 fn takeover_preloads_from_measured_voltage() {
     let mut current_loop = new_loop();
+    // 48 V 母线：线性区 16.63 V，容纳 10.5 V 反电势前馈而不触发电压圆夹紧。
+    let vbus_v = 48.0;
     let measured = DqVolts {
         d_v: 0.0,
         q_v: 10.5,
@@ -220,11 +224,11 @@ fn takeover_preloads_from_measured_voltage() {
     };
 
     assert!(current_loop.preload_from_measured(measured, current, target, 1_000.0));
-    let preloaded = current_loop.current_loop(current, target, 1_000.0, VBUS_V, DT_S);
+    let preloaded = current_loop.current_loop(current, target, 1_000.0, vbus_v, DT_S);
     assert!((preloaded.q_v - measured.q_v).abs() < 1e-3);
 
     let mut fresh = new_loop();
-    let without = fresh.current_loop(current, target, 1_000.0, VBUS_V, DT_S);
+    let without = fresh.current_loop(current, target, 1_000.0, vbus_v, DT_S);
     assert!((without.q_v - 10.0).abs() < 1e-3);
 
     assert!(!current_loop.preload_from_measured(
@@ -253,10 +257,55 @@ fn back_emf_feedforward_uses_flux_linkage() {
             q_amps: 0.0,
         },
         1_000.0,
-        VBUS_V,
+        // 48 V：线性区 16.63 V，容纳 10 V 反电势前馈而不触发电压圆夹紧。
+        48.0,
         DT_S,
     );
 
     assert!(volts.d_v.abs() < 1e-6, "d_v = {}", volts.d_v);
     assert!((volts.q_v - 10.0).abs() < 1e-4, "q_v = {}", volts.q_v);
+}
+
+/// 电压圆等于 SVPWM 线性区内切圆：整个电角范围内逐相占空比都不削顶。
+#[test]
+fn voltage_circle_is_svpwm_linear_inscribed_circle() {
+    let vbus_v = 24.0_f32;
+    let limit = MAX_VOLTS_PER_VBUS * vbus_v;
+    assert!(
+        (MAX_VOLTS_PER_VBUS - (2.0 * hw::D_MAX - 1.0) / SQRT3).abs() < 1.0e-7,
+        "MAX_VOLTS_PER_VBUS = {MAX_VOLTS_PER_VBUS}"
+    );
+
+    let arr = f32::from(hw::PWM_ARR);
+    let max_duty = hw::D_MAX;
+    let min_duty = 1.0 - hw::D_MAX;
+
+    // 99.9 % 内切圆：任何一相都不允许贴到比较寄存器边界。
+    let m_mag = 1.5 * 0.999 * limit / vbus_v;
+    for degree in 0..360 {
+        let theta = f32::to_radians(degree as f32);
+        for duty in space_vector_pwm(m_mag * theta.cos(), m_mag * theta.sin()) {
+            let norm = modulation_to_duty_norm(duty);
+            // 比较值整数截断会带来 <1 LSB 的下侧舍入；D_MAX 夹紧只在上侧。
+            assert!(
+                norm >= min_duty - 2.0 / arr && norm < max_duty,
+                "{degree}°: duty {norm} touches the clamp [{min_duty}, {max_duty}]"
+            );
+            let counts = norm * arr;
+            assert!(counts >= 0.0 && counts <= arr);
+        }
+    }
+
+    // 恰在内切圆上：允许到达边界，但绝不越界。
+    let m_mag = 1.5 * limit / vbus_v;
+    for degree in 0..360 {
+        let theta = f32::to_radians(degree as f32);
+        for duty in space_vector_pwm(m_mag * theta.cos(), m_mag * theta.sin()) {
+            let norm = modulation_to_duty_norm(duty);
+            assert!(
+                norm >= min_duty - 2.0 / arr && norm <= max_duty + 2.0 / arr,
+                "{degree}°: duty {norm} outside [{min_duty}, {max_duty}]"
+            );
+        }
+    }
 }

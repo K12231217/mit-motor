@@ -194,7 +194,7 @@ fn oracle_f64_current_loop_and_fast_loop_100k() {
     let bw = 1_000.0_f32;
     let dt = 50e-6_f32;
     let inv_sqrt3_64 = 1.0_f64 / 3.0_f64.sqrt();
-    let max_v_per_vbus_64 = f64::from(hw::D_MAX) * inv_sqrt3_64;
+    let max_v_per_vbus_64 = (2.0 * f64::from(hw::D_MAX) - 1.0) * inv_sqrt3_64;
 
     let mut max_v_err = 0.0_f64;
 

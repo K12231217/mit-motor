@@ -1,5 +1,6 @@
 //! Wave 1 Slice P：非理想逆变器数字孪生与 12 B 原始 Trace 逐位重放集成测试。
 
+use algorithms::motor::config_policy as policy;
 use algorithms::{TlsGainGate, TlsGateStatus, TlsSampleInput};
 use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_safety::{
@@ -8,8 +9,8 @@ use contracts::motor::protocol_safety::{
 use motor_safety::{CalibrationBank, SafetySupervisor};
 use sim_replay::{
     decode_raw_trace_frame, encode_raw_trace_frame, frame_is_calibratable, generate_trace,
-    normalize_gains, replay_trace, Scenario, TwinConfig, OPEN_PHASE_ONSET_TICK,
-    RECONSTRUCT_END_TICK, RECONSTRUCT_START_TICK,
+    replay_trace, Scenario, TwinConfig, OPEN_PHASE_ONSET_TICK, RECONSTRUCT_END_TICK,
+    RECONSTRUCT_START_TICK,
 };
 
 const TLS_TOLERANCE: f32 = 0.000_25;
@@ -20,17 +21,30 @@ fn max_abs_gain_error(actual: [f32; 3], expected: [f32; 3]) -> f32 {
     (a0 - e0).abs().max((a1 - e1).abs()).max((a2 - e2).abs())
 }
 
+// TLS 发布值语义：校正因子 `c ∝ 1/S`，`Σ c = 3`。
+fn correction_truth(gains: [f64; 3]) -> [f32; 3] {
+    let inv = [1.0 / gains[0], 1.0 / gains[1], 1.0 / gains[2]];
+    let sum = inv[0] + inv[1] + inv[2];
+    [
+        (3.0 * inv[0] / sum) as f32,
+        (3.0 * inv[1] / sum) as f32,
+        (3.0 * inv[2] / sum) as f32,
+    ]
+}
+
 fn drift_end_truth() -> [f32; 3] {
     let gain_a = 1.01_f64;
     let gain_side = (3.0 - gain_a) * 0.5;
-    let Some(normalized) = normalize_gains([gain_a, gain_side, gain_side]) else {
-        panic!("finite positive drift end must normalize");
-    };
-    let [a, b, c] = normalized;
-    [a as f32, b as f32, c as f32]
+    correction_truth([gain_a, gain_side, gain_side])
 }
 
-fn normalized_truth(config: &TwinConfig) -> [f32; 3] {
+// TLS 真值（校正因子）。
+fn tls_truth(config: &TwinConfig) -> [f32; 3] {
+    correction_truth(config.gains)
+}
+
+// 基线 OLS 真值（传感器灵敏度 `S`，`Σ S = 3`）。
+fn ols_truth(config: &TwinConfig) -> [f32; 3] {
     let Some(normalized) = config.normalized_gains() else {
         panic!("scenario gains must be finite and positive");
     };
@@ -41,7 +55,7 @@ fn normalized_truth(config: &TwinConfig) -> [f32; 3] {
 #[test]
 fn e4_nominal_2a_tls_beats_or_matches_ols_and_promotes_via_s_plane() {
     let config = Scenario::NominalRotating.config();
-    let truth = normalized_truth(&config);
+    let truth = tls_truth(&config);
     let trace = generate_trace(Scenario::NominalRotating);
 
     let summary = replay_trace(&trace);
@@ -77,7 +91,7 @@ fn e4_nominal_2a_tls_beats_or_matches_ols_and_promotes_via_s_plane() {
     let Some(ols_gain) = summary.ols_gain else {
         panic!("baseline OLS must also freeze a gain on the nominal trace");
     };
-    let ols_error = max_abs_gain_error(ols_gain, truth);
+    let ols_error = max_abs_gain_error(ols_gain, ols_truth(&config));
     assert!(
         tls_error <= ols_error + 1.0e-4,
         "TLS error {tls_error} must not materially trail OLS error {ols_error}"
@@ -131,7 +145,7 @@ fn e6_reconstructed_mix_never_pollutes_tls() {
     let Some(gain) = summary.tls_gain else {
         panic!("clean prefix must still converge: {summary:?}");
     };
-    let truth = normalized_truth(&Scenario::ReconstructedMix.config());
+    let truth = tls_truth(&Scenario::ReconstructedMix.config());
     let error = max_abs_gain_error(gain, truth);
     assert!(
         error <= TLS_TOLERANCE,
@@ -212,9 +226,17 @@ fn e6_slow_solder_drift_tracked_within_rate_and_box() {
     }
     let final_truth = drift_end_truth();
     let error = max_abs_gain_error(gain, final_truth);
+    // A 相灵敏度上升 1 % ⇒ 校正因子 c_a 应低于 1 并跟上漂移终点。
     assert!(
-        gain[0] > 1.005 && error <= 5.0e-3,
+        gain[0] < 0.995 && error <= 5.0e-3,
         "drift tracking error {error} too large; gain={gain:?} truth={final_truth:?}"
+    );
+    // 锚点在首次 Ready 时 ≈ [1,1,1]（漂移起点）；终值到它的逐相距离必须在
+    // 2 % 累计预算内，超出时跟踪器冻结在 RateLimited。
+    let used = max_abs_gain_error(gain, [1.0; 3]);
+    assert!(
+        used <= policy::TLS_MAX_CUMULATIVE_DRIFT + 1.0e-3,
+        "slow drift used {used} of the cumulative budget; gain={gain:?}"
     );
 }
 

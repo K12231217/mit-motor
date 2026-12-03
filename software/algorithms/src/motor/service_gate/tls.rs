@@ -1,12 +1,17 @@
-//! `i64` 中心化散度 + 闭式 3×3 TLS 相对增益标定面与五层可信闸门。
+//! 三相相对增益的 `i64` TLS 标定与可信闸门。
 //!
-//! 本模块只估计三相**相对**增益：共模增益不可观测。`TlsGainGate` 逐拍接收已经
-//! 通过采样窗口判据的三相原始码，按 256 拍成窗，在 `i64` 里累加中心化散度，再
-//! 换算成安培平方做对称特征分解；只有五层闸门全通过的窗口才产出
-//! [`contracts::ShadowCandidate`]。
+//! 观测模型：`d_k = code_k − o_k`，校正电流 `î_k = c_k·s0·d_k`；KCL 要求
+//! `r(c) = cᵀd = 0`，零空间方向即 `c ∝ 1/S`，归一化 `Σc_k = 3`。
+//! 逐拍在 `i64` 累加中心化散度，256 拍成窗后做对称特征分解。
 //!
-//! 全程无 `f64`、无 `i64 as f32`、无 `f32::clamp`：目标码审计会拦截软浮点与
-//! 隐式 `do_panic` 分支。
+//! 采样准入：`window_all_three == false` / `reconstructed` 跳过该拍；贴轨、
+//! 码瞬移、单拍 KCL 越限清零当前窗、5 窗环与候选。
+//!
+//! 跟踪边界：冷启动锁定锚点；运行期只接受相对锚点累计 ≤
+//! [`policy::TLS_MAX_CUMULATIVE_DRIFT`] 且相对已跟踪值跳变 ≤
+//! [`policy::TLS_MAX_JUMP_GAIN`] 的温漂，步长按窗口真实 elapsed 限幅。
+//!
+//! 目标码审计：无 `f64`、无 `i64 as f32`、无软浮点、无隐式 panic。
 
 use contracts::motor::config_hw as hw;
 use contracts::ShadowCandidate;
@@ -43,7 +48,7 @@ pub enum TlsGateStatus {
     InsufficientPe,
     /// KCL 残差超限，窗口按故障分离丢弃。
     FaultSeparated,
-    /// 增益越出物理箱或超过 1 %/s 跟踪速率，窗口不发布。
+    /// 越出物理箱、超过单窗跳变门或累计漂移预算，窗口不发布。
     RateLimited,
     /// holdout 或连续一致性检查拒绝候选。
     HoldoutRejected,
@@ -58,6 +63,8 @@ pub enum TlsGateStatus {
 pub struct TlsGainGate {
     // 当前窗口的 `i64` 累加器。
     n: u32,
+    // 当前窗口已推进的 ISR 拍数（含失窗拍），窗口完成时换算真实 elapsed。
+    window_ticks: u32,
     sum: [i64; 3],
     sxx: [i64; 6],
     // 单拍准入用的上一有效码；只在连续有效样本间比较斜率。
@@ -70,8 +77,16 @@ pub struct TlsGainGate {
     // 最近 5 个有效窗口估计，最新在前。
     ring: [[f32; 3]; 5],
     ring_len: u8,
-    // 上一次已发布的增益，用于 1 %/s 速率门。
+    // 连续“不适合标定”的单拍（2-of-3 重建/替身帧）计数。
+    skip_run: u16,
+    // 上一次已发布的加权增益，用于限速跟踪。
     tracked: Option<[f32; 3]>,
+    // 首次冷启动 `Ready` 时锁定的锚点；跟踪更新绝不滑动它，只有 `reset()` 清空。
+    anchor: Option<[f32; 3]>,
+    // 权威 C0 上电零位；发布候选原样携带，绝不回退到 2048。
+    boot_offset: [f32; 3],
+    // 上电零位的整数码（四舍五入），逐拍中心化只用它；热路径里没有 `f32` 零位。
+    boot_offset_code: [i64; 3],
     // 最近一次完整窗口的 TLS 估计，仅供遥测与测试。
     last_estimate: Option<[f32; 3]>,
     // 最近一次产出的候选；故障时清空，避免下游看到陈旧值。
@@ -81,9 +96,19 @@ pub struct TlsGainGate {
 
 impl TlsGainGate {
     /// 纯构造：累加器清零、无跟踪增益、状态为 [`TlsGateStatus::Warmup`]。
+    ///
+    /// 发布零位默认 [`hw::ADC_MIDSCALE_CODE`]。实板组合根必须用
+    /// [`Self::new_with_offset`] 传入 C0 实测 `boot_offset`，否则发布候选会把
+    /// 上电零位抹回中点。
     pub const fn new() -> Self {
+        Self::new_with_offset([hw::ADC_MIDSCALE_CODE; 3])
+    }
+
+    /// 带上电零位构造；`boot_offset` 会原样进入每个 `ShadowCandidate.offset_lsb`。
+    pub const fn new_with_offset(boot_offset: [f32; 3]) -> Self {
         Self {
             n: 0,
+            window_ticks: 0,
             sum: [0; 3],
             sxx: [0; 6],
             prev_code: [0; 3],
@@ -93,11 +118,34 @@ impl TlsGainGate {
             fault_seen: false,
             ring: [[0.0; 3]; 5],
             ring_len: 0,
+            skip_run: 0,
             tracked: None,
+            anchor: None,
+            boot_offset,
+            boot_offset_code: [
+                round_offset_code(boot_offset[0]),
+                round_offset_code(boot_offset[1]),
+                round_offset_code(boot_offset[2]),
+            ],
             last_estimate: None,
             candidate: None,
             status: TlsGateStatus::Warmup,
         }
+    }
+
+    /// 更新权威上电零位（重新上电/重新 `rearm` 后）。
+    pub fn set_boot_offset(&mut self, boot_offset: [f32; 3]) {
+        self.boot_offset = boot_offset;
+        self.boot_offset_code = [
+            round_offset_code(boot_offset[0]),
+            round_offset_code(boot_offset[1]),
+            round_offset_code(boot_offset[2]),
+        ];
+    }
+
+    /// 当前携带的上电零位。
+    pub const fn boot_offset(&self) -> [f32; 3] {
+        self.boot_offset
     }
 
     /// 最近一次闸门结论。
@@ -110,23 +158,34 @@ impl TlsGainGate {
         self.candidate
     }
 
+    /// 首次冷启动 `Ready` 时锁定的累计漂移锚点；仅在 `reset()` 时清除。
+    pub fn anchor(&self) -> Option<[f32; 3]> {
+        self.anchor
+    }
+
     /// 最近一次完整窗口的 TLS 估计，单位相对增益（`sum = 3`）。
     pub fn last_estimate(&self) -> Option<[f32; 3]> {
         self.last_estimate
     }
 
-    /// 清空全部状态（换模式或显式重启标定）。
+    /// 清空全部状态（换模式或显式重启标定）；保留权威上电零位。
     pub fn reset(&mut self) {
-        *self = Self::new();
+        let boot_offset = self.boot_offset;
+        *self = Self::new_with_offset(boot_offset);
     }
 
     /// 推进一拍；窗口满 256 拍时执行 L2–L5 并返回结论。
     ///
-    /// 采样准入失败会丢弃当前窗口并清空连续窗口证据；上一份候选保留，
-    /// 除非窗口被判为 [`TlsGateStatus::FaultSeparated`]。
+    /// 非故障失窗（2-of-3 重建/替身帧）只跳过该拍；物理故障（贴轨、码瞬移、单拍
+    /// KCL 越限）清当前窗、5 窗一致环与候选。上一份**已发布**标定不受影响：
+    /// `CalibrationBank` 只有 `Ready` 才写。
     pub fn step(&mut self, sample: TlsSampleInput) -> TlsGateStatus {
-        if !sample.window_all_three || sample.reconstructed || sample.rail_clip {
-            return self.reject_sample();
+        self.window_ticks = self.window_ticks.saturating_add(1);
+        if sample.rail_clip {
+            return self.fault_sample();
+        }
+        if !sample.window_all_three || sample.reconstructed {
+            return self.skip_sample();
         }
 
         let [ca, cb, cc] = sample.code;
@@ -135,7 +194,7 @@ impl TlsGainGate {
             .iter()
             .all(|c| (policy::TLS_RAIL_LOW_CODE..=policy::TLS_RAIL_HIGH_CODE).contains(c));
         if !rail_ok {
-            return self.reject_sample();
+            return self.fault_sample();
         }
 
         if self.have_prev {
@@ -144,11 +203,12 @@ impl TlsGainGate {
                 delta.unsigned_abs() > u32::from(policy::TLS_MAX_STEP_CODE)
             });
             if jumped {
-                return self.reject_sample();
+                return self.fault_sample();
             }
         }
         self.prev_code = code;
         self.have_prev = true;
+        self.skip_run = 0;
 
         self.accumulate(code);
         if self.n < policy::TLS_WINDOW_SAMPLES {
@@ -158,29 +218,45 @@ impl TlsGainGate {
         self.finish_window()
     }
 
-    // 单拍准入失败：当前窗口作废，连续窗口证据清零；上一份候选保留。
-    fn reject_sample(&mut self) -> TlsGateStatus {
+    // 单拍不适合标定：跳过但不累加；连续跳过超限才丢当前累积窗（保留 5 窗环）。
+    fn skip_sample(&mut self) -> TlsGateStatus {
+        self.have_prev = false;
+        self.skip_run = self.skip_run.saturating_add(1);
+        if self.skip_run > policy::INVALID_SAMPLE_LIMIT {
+            self.reset_window();
+        }
+        self.status = TlsGateStatus::InsufficientPe;
+        self.status
+    }
+
+    // 物理故障/异动：严格清零当前窗、5 窗一致环与候选。
+    fn fault_sample(&mut self) -> TlsGateStatus {
         self.reset_window();
         self.have_prev = false;
+        self.skip_run = 0;
         self.ring_len = 0;
-        self.status = TlsGateStatus::InsufficientPe;
+        self.candidate = None;
+        self.status = TlsGateStatus::FaultSeparated;
         self.status
     }
 
     fn reset_window(&mut self) {
         self.n = 0;
+        self.window_ticks = 0;
         self.sum = [0; 3];
         self.sxx = [0; 6];
         self.kcl_abs = 0;
         self.d_abs = 0;
         self.fault_seen = false;
+        self.skip_run = 0;
     }
 
     fn accumulate(&mut self, code: [u16; 3]) {
         let [ca, cb, cc] = code;
-        let d0 = i64::from(ca) - 2_048;
-        let d1 = i64::from(cb) - 2_048;
-        let d2 = i64::from(cc) - 2_048;
+        let [o0, o1, o2] = self.boot_offset_code;
+        let d0 = i64::from(ca) - o0;
+        let d1 = i64::from(cb) - o1;
+        let d2 = i64::from(cc) - o2;
 
         let [s0, s1, s2] = self.sum;
         self.sum = [s0 + d0, s1 + d1, s2 + d2];
@@ -235,34 +311,31 @@ impl TlsGainGate {
         let cov11 = i64_to_f32(c11) * scale;
         let cov12 = i64_to_f32(c12) * scale;
         let cov22 = i64_to_f32(c22) * scale;
-        let c = [
+        let cov = [
             cov00, cov01, cov02, cov01, cov11, cov12, cov02, cov12, cov22,
         ];
 
-        let (lam, vecs) = sym_eigen(c);
+        let (lam, vecs) = sym_eigen(cov);
         if !self.pass_pe(lam) {
             return self.finish_reject(TlsGateStatus::InsufficientPe);
         }
 
-        let Some(null) = null_vector(c, lam, vecs) else {
+        let Some(null) = null_vector(cov, lam, vecs) else {
             return self.finish_reject(TlsGateStatus::InsufficientPe);
         };
-        let Some(alpha) = gains_from_null(null) else {
+        let Some(c) = correction_from_null(null) else {
             return self.finish_reject(TlsGateStatus::InsufficientPe);
         };
 
-        let box_ok = alpha
+        let box_ok = c
             .iter()
-            .all(|a| (policy::TLS_GAIN_MIN..=policy::TLS_GAIN_MAX).contains(a));
+            .all(|value| (policy::TLS_GAIN_MIN..=policy::TLS_GAIN_MAX).contains(value));
         if !box_ok {
-            return self.finish_reject(TlsGateStatus::RateLimited);
+            return self.finish_rate_limited();
         }
-        if !self.rate_ok(alpha) {
-            return self.finish_reject(TlsGateStatus::RateLimited);
-        }
-        self.last_estimate = Some(alpha);
+        self.last_estimate = Some(c);
 
-        self.push_ring(alpha);
+        self.push_ring(c);
         if self.ring_len < policy::TLS_CONSISTENT_WINDOWS {
             return self.finish_keep(TlsGateStatus::ConsistentPending);
         }
@@ -271,15 +344,27 @@ impl TlsGainGate {
             return self.finish_keep(TlsGateStatus::HoldoutRejected);
         }
 
-        let candidate_gain = self.ring_mean();
-        if !holdout_ok(c, candidate_gain) {
+        let target = self.ring_mean();
+        if !self.holdout_ok(cov, target) {
             return self.finish_keep(TlsGateStatus::HoldoutRejected);
         }
+        let step = policy::TLS_MAX_RATE_PER_S * self.window_ticks as f32 * policy::TLS_TICK_DT_S;
+        let step = if step > policy::TLS_MAX_JUMP_GAIN {
+            policy::TLS_MAX_JUMP_GAIN
+        } else {
+            step
+        };
+        let Some(candidate_gain) = self.track(target, step) else {
+            return self.finish_rate_limited();
+        };
 
         self.tracked = Some(candidate_gain);
+        if self.anchor.is_none() {
+            self.anchor = Some(candidate_gain);
+        }
         self.candidate = Some(ShadowCandidate {
             gain: candidate_gain,
-            offset_lsb: [hw::ADC_MIDSCALE_CODE; 3],
+            offset_lsb: self.boot_offset,
         });
         self.reset_window();
         self.status = TlsGateStatus::Ready;
@@ -293,6 +378,27 @@ impl TlsGainGate {
         }
         let rho = i64_to_f32(self.kcl_abs) / i64_to_f32(self.d_abs);
         rho <= policy::TLS_RHO_FAULT_MAX
+    }
+
+    // holdout：`Q(c) ≤ Q(reference)`，冷启动再要求 `R²` 倍降幅。
+    //
+    // 冷启动基线 `[1,1,1]`：`Q(c)·TLS_HOLDOUT_REDUCTION_MIN² ≤ Q([1,1,1])`；
+    // 已激活基线 `tracked`：`Q(c) ≤ Q(tracked)`。
+    fn holdout_ok(&self, cov: [f32; 9], c: [f32; 3]) -> bool {
+        let (reference, reduction) = match self.tracked {
+            None => (
+                [1.0; 3],
+                policy::TLS_HOLDOUT_REDUCTION_MIN * policy::TLS_HOLDOUT_REDUCTION_MIN,
+            ),
+            Some(tracked) => (tracked, 1.0),
+        };
+        let q_ref = normalized_quadratic(cov, reference);
+        let q_c = normalized_quadratic(cov, c);
+        q_c >= 0.0
+            && q_ref > 0.0
+            && q_c.is_finite()
+            && q_ref.is_finite()
+            && q_c * reduction <= q_ref
     }
 
     // L2：二阶主子空间与噪声底。
@@ -310,15 +416,36 @@ impl TlsGainGate {
         ratio3.is_finite() && ratio3 < policy::TLS_PE_LAM3_RATIO_MAX
     }
 
-    // L3：只有已跟踪增益存在时才限速；冷启动从名义值开始收敛。
-    fn rate_ok(&self, alpha: [f32; 3]) -> bool {
-        let Some(prev) = self.tracked else {
-            return true;
+    // L3：突变拒收 + 限速步进 + 累计漂移预算。
+    //
+    // 与 `tracked` 偏差超过 `TLS_MAX_JUMP_GAIN` 整窗拒收；否则按真实 elapsed
+    // 对应的 `step` 步进。相对冷启动锚点的累计漂移超过
+    // `TLS_MAX_CUMULATIVE_DRIFT` 即冻结在 `RateLimited`。
+    fn track(&self, target: [f32; 3], step: f32) -> Option<[f32; 3]> {
+        let next = match self.tracked {
+            None => target,
+            Some(prev) => {
+                let jump = target
+                    .iter()
+                    .zip(prev.iter())
+                    .any(|(t, p)| (t - p).abs() > policy::TLS_MAX_JUMP_GAIN);
+                if jump {
+                    return None;
+                }
+                slew_toward(prev, target, step)
+            }
         };
-        alpha
+        let Some(anchor) = self.anchor else {
+            return Some(next);
+        };
+        let over_budget = next
             .iter()
-            .zip(prev.iter())
-            .all(|(a, p)| (a - p).abs() <= policy::TLS_RATE_STEP)
+            .zip(anchor.iter())
+            .any(|(n, a)| (n - a).abs() > policy::TLS_MAX_CUMULATIVE_DRIFT);
+        if over_budget {
+            return None;
+        }
+        Some(next)
     }
 
     fn finish_reject(&mut self, status: TlsGateStatus) -> TlsGateStatus {
@@ -337,9 +464,18 @@ impl TlsGainGate {
         self.status
     }
 
-    fn push_ring(&mut self, alpha: [f32; 3]) {
+    // 速率/漂移冻结：只清当前窗口，**保留 5 窗一致环与候选**。这样下一窗仍能
+    // 立即重判并持续报 `RateLimited`，而不是在“攒 5 窗 → 再拒”之间反复跳成
+    // `ConsistentPending`；`tracked` 不动，故障不会被继续吸收。
+    fn finish_rate_limited(&mut self) -> TlsGateStatus {
+        self.reset_window();
+        self.status = TlsGateStatus::RateLimited;
+        self.status
+    }
+
+    fn push_ring(&mut self, c: [f32; 3]) {
         let mut next = [[0.0f32; 3]; 5];
-        next[0] = alpha;
+        next[0] = c;
         for (dst, src) in next.iter_mut().skip(1).zip(self.ring.iter()) {
             *dst = *src;
         }
@@ -388,6 +524,17 @@ impl Default for TlsGainGate {
     }
 }
 
+// 零位 `f32` → 整数码的四舍五入（远离 0）。先到 `i32` 走硬件 `vcvt.s32.f32`，
+// 再符号扩展为 `i64`，避免 `__aeabi_f2lz`。
+const fn round_offset_code(value: f32) -> i64 {
+    let rounded = if value >= 0.0 {
+        value + 0.5
+    } else {
+        value - 0.5
+    };
+    (rounded as i32) as i64
+}
+
 // `i64` 转 `f32`：拆成两个 `i32` 半字，只用硬件 `vcvt.f32.s32`，
 // 不触发 `__aeabi_l2f`（目标码审计禁用）。
 fn i64_to_f32(value: i64) -> f32 {
@@ -401,8 +548,8 @@ fn norm_sq(v: [f32; 3]) -> f32 {
 }
 
 // 3×3 对称矩阵的 3 轮循环 Jacobi：同时给出特征值与特征向量列。
-fn sym_eigen(c: [f32; 9]) -> ([f32; 3], [[f32; 3]; 3]) {
-    let mut a = c;
+fn sym_eigen(cov: [f32; 9]) -> ([f32; 3], [[f32; 3]; 3]) {
+    let mut a = cov;
     let mut v = IDENTITY_3X3;
     for _ in 0..3 {
         jacobi_rotate01(&mut a, &mut v);
@@ -534,14 +681,14 @@ fn jacobi_rotate12(a: &mut [f32; 9], v: &mut [f32; 9]) {
 }
 
 // 用 `adj(C − λ3·I)` 的列向量取零空间；弱秩/小范数时回退到 Jacobi 的 λ3 特征向量。
-fn null_vector(c: [f32; 9], lam: [f32; 3], vecs: [[f32; 3]; 3]) -> Option<[f32; 3]> {
+fn null_vector(cov: [f32; 9], lam: [f32; 3], vecs: [[f32; 3]; 3]) -> Option<[f32; 3]> {
     let l3 = if lam[2] > 0.0 { lam[2] } else { 0.0 };
-    let m00 = c[0] - l3;
-    let m01 = c[1];
-    let m02 = c[2];
-    let m11 = c[4] - l3;
-    let m12 = c[5];
-    let m22 = c[8] - l3;
+    let m00 = cov[0] - l3;
+    let m01 = cov[1];
+    let m02 = cov[2];
+    let m11 = cov[4] - l3;
+    let m12 = cov[5];
+    let m22 = cov[8] - l3;
 
     let col0 = [
         m11 * m22 - m12 * m12,
@@ -582,8 +729,12 @@ fn null_vector(c: [f32; 9], lam: [f32; 3], vecs: [[f32; 3]; 3]) -> Option<[f32; 
     Some([v[0] * inv, v[1] * inv, v[2] * inv])
 }
 
-// 零空间向量 → 相对增益：`a_k = 1/v_k`，再对称归一到 `sum(alpha) = 3`。
-fn gains_from_null(v: [f32; 3]) -> Option<[f32; 3]> {
+// 零空间向量 → 校正因子 `c ∝ 1/S`：符号归正后按 `Σ c = 3` 归一化。
+//
+// `C = G·C_i·G` 的零空间向量满足 `G·v ∝ [1,1,1]`，故 `v ∝ G⁻¹·[1,1,1] ∝ 1/S`；
+// 发布值取 `v` 的方向，即乘在标称灵敏度上的校正因子。共模尺度不可观测，
+// `Σ c = 3` 固定规范。
+fn correction_from_null(v: [f32; 3]) -> Option<[f32; 3]> {
     let mut oriented = v;
     if v[0] + v[1] + v[2] < 0.0 {
         oriented = [-v[0], -v[1], -v[2]];
@@ -591,48 +742,79 @@ fn gains_from_null(v: [f32; 3]) -> Option<[f32; 3]> {
     if !oriented.iter().all(|x| *x > 1.0e-6) {
         return None;
     }
-    let a = [1.0 / oriented[0], 1.0 / oriented[1], 1.0 / oriented[2]];
-    let sum = a[0] + a[1] + a[2];
+    let sum = oriented[0] + oriented[1] + oriented[2];
     if !sum.is_finite() || sum <= 0.0 {
         return None;
     }
-    let alpha = [3.0 * a[0] / sum, 3.0 * a[1] / sum, 3.0 * a[2] / sum];
-    if alpha.iter().all(|x| x.is_finite()) {
-        Some(alpha)
+    let c = [
+        3.0 * oriented[0] / sum,
+        3.0 * oriented[1] / sum,
+        3.0 * oriented[2] / sum,
+    ];
+    if c.iter().all(|x| x.is_finite()) {
+        Some(c)
     } else {
         None
     }
 }
 
-// holdout：候选增益作用到最新窗口的中心化散度，要求原始 KCL 残差方差至少降 9 倍。
-fn holdout_ok(c: [f32; 9], alpha: [f32; 3]) -> bool {
-    let var_raw = quadratic(c, [1.0, 1.0, 1.0]);
-
-    let inv = [1.0 / alpha[0], 1.0 / alpha[1], 1.0 / alpha[2]];
-    let norm = norm_sq(inv);
-    if !(norm > 0.0 && norm.is_finite()) {
-        return false;
+// 逐相限幅步进后重新归一化到 `Σ c = 3`。
+//
+// 独立限幅可能破坏零和，最多引入约 128 ppm 的尺度偏差；重新归一化把它消掉，
+// 且不改变“单窗最大移动 ≤ step”的安全语义。
+fn slew_toward(prev: [f32; 3], target: [f32; 3], step: f32) -> [f32; 3] {
+    let mut next = [0.0f32; 3];
+    let mut sum = 0.0f32;
+    for ((dst, p), t) in next.iter_mut().zip(prev.iter()).zip(target.iter()) {
+        let delta = t - p;
+        let bounded = if delta > step {
+            step
+        } else if delta < -step {
+            -step
+        } else {
+            delta
+        };
+        *dst = p + bounded;
+        sum += *dst;
     }
-    let s = sqrt_f32(3.0 / norm);
-    let calibrated = [inv[0] * s, inv[1] * s, inv[2] * s];
-    let var_cal = quadratic(c, calibrated);
-
-    let min_ratio = policy::TLS_HOLDOUT_REDUCTION_MIN * policy::TLS_HOLDOUT_REDUCTION_MIN;
-    var_cal > 0.0 && var_cal.is_finite() && var_raw.is_finite() && var_raw >= min_ratio * var_cal
+    if !(sum > 0.0 && sum.is_finite()) {
+        return prev;
+    }
+    let scale = 3.0 / sum;
+    [next[0] * scale, next[1] * scale, next[2] * scale]
 }
 
-fn quadratic(c: [f32; 9], v: [f32; 3]) -> f32 {
-    let r0 = v[0] * c[0] + v[1] * c[3] + v[2] * c[6];
-    let r1 = v[0] * c[1] + v[1] * c[4] + v[2] * c[7];
-    let r2 = v[0] * c[2] + v[1] * c[5] + v[2] * c[8];
+// 按 `‖v‖₂² = 3` 归一化的 KCL 残差方差：`Q(v) = 3·vᵀCv / ‖v‖₂²`。
+fn normalized_quadratic(cov: [f32; 9], v: [f32; 3]) -> f32 {
+    let norm_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if norm_sq > 0.0 && norm_sq.is_finite() {
+        3.0 * quadratic(cov, v) / norm_sq
+    } else {
+        0.0
+    }
+}
+
+// 二次型 `vᵀ·cov·v`：KCL 残差在方向 `v` 上的方差。
+fn quadratic(cov: [f32; 9], v: [f32; 3]) -> f32 {
+    let r0 = v[0] * cov[0] + v[1] * cov[3] + v[2] * cov[6];
+    let r1 = v[0] * cov[1] + v[1] * cov[4] + v[2] * cov[7];
+    let r2 = v[0] * cov[2] + v[1] * cov[5] + v[2] * cov[8];
     v[0] * r0 + v[1] * r1 + v[2] * r2
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motor::chain_sense::{currents, SenseParams};
 
     const MID: f32 = hw::ADC_MIDSCALE_CODE;
+
+    // 真实灵敏度 → 期望校正因子 `c ∝ 1/S`，`Σ c = 3`（与发布口径一致）。
+    fn correction_truth(gains: [f32; 3]) -> [f32; 3] {
+        let inv = [1.0 / gains[0], 1.0 / gains[1], 1.0 / gains[2]];
+        let sum = inv[0] + inv[1] + inv[2];
+        [3.0 * inv[0] / sum, 3.0 * inv[1] / sum, 3.0 * inv[2] / sum]
+    }
 
     struct Lcg(u32);
 
@@ -664,11 +846,8 @@ mod tests {
                 gain,
                 offset,
                 noise_rms,
-                // 固定噪声实现。seed 4 让单窗偏差约 254 ppm（必须放宽到 500 ppm），
-                // 而 2 窗均值约 103 ppm、5 窗均值约 59 ppm 满足更紧的 150/100 ppm
-                // 门限；旧的 0x1234_5678 实现是 5 窗均值 107 ppm 的 1.7σ 离群，
-                // 会让正确估计器在 <100 ppm 断言上偶发失败。测试固定的是统计契约，
-                // 不是某一次离群抽样。
+                // 固定种子把单窗偏差钉在约 254 ppm、5 窗均值约 59 ppm，
+                // 测试的是统计契约而不是某一次随机抽样。
                 lcg: Lcg(4),
             }
         }
@@ -710,7 +889,7 @@ mod tests {
     }
 
     // 绕过窗口闸门，把 `samples` 拍累加进同一份 `i64` 散度，再用生产端的
-    // `sym_eigen`/`null_vector`/`gains_from_null` 求解，得到高 N 原始 TLS 估计。
+    // `sym_eigen`/`null_vector`/`correction_from_null` 求解，得到高 N 原始 TLS 估计。
     fn pooled_raw_estimate(rig: &mut Rig, samples: u32) -> Option<[f32; 3]> {
         let mut n = 0u32;
         let mut sum = [0i64; 3];
@@ -762,18 +941,13 @@ mod tests {
 
         let (lam, vecs) = sym_eigen(c);
         let null = null_vector(c, lam, vecs)?;
-        gains_from_null(null)
+        correction_from_null(null)
     }
 
     #[test]
     fn tls_converges_and_promotes_after_five_consistent_windows() {
         let gains = [1.03, 0.975, 1.0];
-        let sum = gains[0] + gains[1] + gains[2];
-        let expected = [
-            3.0 * gains[0] / sum,
-            3.0 * gains[1] / sum,
-            3.0 * gains[2] / sum,
-        ];
+        let expected = correction_truth(gains);
 
         let mut gate = TlsGainGate::new();
         let mut rig = Rig::new(gains, [6.0, -4.0, 9.0], 2.0, 0.003);
@@ -839,12 +1013,7 @@ mod tests {
     #[test]
     fn low_snr_raw_tls_stays_unbiased_while_gate_freezes() {
         let gains = [1.03, 0.975, 1.0];
-        let sum = gains[0] + gains[1] + gains[2];
-        let expected = [
-            3.0 * gains[0] / sum,
-            3.0 * gains[1] / sum,
-            3.0 * gains[2] / sum,
-        ];
+        let expected = correction_truth(gains);
 
         // 高 N（64 窗 = 16384 拍）原始 TLS：误差应远小于 0.3 %，不出现 OLS
         // 的 errors-in-variables 衰减偏置。
@@ -885,7 +1054,7 @@ mod tests {
         for _ in 0..policy::TLS_WINDOW_SAMPLES {
             let mut sample = rig.sample();
             sample.code = [2_050, 2_050, 4_050];
-            assert_eq!(clipped.step(sample), TlsGateStatus::InsufficientPe);
+            assert_eq!(clipped.step(sample), TlsGateStatus::FaultSeparated);
         }
         assert!(clipped.candidate().is_none());
     }
@@ -920,5 +1089,449 @@ mod tests {
         }
         assert_eq!(status, TlsGateStatus::FaultSeparated);
         assert!(gate.candidate().is_none());
+    }
+
+    fn phase_currents(theta: f32, amps: f32) -> [f32; 3] {
+        [
+            amps * theta.cos(),
+            amps * (theta - 2.0 * core::f32::consts::PI / 3.0).cos(),
+            amps * (theta + 2.0 * core::f32::consts::PI / 3.0).cos(),
+        ]
+    }
+
+    // 3 mA 噪声下列仍持续发布，候选保持在校正因子真值附近。
+    #[test]
+    fn three_ma_noise_keeps_publishing() {
+        let gains = [1.05, 0.96, 0.99];
+        let truth = correction_truth(gains);
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(gains, [3.0, -2.0, 5.0], 2.0, 0.003);
+
+        let mut ready = 0_u32;
+        let mut last = None;
+        let mut statuses = [TlsGateStatus::Warmup; 26];
+        for status in statuses.iter_mut() {
+            *status = status_after_window(&mut gate, &mut rig);
+            if *status == TlsGateStatus::Ready {
+                ready += 1;
+                last = gate.candidate();
+            }
+        }
+        // 前 4 窗攒一致性环；holdout 只拒“不改善”的窗口，因此不会永久自锁。
+        assert!(ready >= 10, "only {ready}/26 Ready: {statuses:?}");
+        let Some(candidate) = last else {
+            panic!("no candidate after stable noise run");
+        };
+        for (got, want) in candidate.gain.iter().zip(truth.iter()) {
+            assert!((got - want).abs() < 1.0e-3, "got {got} want {want}");
+        }
+        assert_eq!(candidate.offset_lsb, [hw::ADC_MIDSCALE_CODE; 3]);
+    }
+
+    // 5 % 随机失窗只跳过该拍，不抹掉 5 窗环。
+    #[test]
+    fn random_dropout_still_promotes() {
+        let gains = [1.05, 0.96, 0.99];
+        let truth = correction_truth(gains);
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(gains, [0.0; 3], 2.0, 0.003);
+        let mut roll = Lcg(17);
+
+        let mut ticks = 0_u32;
+        let mut ready_tick = None;
+        while ticks < 3_000 && ready_tick.is_none() {
+            let mut sample = rig.sample();
+            let unit = (roll.next() + 1.0) * 0.5;
+            if unit < 0.05 {
+                sample.window_all_three = false;
+            }
+            if gate.step(sample) == TlsGateStatus::Ready {
+                ready_tick = Some(ticks);
+            }
+            ticks += 1;
+        }
+        let Some(tick) = ready_tick else {
+            panic!(
+                "5 % dropout starved promotion for 3000 ticks (status {:?})",
+                gate.status()
+            );
+        };
+        // 5 个 256 有效拍窗口 + 5 % 丢弃 ≈ 1.35 k 拍；给 2× 余量。
+        assert!(tick < 2_700, "promotion took {tick} ticks");
+        let Some(candidate) = gate.candidate() else {
+            panic!("Ready without candidate");
+        };
+        for (got, want) in candidate.gain.iter().zip(truth.iter()) {
+            assert!((got - want).abs() < 1.0e-3, "got {got} want {want}");
+        }
+    }
+
+    // −9.5 % 灵敏度阶跃超过单窗突变门，必须整窗拒收。
+    #[test]
+    fn nine_and_a_half_percent_step_is_rejected() {
+        let gains = [1.05, 0.96, 0.99];
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(gains, [0.0; 3], 2.0, 0.0);
+        for _ in 0..6 {
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+        let before = match gate.candidate() {
+            Some(candidate) => candidate.gain,
+            None => panic!("baseline did not promote"),
+        };
+
+        rig.gain = [gains[0] * 0.905, gains[1], gains[2]];
+        let mut rate_limited = 0_u32;
+        for _ in 0..25 {
+            if status_after_window(&mut gate, &mut rig) == TlsGateStatus::RateLimited {
+                rate_limited += 1;
+            }
+        }
+        // 5 窗一致性环需要重建，每次凑满 5 窗后再被突变门拒收。
+        assert!(rate_limited >= 3, "burst never hit the jump gate");
+        let after = match gate.candidate() {
+            Some(candidate) => candidate.gain,
+            None => panic!("rate-limited window must keep the last candidate"),
+        };
+        for (old, new) in before.iter().zip(after.iter()) {
+            assert!(
+                (new - old).abs() < 5.0e-4,
+                "fault was absorbed: {old} -> {new}"
+            );
+        }
+    }
+
+    // 1 %/s 缓漂（每窗 128 ppm）在限速步长上持续跟踪。
+    #[test]
+    fn one_percent_per_second_drift_is_tracked() {
+        let gains = [1.02, 0.98, 1.0];
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(gains, [0.0; 3], 2.0, 0.003);
+        for _ in 0..6 {
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+
+        let per_window = policy::TLS_MAX_RATE_PER_S * policy::TLS_WINDOW_DT_S;
+        let mut ready = 0_u32;
+        for _ in 0..30 {
+            rig.gain[0] *= 1.0 + per_window;
+            let st = status_after_window(&mut gate, &mut rig);
+            if st == TlsGateStatus::Ready {
+                ready += 1;
+            }
+        }
+        // 稳态噪声窗口约半数不改善，被 `Q(c) ≤ Q(tracked)` 拒收；跟踪不停止。
+        assert!(ready >= 20, "1 %/s drift stalled: {ready}/30 Ready");
+        let truth = correction_truth(rig.gain);
+        let Some(candidate) = gate.candidate() else {
+            panic!("drift run lost the candidate");
+        };
+        for (got, want) in candidate.gain.iter().zip(truth.iter()) {
+            assert!((got - want).abs() < 2.0e-3, "got {got} want {want}");
+        }
+    }
+
+    // 对称板卡只有噪声，冷启动 holdout 的 9× 方差降幅无法满足：不锁锚点、不发布。
+    #[test]
+    fn cold_start_rejects_symmetric_board() {
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new([1.0; 3], [0.0; 3], 2.0, 0.003);
+        for _ in 0..30 {
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+        assert!(gate.candidate().is_none(), "symmetric board promoted");
+        assert!(gate.anchor().is_none(), "symmetric board locked an anchor");
+    }
+
+    // 归一化二次型比较：比基线更差的方向在冷启动与已激活态都必须拒收。
+    #[test]
+    fn holdout_rejects_worse_normalized_variance() {
+        // `Q([1,1,1]) = 102`，`Q([0,0,1]) = 300`，`Q([1,0,0]) = 3`。
+        let cov = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 100.0];
+        let worse = [0.0, 0.0, 1.0];
+
+        let mut gate = TlsGainGate::new();
+        assert!(
+            !gate.holdout_ok(cov, worse),
+            "cold start accepted worse direction"
+        );
+
+        gate.tracked = Some([1.0, 0.0, 0.0]);
+        assert!(
+            !gate.holdout_ok(cov, worse),
+            "tracked baseline accepted worse direction"
+        );
+
+        gate.tracked = Some([0.0, 0.0, 1.0]);
+        assert!(
+            gate.holdout_ok(cov, [1.0, 1.0, 1.0]),
+            "normalized scale rejected a genuine improvement"
+        );
+    }
+
+    // 每 `keep_every` 拍采一个有效样本，窗口真实跨度为 `keep_every · 256` 拍。
+    fn window_with_stride(gate: &mut TlsGainGate, rig: &mut Rig, keep_every: u32) -> TlsGateStatus {
+        let mut valid = 0_u32;
+        let mut tick = 0_u32;
+        let mut status = TlsGateStatus::Warmup;
+        while valid < policy::TLS_WINDOW_SAMPLES {
+            let mut sample = rig.sample();
+            if tick.is_multiple_of(keep_every) {
+                valid += 1;
+            } else {
+                sample.window_all_three = false;
+            }
+            status = gate.step(sample);
+            tick += 1;
+        }
+        status
+    }
+
+    // 4× 拉窗（51.2 ms）叠加 0.5 %/s 漂移：步长必须按真实 elapsed 缩放，
+    // 才能以物理速率跟踪且不触及 2 % 锚点预算。
+    #[test]
+    fn stretched_window_tracks_physical_drift_rate() {
+        let gains = [1.02, 0.98, 1.0];
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(gains, [0.0; 3], 2.0, 0.003);
+        for _ in 0..6 {
+            let _ = window_with_stride(&mut gate, &mut rig, 4);
+        }
+        assert!(gate.anchor().is_some(), "cold mismatch did not promote");
+
+        let elapsed_s = policy::TLS_WINDOW_SAMPLES as f32 * 4.0 * policy::TLS_TICK_DT_S;
+        let mut ready = 0_u32;
+        for _ in 0..60 {
+            rig.gain[0] *= 1.0 + 0.005 * elapsed_s;
+            if window_with_stride(&mut gate, &mut rig, 4) == TlsGateStatus::Ready {
+                ready += 1;
+            }
+        }
+        assert!(ready >= 50, "stretched window stalled: {ready}/60 Ready");
+        let truth = correction_truth(rig.gain);
+        let Some(candidate) = gate.candidate() else {
+            panic!("stretched drift run lost the candidate");
+        };
+        for (got, want) in candidate.gain.iter().zip(truth.iter()) {
+            assert!((got - want).abs() < 2.0e-3, "got {got} want {want}");
+        }
+    }
+
+    // 端到端：真实灵敏度失配 → TLS 候选 → `SenseParams::currents()`。
+    // 校正后 KCL 残差必须落到噪声底，而不是被 1/gain 反向放大。
+    #[test]
+    fn correction_factor_reduces_end_to_end_kcl_residual() {
+        let gains = [1.05, 0.96, 0.99];
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(gains, [3.0, -2.0, 5.0], 2.0, 0.003);
+        for _ in 0..6 {
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+        let candidate = match gate.candidate() {
+            Some(candidate) => candidate,
+            None => panic!("nominal 2 A trace did not promote"),
+        };
+
+        let offset = [
+            MID + rig.offset[0],
+            MID + rig.offset[1],
+            MID + rig.offset[2],
+        ];
+        let amps = rig.amps;
+        let nominal = SenseParams {
+            offset_code: offset,
+            amps_per_count: hw::SOX_AMPS_PER_LSB,
+            gain: [1.0; 3],
+        };
+        let corrected = SenseParams {
+            offset_code: offset,
+            amps_per_count: hw::SOX_AMPS_PER_LSB,
+            gain: candidate.gain,
+        };
+
+        let mut samples = [([0u16; 3], [0.0f32; 3]); 1_024];
+        for slot in samples.iter_mut() {
+            let theta = rig.theta;
+            *slot = (rig.sample().code, phase_currents(theta, amps));
+        }
+
+        let mut sum_sq_nominal = 0.0_f32;
+        let mut sum_sq_corrected = 0.0_f32;
+        let mut cross = 0.0_f32;
+        let mut truth_sq = 0.0_f32;
+        for (code, truth) in samples.iter() {
+            let phase_nominal = currents(&nominal, *code);
+            let phase_corrected = currents(&corrected, *code);
+            let sum_nominal = phase_nominal.a_amps + phase_nominal.b_amps + phase_nominal.c_amps;
+            let sum_corrected =
+                phase_corrected.a_amps + phase_corrected.b_amps + phase_corrected.c_amps;
+            sum_sq_nominal += sum_nominal * sum_nominal;
+            sum_sq_corrected += sum_corrected * sum_corrected;
+            for (value, target) in [
+                phase_corrected.a_amps,
+                phase_corrected.b_amps,
+                phase_corrected.c_amps,
+            ]
+            .iter()
+            .zip(truth.iter())
+            {
+                cross += *value * *target;
+                truth_sq += *target * *target;
+            }
+        }
+
+        // 共模尺度不可观测，用最小二乘比例 k 后比较真值残差。
+        let scale = if truth_sq > 0.0 {
+            cross / truth_sq
+        } else {
+            0.0
+        };
+        let mut error_sq = 0.0_f32;
+        for (code, truth) in samples.iter() {
+            let phase = currents(&corrected, *code);
+            for (value, target) in [phase.a_amps, phase.b_amps, phase.c_amps]
+                .iter()
+                .zip(truth.iter())
+            {
+                let error = *value - scale * *target;
+                error_sq += error * error;
+            }
+        }
+
+        let inv = 1.0 / samples.len() as f32;
+        let corrected_rms = sqrt_f32(sum_sq_corrected * inv);
+        let nominal_rms = sqrt_f32(sum_sq_nominal * inv);
+        let error_rms = sqrt_f32(error_sq * inv);
+        assert!(
+            corrected_rms < nominal_rms * 0.2,
+            "corrected KCL rms {corrected_rms} not below 20 % of nominal {nominal_rms}"
+        );
+        assert!(error_rms < 0.01, "end-to-end error rms {error_rms} A");
+    }
+
+    // 实测零位偏离中点 62 LSB（三相和 +186 LSB ≈ 0.418 A）；中心化扣
+    // `boot_offset` 后，健康板卡不得被 KCL 故障门分离。
+    #[test]
+    fn boot_offset_center_does_not_trip_kcl_fault() {
+        let boot = [2_110.0_f32; 3];
+        let mut gate = TlsGainGate::new_with_offset(boot);
+        // Rig 以 ADC 中点为 0；offset = 62 让码中心正好落在实测零位 2110。
+        let mut rig = Rig::new([1.03, 0.97, 1.0], [62.0; 3], 2.0, 0.003);
+
+        let mut status = TlsGateStatus::Warmup;
+        for _ in 0..6 {
+            status = status_after_window(&mut gate, &mut rig);
+        }
+        assert_eq!(
+            status,
+            TlsGateStatus::Ready,
+            "boot offset wrongly separated"
+        );
+        let Some(candidate) = gate.candidate() else {
+            panic!("healthy board with boot_offset 2110 produced no candidate");
+        };
+        assert_eq!(candidate.offset_lsb, boot);
+        let truth = correction_truth([1.03, 0.97, 1.0]);
+        for (got, want) in candidate.gain.iter().zip(truth.iter()) {
+            assert!((got - want).abs() < 2.0e-3, "gain {got} want {want}");
+        }
+    }
+
+    // 冷态失配发布后，物理失配平滑回落到近对称；holdout 必须允许跟踪退回 [1,1,1]。
+    // 冷热两端相距 1.6–1.7 %，落在 2 % 相对锚点的累计预算内。
+    #[test]
+    fn holdout_releases_stale_cold_gain() {
+        let cold = [1.018, 0.982, 1.0];
+        let warm = [1.002, 0.999, 0.999];
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(cold, [0.0; 3], 2.0, 0.003);
+        for _ in 0..6 {
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+        let Some(cold_candidate) = gate.candidate() else {
+            panic!("cold mismatch did not promote");
+        };
+        let cold_truth = correction_truth(cold);
+        for (got, want) in cold_candidate.gain.iter().zip(cold_truth.iter()) {
+            assert!((got - want).abs() < 2.0e-3, "cold got {got} want {want}");
+        }
+
+        // 400 窗线性回落：增益每窗变化 < 5e-5，低于 128 ppm 限速步长。
+        let steps = 400_u32;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            for ((dst, cold), warm) in rig.gain.iter_mut().zip(cold.iter()).zip(warm.iter()) {
+                *dst = cold + (warm - cold) * t;
+            }
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+        // 让 holdout 松弛到“相对当前值已无显著改善”的噪声底。
+        for _ in 0..80 {
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+
+        let truth = correction_truth(warm);
+        let Some(candidate) = gate.candidate() else {
+            panic!("tracked candidate disappeared");
+        };
+        for (got, want) in candidate.gain.iter().zip(truth.iter()) {
+            assert!(
+                (got - want).abs() < 2.0e-3,
+                "did not return to unity: got {got} want {want}"
+            );
+        }
+        assert!(gate.anchor().is_some(), "anchor must stay locked");
+    }
+
+    // 0.5 %/s 单向缓漂在 2 % 累计预算内持续跟踪，越界后冻结并保持 RateLimited。
+    #[test]
+    fn cumulative_drift_freezes_at_anchor_budget() {
+        let base = [1.03, 0.97, 1.0];
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new(base, [0.0; 3], 2.0, 0.003);
+        for _ in 0..6 {
+            let _ = status_after_window(&mut gate, &mut rig);
+        }
+        let Some(anchor) = gate.anchor() else {
+            panic!("first Ready must lock the anchor");
+        };
+
+        // 0.5 %/s 单向漂移 = 每窗 6.4e-5 的物理增益增量（12.8 ms 窗）。
+        let per_window = 0.005 * policy::TLS_WINDOW_DT_S;
+        let mut early_ready = 0_u32;
+        let mut last_status = TlsGateStatus::Warmup;
+        let mut rate_limited_run = 0_u32;
+        let mut longest_rate_limited_run = 0_u32;
+        for window in 0..800_u32 {
+            rig.gain[0] *= 1.0 + per_window;
+            last_status = status_after_window(&mut gate, &mut rig);
+            if window < 100 && last_status == TlsGateStatus::Ready {
+                early_ready += 1;
+            }
+            if last_status == TlsGateStatus::RateLimited {
+                rate_limited_run += 1;
+                longest_rate_limited_run = longest_rate_limited_run.max(rate_limited_run);
+            } else {
+                rate_limited_run = 0;
+            }
+        }
+        let Some(candidate) = gate.candidate() else {
+            panic!("cumulative budget must keep the last candidate");
+        };
+        assert!(
+            early_ready >= 60,
+            "0.5 %/s drift should track inside the 2 % budget: {early_ready}/100 Ready"
+        );
+        assert!(
+            longest_rate_limited_run >= 50,
+            "drift beyond 2 % must freeze indefinitely, longest run {longest_rate_limited_run}"
+        );
+        assert_eq!(last_status, TlsGateStatus::RateLimited);
+        for (value, a) in candidate.gain.iter().zip(anchor.iter()) {
+            assert!(
+                (value - a).abs() <= policy::TLS_MAX_CUMULATIVE_DRIFT + 1.0e-4,
+                "candidate {value} escaped anchor {a} budget"
+            );
+        }
     }
 }

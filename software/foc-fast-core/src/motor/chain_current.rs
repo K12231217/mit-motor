@@ -11,8 +11,7 @@
 //!
 //! 每次 [`CurrentLoop::current_loop`] 只在入口做一次有限性检查、在出口做一次电压圆
 //! 限幅，并通过 [`Pi::back_calculate_integral`] 把积分器反算回该边界。热路径不接受
-//! `NaN`/`±∞`：任一输入异常即清积分并返回 [`DqVolts::ZERO`]，由调用方按故障处理，
-//! 不在中间层静默逐项归零。
+//! `NaN`/`±∞`：任一输入异常即清积分并返回 [`DqVolts::ZERO`]，由调用方按故障处理。
 
 use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_types::{DqTarget, DqVolts};
@@ -52,8 +51,15 @@ impl MotorParams {
     }
 }
 
-/// `max_v_mag / vbus`：与 `svpwm` 同源取 `hw::D_MAX`，编译期折成常数，逐拍只剩一次乘法。
-const MAX_VOLTS_PER_VBUS: f32 = hw::D_MAX * INV_SQRT3;
+/// `max_v_mag / vbus`：SVPWM 线性区内切圆半径，编译期折成常数。
+///
+/// `normalize_volts` 输出 `m = 1.5·v/vbus`；SVPWM 逐相占空比为
+/// `0.5 + (|m|/√3)·cos(·)`，线性区要求相占空比 ≤ `D_MAX`，故
+/// `|v|/vbus ≤ (2·D_MAX − 1)/√3`（`D_MAX = 0.80` 时为 0.3464）。
+const MAX_VOLTS_PER_VBUS: f32 = (2.0 * hw::D_MAX - 1.0) * INV_SQRT3;
+
+const _: () = assert!(hw::D_MAX > 0.5);
+const _: () = assert!(MAX_VOLTS_PER_VBUS > 0.0);
 
 /// 一台电机的 dq 电流环状态。
 #[derive(Clone, Copy, Debug, PartialEq)]

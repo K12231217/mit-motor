@@ -166,20 +166,12 @@ pub const THETA_E_MAX_DEG: u32 = 30;
 
 /// 连续丢帧期间允许的盲推时长，单位 µs。
 ///
-/// 由两条物理底线反解（见文件末尾断言）：
+/// 两条物理底线（见文件末尾断言）：
+/// - 混叠：`(M+1)·B < ENC_COUNTS_PER_REV/(2·POLE_PAIRS)`，`B = 19` 时单独允许到 `M = 29`；
+/// - 电角：`(M+1)·B·POLE_PAIRS·360 ≤ THETA_E_MAX_DEG·ENC_COUNTS_PER_REV`，
+///   代入 `B = 19`、`POLE_PAIRS = 14`、`THETA_E_MAX_DEG = 30` 得 `M ≤ 4`。
 ///
-/// - 混叠底线：`(M+1)·B < ENC_COUNTS_PER_REV/(2·POLE_PAIRS)`，M 是允许连续丢失的
-///   帧数。`B = 19` 时 `(M+1)·19 < 585.14`，混叠单独允许到 `M = 29`。
-/// - 电角度底线：`(M+1)·B·POLE_PAIRS·360 ≤ THETA_E_MAX_DEG·ENC_COUNTS_PER_REV`。
-///   代入 `B = 19`、`POLE_PAIRS = 14`、`THETA_E_MAX_DEG = 30`：
-///   `(M+1)·95_760 ≤ 491_520` ⇒ `M+1 ≤ 5.13` ⇒ `M ≤ 4`。
-///
-/// 取 `M = 1`（`MAX_BLIND_US = 50`，最小整数窗口）而不是放到电角度允许的 4 帧：
-/// 50 µs 只盲推一拍，不依赖转速估计的准确性；放宽到 100/200 µs 需要 HIL 证明
-/// 恢复帧的跳变判据不会被真实加速度吃掉。这是安全侧的有意保守，不是物理上限。
-///
-/// 代价：一次 CRC 抖动后只容许 1 帧盲推，第二帧连续丢失即锁存。这是安全侧的
-/// 有意选择——帧率 20 kHz、MT6701 的 CRC 残余错误率远低于连续两帧。
+/// 取 `M = 1`（50 µs）：只盲推一拍，不依赖转速估计；第二帧连续丢失即锁存。
 pub const MAX_BLIND_US: u32 = 50;
 
 /// 丢失帧窗口上限：连续未接受的帧超过它就直接锁存。
@@ -288,20 +280,32 @@ pub const TLS_PE_LAM1_MIN_A2: f32 = 0.04;
 /// 噪声底上限 `lambda_3 / lambda_1`；超过即冻结。
 pub const TLS_PE_LAM3_RATIO_MAX: f32 = 0.02;
 
-/// 相对增益物理箱下限。
+/// 相对增益校正因子物理箱下限（`c ∝ 1/S`，见 [`crate::motor::service_gate::tls`]）。
 pub const TLS_GAIN_MIN: f32 = 0.92;
 
-/// 相对增益物理箱上限。
+/// 相对增益校正因子物理箱上限。
 pub const TLS_GAIN_MAX: f32 = 1.08;
 
-/// 已跟踪增益的最大变化率，单位 1/s。
+/// 已跟踪校正因子的最大变化率，单位 1/s。
 pub const TLS_MAX_RATE_PER_S: f32 = 0.01;
 
-/// 标定窗时长，单位 s：`N · ISR 周期`。
-pub const TLS_WINDOW_DT_S: f32 = (TLS_WINDOW_SAMPLES * budget::ISR_PERIOD_US) as f32 / 1_000_000.0;
+/// 单个 ISR 拍的时长，单位 s。
+pub const TLS_TICK_DT_S: f32 = budget::ISR_PERIOD_US as f32 / 1_000_000.0;
 
-/// 每窗允许的增益变化步长：`TLS_MAX_RATE_PER_S · TLS_WINDOW_DT_S`。
-pub const TLS_RATE_STEP: f32 = TLS_MAX_RATE_PER_S * TLS_WINDOW_DT_S;
+/// 无失窗标定窗时长，单位 s：`N · ISR 周期`。
+pub const TLS_WINDOW_DT_S: f32 = TLS_WINDOW_SAMPLES as f32 * TLS_TICK_DT_S;
+
+/// 单窗估计相对已跟踪校正因子的突变拒收阈值。
+///
+/// 3 mA 噪声、2 A 激励下 5 窗均值约 61 ppm；−9.5 % 灵敏度阶跃在归一化校正因子
+/// 上约 7 %，必须整窗拒收。
+pub const TLS_MAX_JUMP_GAIN: f32 = 0.01;
+
+/// 相对首次冷启动锚点的累计校正因子漂移上限（逐相绝对值）。
+///
+/// 覆盖焊点/温漂的良性量级；超过即冻结，等待重新标定。2 % 大于单窗突变门
+/// [`TLS_MAX_JUMP_GAIN`]，小于物理箱半宽 `TLS_GAIN_MAX − 1 = 8 %`。
+pub const TLS_MAX_CUMULATIVE_DRIFT: f32 = 0.02;
 
 /// 一致性检查的连续窗口数。
 pub const TLS_CONSISTENT_WINDOWS: u8 = 5;
@@ -309,8 +313,13 @@ pub const TLS_CONSISTENT_WINDOWS: u8 = 5;
 /// 一致窗口之间的最大逐相增益差。
 pub const TLS_CONSISTENT_DIFF_MAX: f32 = 0.004;
 
-/// holdout 残差 RMS 降幅下限；方差比取其平方。
+/// holdout 残差 RMS 降幅下限（冷启动基线 `[1,1,1]`）：`Q(c)·R² ≤ Q([1,1,1])`。
 pub const TLS_HOLDOUT_REDUCTION_MIN: f32 = 3.0;
+
+/// 标定面低边采样窗的占空比门限。
+///
+/// `(1 − 0.75) · 25 µs = 6.25 µs`，比 `D_MAX` 处最坏低边窗口多 1.25 µs 建立余量。
+pub const TLS_CAL_D_MAX: f32 = 0.75;
 
 /// 窗口级 KCL 残差占比上限 `rho`。
 pub const TLS_RHO_FAULT_MAX: f32 = 0.115;
@@ -329,10 +338,14 @@ const _: () = assert!(TLS_PE_LAM3_RATIO_MAX < TLS_PE_RATIO_MIN);
 const _: () = assert!(TLS_GAIN_MIN > 0.0 && TLS_GAIN_MIN < 1.0);
 const _: () = assert!(TLS_GAIN_MAX > 1.0);
 const _: () = assert!(TLS_MAX_RATE_PER_S > 0.0);
-const _: () = assert!(TLS_RATE_STEP > 0.0);
+const _: () = assert!(TLS_MAX_JUMP_GAIN > TLS_MAX_RATE_PER_S * TLS_TICK_DT_S);
+const _: () = assert!(TLS_MAX_CUMULATIVE_DRIFT > TLS_MAX_JUMP_GAIN);
+const _: () = assert!(TLS_MAX_CUMULATIVE_DRIFT < TLS_GAIN_MAX - 1.0);
 const _: () = assert!(TLS_CONSISTENT_WINDOWS >= 2);
 const _: () = assert!(TLS_CONSISTENT_DIFF_MAX > 0.0);
 const _: () = assert!(TLS_HOLDOUT_REDUCTION_MIN > 1.0);
+const _: () = assert!(TLS_CAL_D_MAX > 0.5 && TLS_CAL_D_MAX < hw::D_MAX);
+const _: () = assert!(TLS_TICK_DT_S > 0.0);
 const _: () = assert!(TLS_RHO_FAULT_MAX > 0.0 && TLS_RHO_FAULT_MAX < 1.0);
 const _: () = assert!(TLS_RESIDUAL_FAULT_A > 0.0);
 

@@ -166,21 +166,20 @@ impl CalibrationBank {
         true
     }
 
-    /// 快路径：仅当已发布 generation 与 `known_gen` 不同且非零时读取完整快照。
+    /// 快路径：generation 更新且非零时把活动快照写入 `out`。
     ///
-    /// 20 kHz 电流环每拍调用；命中 fast return 时只做一次 `Acquire` 读，
-    /// 避免无谓的 32 B 双缓冲复制与 CRC 重算。
+    /// 20 kHz 电流环每拍调用；命中 fast return 只做一次 `Acquire` 读。
     #[inline]
-    pub fn snapshot_if_newer(&self, known_gen: u32) -> Option<ActiveCalibration> {
+    pub fn snapshot_if_newer_into(&self, known_gen: u32, out: &mut ActiveCalibration) -> bool {
         let generation = self.published_gen.load(Ordering::Acquire);
         if generation == 0 || generation == known_gen {
-            return None;
+            return false;
         }
-        self.snapshot()
+        self.snapshot_into(out)
     }
 
-    /// 读当前活动快照；CRC 校验失败或从未发布时返回 `None`。
-    pub fn snapshot(&self) -> Option<ActiveCalibration> {
+    /// 把当前活动快照写入 `out`；CRC 校验失败或从未发布时返回 `false`。
+    pub fn snapshot_into(&self, out: &mut ActiveCalibration) -> bool {
         for _ in 0..3 {
             let active = self.active.load(Ordering::Acquire) & 1;
             let bank = if active == 0 {
@@ -188,16 +187,46 @@ impl CalibrationBank {
             } else {
                 &self.bank1
             };
-            let words = read_bank(bank);
+            out.generation = bank[0].load(Ordering::Relaxed);
+            out.gain = [
+                f32::from_bits(bank[1].load(Ordering::Relaxed)),
+                f32::from_bits(bank[2].load(Ordering::Relaxed)),
+                f32::from_bits(bank[3].load(Ordering::Relaxed)),
+            ];
+            out.offset_lsb = [
+                f32::from_bits(bank[4].load(Ordering::Relaxed)),
+                f32::from_bits(bank[5].load(Ordering::Relaxed)),
+                f32::from_bits(bank[6].load(Ordering::Relaxed)),
+            ];
+            out.crc = bank[7].load(Ordering::Relaxed);
             if (self.active.load(Ordering::Acquire) & 1) != active {
                 continue;
             }
-            let cal = ActiveCalibration::from_words(words);
-            if cal.is_valid() {
-                return Some(cal);
+            if out.is_valid() {
+                return true;
             }
         }
-        None
+        false
+    }
+
+    /// 读当前活动快照；CRC 校验失败或从未发布时返回 `None`。
+    pub fn snapshot(&self) -> Option<ActiveCalibration> {
+        let mut cal = ActiveCalibration::default();
+        if self.snapshot_into(&mut cal) {
+            Some(cal)
+        } else {
+            None
+        }
+    }
+
+    /// 快路径：仅当已发布 generation 与 `known_gen` 不同且非零时读取完整快照。
+    pub fn snapshot_if_newer(&self, known_gen: u32) -> Option<ActiveCalibration> {
+        let mut cal = ActiveCalibration::default();
+        if self.snapshot_if_newer_into(known_gen, &mut cal) {
+            Some(cal)
+        } else {
+            None
+        }
     }
 }
 
@@ -205,14 +234,6 @@ impl Default for CalibrationBank {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn read_bank(bank: &[AtomicU32; BANK_WORDS]) -> [u32; BANK_WORDS] {
-    let mut out = [0u32; BANK_WORDS];
-    for (slot, word) in bank.iter().zip(out.iter_mut()) {
-        *word = slot.load(Ordering::Relaxed);
-    }
-    out
 }
 
 fn write_bank(bank: &[AtomicU32; BANK_WORDS], words: [u32; BANK_WORDS]) {

@@ -3,9 +3,12 @@
 //! 安全与启动顺序：
 //! 1. `emergency_moe_off()` 最早拉低 `MOE`/`CCER`/`nSLEEP`，消除上电浮空窗；
 //! 2. `service_clock` (HSE 16M / PLL 170M) → `Dwt` → `Timebase` → `Pwm::init`；
-//! 3. `Adc::init`（单 rank 注入组 + ADC2 规则组 `VBUS` 慢扫）→ 上电 `VBUS` 合理性自检（因 `D2` 已拆）；
-//! 4. `bus_comp::init_ovp(VBUS_OVP_RAW)`（`COMP6 + DAC4_CH2 → TIM1_AF1.BKCMP6E + BDTR.BKE=1 + SYSCFG_CFGR2`）；
-//! 5. 20 kHz `TIM1_UP_TIM16` 严格按 `nFAULT/BIF → ADC → S(evaluate_raw) → F(FastLoop) → validate_duty → CCR` 执行；
+//! 3. `Adc::init`（单 rank 注入组 + ADC2 规则组 `VBUS` 慢扫）→ 上电 `VBUS`
+//!    合理性自检（因 `D2` 已拆）；
+//! 4. `bus_comp::init_ovp(VBUS_OVP_RAW)`（`COMP6 + DAC4_CH2 → TIM1_AF1.BKCMP6E +
+//!    `BDTR.BKE=1 + SYSCFG_CFGR2`）；
+//! 5. 20 kHz `TIM1_UP_TIM16` 严格按
+//!    `nFAULT/BIF → ADC → S(evaluate_raw) → F(FastLoop) → validate_duty → CCR` 执行；
 //! 6. 自定义 `#[panic_handler]` 与 `HardFault` 直接调用 `emergency_moe_off()`，绝不维持末拍占空比。
 
 #![deny(warnings)]
@@ -30,14 +33,15 @@ use bsp::motor::service_trace::{Trace, TracePins};
 use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
 use contracts::motor::config_hw;
 use contracts::motor::protocol_safety::{
-    RawTraceFrame, SafetyState, TripReason, FLAG_RAIL_CLIP, FLAG_TRIPPED, FLAG_WINDOW_A,
-    FLAG_WINDOW_B, FLAG_WINDOW_C,
+    ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_RAIL_CLIP, FLAG_TRIPPED,
+    FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 use contracts::motor::protocol_types::{DqTarget, Duty};
 use cortex_m_rt::{exception, ExceptionFrame};
 use defmt_rtt as _;
 use embassy_stm32::pac::{RCC, TIM1 as TIM1_REGS};
 use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
+use foc_fast_core::motor::chain_sampling::{SampleClass, WindowMask};
 use foc_fast_core::motor::chain_sense::SenseParams;
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetyInterlock, SafetySupervisor};
 use rtic::app;
@@ -47,9 +51,6 @@ systick_monotonic!(Mono, 1_000);
 
 /// ISR 周期预算，单位 CPU cycles（25 µs × 170 MHz = 4250 cycles）。
 const ISR_BUDGET_CYCLES: u32 = ISR_BUDGET_US * (SYS_CLK_HZ / 1_000_000);
-
-/// 电流环带宽，单位 rad/s（500 Hz）。
-const CURRENT_BW_RAD_S: f32 = 3_141.592_7;
 
 static ADC_ERRORS: AtomicU32 = AtomicU32::new(0);
 static OVP_TRIPPED: AtomicU32 = AtomicU32::new(0);
@@ -169,19 +170,26 @@ impl CalibQueue {
 static CALIB_QUEUE: CalibQueue = CalibQueue::new();
 
 #[inline(never)]
-fn push_trace_and_queue(
-    tick: u32,
-    code: [u16; 3],
-    window_ok: bool,
-    all_valid: bool,
-    freeze_reason: Option<TripReason>,
-) {
+fn push_trace_and_queue(tick: u32, code: [u16; 3], status: u8, freeze_reason: Option<TripReason>) {
+    // `status` 位：0..2 = 逐相窗口 A/B/C，3 = 硬件 `window_ok`，4 = `all_valid`。
+    let mask = WindowMask {
+        valid: [status & 1 != 0, status & 2 != 0, status & 4 != 0],
+    };
+    let window_ok = status & 8 != 0;
+    let all_valid = status & 16 != 0;
     let [ca, cb, cc] = code;
     let rail_clip =
         !(64..=4_032).contains(&ca) || !(64..=4_032).contains(&cb) || !(64..=4_032).contains(&cc);
+    let [wa, wb, wc] = mask.valid;
     let mut flags = 0u16;
-    if window_ok {
-        flags |= FLAG_WINDOW_A | FLAG_WINDOW_B | FLAG_WINDOW_C;
+    if wa {
+        flags |= FLAG_WINDOW_A;
+    }
+    if wb {
+        flags |= FLAG_WINDOW_B;
+    }
+    if wc {
+        flags |= FLAG_WINDOW_C;
     }
     if rail_clip {
         flags |= FLAG_RAIL_CLIP;
@@ -190,12 +198,34 @@ fn push_trace_and_queue(
         flags |= FLAG_TRIPPED;
     }
     trace::BLACKBOX.push(RawTraceFrame { tick, code, flags }, freeze_reason);
+    // `WindowMask` 只缩窄标定准入；`safety.evaluate_raw` 的硬件窗口仍是 `window_ok`。
     CALIB_QUEUE.push(TlsSampleInput {
         code,
-        window_all_three: window_ok && all_valid,
+        window_all_three: window_ok
+            && all_valid
+            && matches!(mask.classify(), SampleClass::ThreeOfThree),
         reconstructed: false,
         rail_clip,
     });
+}
+
+/// 上一拍实际输出 → 本拍标定采样窗位图。
+///
+/// `Duty::Coast` 六路全关、三相高阻，低边采样窗全部无效；`Duty::Pwm` 按
+/// [`policy::TLS_CAL_D_MAX`] 判窗。
+#[inline]
+fn calibration_window_mask(duty: Duty) -> WindowMask {
+    match duty {
+        Duty::Coast => WindowMask { valid: [false; 3] },
+        Duty::Pwm { a, b, c } => WindowMask::from_duty(
+            [
+                (a.get().to_ratio() + 1.0) * 0.5,
+                (b.get().to_ratio() + 1.0) * 0.5,
+                (c.get().to_ratio() + 1.0) * 0.5,
+            ],
+            policy::TLS_CAL_D_MAX,
+        ),
+    }
 }
 
 #[inline(never)]
@@ -276,6 +306,12 @@ mod app {
         bridge_enabled: bool,
         driver_awake: bool,
         last_tick: u32,
+        /// 上一拍实际写入 CCR 的输出；桥未使能/故障时保持中性 0.5。
+        last_duty: Duty,
+        /// 本拍采样窗位图，取自上一拍 `last_duty`；只用于 trace 与标定准入。
+        window_mask: WindowMask,
+        /// 活动标定快照的零拷贝落点；只有 `sync_calibration` 写。
+        cal_snapshot: ActiveCalibration,
     }
 
     #[shared]
@@ -374,7 +410,8 @@ mod app {
             );
         }
 
-        // 4. 武装片上硬件过压 Break：COMP6(PB11) + DAC4_CH2 → TIM1_AF1.BKCMP6E + BKE=1 + SYSCFG_CFGR2。
+        // 4. 武装片上硬件过压 Break：COMP6(PB11) + DAC4_CH2 → TIM1_AF1.BKCMP6E +
+        //    BKE=1 + SYSCFG_CFGR2。
         let comp = bus_comp::init_ovp(policy::VBUS_OVP_RAW);
         defmt::info!(
             "comp6 en={} out={} dac4={=u16} af1_cmp6={} bke={} syscfg_lock={} bif={}",
@@ -472,7 +509,7 @@ mod app {
 
         let mut sense = SenseParams::nominal();
         sense.offset_code = boot_offset;
-        let Some(fast) = FastLoop::new(sense, WK4310H, CURRENT_BW_RAD_S) else {
+        let Some(fast) = FastLoop::new(sense, WK4310H, policy::CURRENT_BW_RAD_S) else {
             emergency_moe_off();
             defmt::error!("fast loop init failed");
             loop {
@@ -511,8 +548,11 @@ mod app {
                     bridge_enabled,
                     driver_awake: wake_ok,
                     last_tick: 0,
+                    last_duty: Duty::Coast,
+                    window_mask: WindowMask { valid: [false; 3] },
+                    cal_snapshot: ActiveCalibration::default(),
                 },
-                tls_gate: TlsGainGate::new(),
+                tls_gate: TlsGainGate::new_with_offset(boot_offset),
                 promo_gen: 0,
                 _timebase: timebase,
                 _encoder: encoder,
@@ -543,7 +583,11 @@ mod app {
             latch_trip(&mut current.safety, TripReason::NfaultPin);
         }
 
-        // 2. ADC 单 rank 注入采样；超时立即关桥并触发 S-Plane 锁存。
+        // 2. 本拍采样窗分类取自上一拍实际输出；它只缩窄标定准入与 trace 位图，
+        //    不参与 `safety.evaluate_raw` 的硬件窗口判据。
+        current.window_mask = calibration_window_mask(current.last_duty);
+        current.last_duty = Duty::Coast;
+
         match current.adc.take_sample() {
             Err(_) => {
                 ADC_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -593,50 +637,30 @@ mod app {
                         SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
                     }
                 } else {
-                    // 3. 同步双缓冲活动标定快照（仅当 generation 递增，快路径 1 次 Acquire）。
-                    if let Some(cal) = CALIB_BANK.snapshot_if_newer(current.active_gen) {
-                        if cal.generation != current.active_gen {
-                            current.fast.set_calibration(&cal);
-                            current.active_gen = cal.generation;
-                        }
-                    }
-
-                    // 4. 控制面 F → S-Plane validate_duty 签发 PwmGateToken → 写 CCR。
+                    // 3. 同步活动标定快照。
+                    sync_calibration(current);
+                    // 4. 控制面 F → validate_duty → CCR。
                     let duty = if current.bridge_enabled {
                         run_fast_step(&mut current.fast, sample.raw.code, sample.vbus_raw)
                     } else {
                         Duty::Coast
                     };
-
-                    let duty_was_armed = current.safety.state() == SafetyState::Armed;
-                    if current.safety.validate_duty(duty).is_ok() {
-                        if current.bridge_enabled {
-                            current.pwm.set_duty(duty);
-                        }
-                    } else {
-                        current.pwm.coast();
-                        current.bridge_enabled = false;
-                        tripped = true;
-                        let _ = current.safety.latch();
-                        SAFETY_INTERLOCK.latch();
-                        if duty_was_armed {
-                            SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                    tripped = apply_duty(current, duty);
                 }
 
                 // 5. 写入 SRAM2 12 B 黑匣子与低优先级 TLS 标定队列。
-                push_trace_and_queue(
-                    sample.raw.tick,
-                    sample.raw.code,
-                    sample.window_ok,
-                    all_valid,
-                    if tripped {
-                        current.safety.reason()
-                    } else {
-                        None
-                    },
-                );
+                let [wa, wb, wc] = current.window_mask.valid;
+                let status = u8::from(wa)
+                    | (u8::from(wb) << 1)
+                    | (u8::from(wc) << 2)
+                    | (u8::from(sample.window_ok) << 3)
+                    | (u8::from(all_valid) << 4);
+                let freeze_reason = if tripped {
+                    current.safety.reason()
+                } else {
+                    None
+                };
+                push_trace_and_queue(sample.raw.tick, sample.raw.code, status, freeze_reason);
             }
         }
 
@@ -649,6 +673,37 @@ mod app {
         }
         if elapsed > ISR_BUDGET_CYCLES {
             ISR_OVERRUNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 把新发布的活动标定快照写入快环；仅 generation 变化时读 32 B 双缓冲。
+    #[inline(never)]
+    fn sync_calibration(current: &mut CurrentState) {
+        if CALIB_BANK.snapshot_if_newer_into(current.active_gen, &mut current.cal_snapshot) {
+            current.active_gen = current.cal_snapshot.generation;
+            current.fast.set_calibration(&current.cal_snapshot);
+        }
+    }
+
+    /// `validate_duty → CCR`；返回本拍是否跳闸。
+    #[inline(never)]
+    fn apply_duty(current: &mut CurrentState, duty: Duty) -> bool {
+        let was_armed = current.safety.state() == SafetyState::Armed;
+        if current.safety.validate_duty(duty).is_ok() {
+            if current.bridge_enabled {
+                current.pwm.set_duty(duty);
+                current.last_duty = duty;
+            }
+            false
+        } else {
+            current.pwm.coast();
+            current.bridge_enabled = false;
+            let _ = current.safety.latch();
+            SAFETY_INTERLOCK.latch();
+            if was_armed {
+                SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
+            }
+            true
         }
     }
 

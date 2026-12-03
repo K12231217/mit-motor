@@ -11,6 +11,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, TAU};
 
 use algorithms::motor::config_motor::KT_NM_PER_A;
+use algorithms::motor::config_policy::CURRENT_BW_RAD_S;
 use algorithms::{GainGate, GateParams, TlsGainGate, TlsGateStatus, TlsSampleInput, WK4310H};
 use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_safety::{
@@ -72,9 +73,6 @@ pub const RECONSTRUCT_END_TICK: u32 = 4_500;
 
 /// 重放里 F-Plane 假定的电频率，单位 Hz（所有场景同源）。
 const TRACE_ELECTRICAL_HZ: f64 = 70.0;
-
-/// 快环电流带宽，单位 rad/s。
-const CURRENT_BW_RAD_S: f32 = 3_141.592_7;
 
 /// 死区补偿电流滞环，单位 A。
 const DEADTIME_HYST_A: f32 = 0.02;
@@ -597,7 +595,7 @@ pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
     let boot = [hw::ADC_MIDSCALE_CODE; 3];
     let mut safety = SafetySupervisor::with_boot_offset(boot);
     let bank = CalibrationBank::new();
-    let mut tls = TlsGainGate::new();
+    let mut tls = TlsGainGate::new_with_offset(boot);
     let mut ols = GainGate::new(GateParams::FROZEN);
     let zero_ok = ols.set_zero_lsb(boot);
     let mut fast = FastLoop::new(SenseParams::nominal(), WK4310H, CURRENT_BW_RAD_S);
