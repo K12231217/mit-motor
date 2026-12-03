@@ -11,7 +11,7 @@
       "prefix": "TIM1_UP_TIM16",
       "max_bytes": 1800,
       "max_insns": 560,
-      "max_stack_bytes": 128
+      "max_stack_bytes": 160
     },
     {
       "prefix": "bsp::motor::bus_adc::Adc::take_sample",

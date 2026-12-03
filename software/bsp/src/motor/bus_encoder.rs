@@ -17,6 +17,8 @@
 
 use embassy_stm32::dma::NoDma;
 use embassy_stm32::gpio::{Level, Output, Speed};
+use embassy_stm32::pac::gpio::vals::Pupdr;
+use embassy_stm32::pac::GPIOB;
 use embassy_stm32::peripherals::{PB3, PB4, PC10, PC12, SPI1};
 use embassy_stm32::spi::{Config, Spi, MODE_1};
 use embassy_stm32::time::Hertz;
@@ -70,8 +72,11 @@ impl Encoder {
         let mut config = Config::default();
         config.mode = MODE_1;
         config.frequency = Hertz(spi_hz);
+        let spi = Spi::new_rxonly(pins.spi, pins.sck, pins.miso, NoDma, NoDma, config);
+        // PB4 (SPI1_MISO) 内部上拉：防止编码器断线或未选中时浮空读成全 0。
+        GPIOB.pupdr().modify(|w| w.set_pupdr(4, Pupdr::PULLUP));
         Self {
-            spi: Spi::new_rxonly(pins.spi, pins.sck, pins.miso, NoDma, NoDma, config),
+            spi,
             cs1: Output::new(pins.cs1, Level::High, Speed::Medium),
             cs2: Output::new(pins.cs2, Level::High, Speed::Medium),
         }

@@ -69,8 +69,9 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.joint.config_budget` | `software/contracts/src/joint/config_budget.rs` | `lib` | impl | 系统预算；只读 |
 | `lib.joint.service_contracts` | `software/contracts/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `bsp.motor.service_clock` | `software/bsp/src/motor/service_clock.rs` | `init` | impl | HSE 16M/PLL 170M 配置与读回；不匹配进 fault |
-| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 20 kHz/500 ns；无 BKIN（BKE=0）；enable 检查 nFAULT |
-| `bsp.motor.bus_adc` | `software/bsp/src/motor/bus_adc.rs` | `current @8` | impl | ADC1/2/3 注入组 + TIM1_TRGO2；低边窗口由 MOE+CCxNE 实时判定 |
+| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 20 kHz/500 ns；emergency_moe_off；enable 检查 nFAULT 与 BIF |
+| `bsp.motor.bus_comp` | `software/bsp/src/motor/bus_comp.rs` | `init` | impl | COMP6(PB11)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE=1+SYSCFG_CFGR2 与 BIF 清除门 |
+| `bsp.motor.bus_adc` | `software/bsp/src/motor/bus_adc.rs` | `current @8` | impl | ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫；超时返 Err |
 | `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `current @8` | impl | SPI1 总线唯一所有者；软件片选，只搬字节，不判帧 |
 | `bsp.motor.service_dwt` | `software/bsp/src/motor/service_dwt.rs` | `current @8` | impl | DWT CYCCNT；先开 DCB.TRCENA，再使能计数器 |
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
@@ -136,8 +137,9 @@ software/bsp/                  # 唯一 unsafe 层（包名 bsp）[clock/pwm/adc
   src/lib.rs            #   Board 类型与所有权表；init 仍是 todo!()
   src/motor/mod.rs      #   motor 模块树
   src/motor/service_clock.rs   #   RCC 读回校验（embassy 配，bsp 验）
-  src/motor/bus_pwm.rs         #   TIM1：6 路 + BDTR 死区（本板无 BKIN）
-  src/motor/bus_adc.rs         #   OPAMP1/2/3 + ADC1/2/3 注入组；TIM1_TRGO2 触发
+  src/motor/bus_pwm.rs         #   TIM1：6 路 + BDTR 死区 + emergency_moe_off
+  src/motor/bus_comp.rs        #   COMP6(PB11)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE+SYSCFG_CFGR2
+  src/motor/bus_adc.rs         #   OPAMP1/2/3 + ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫
   src/motor/bus_encoder.rs     #   SPI1 软件片选 + MT6701 3 字节读（实测 Mode 1）；帧判据在 algorithms
   src/motor/service_dwt.rs     #   CYCCNT 计时与剖面（先 DCB.TRCENA）
   src/motor/service_timebase.rs#   TIM5 @1 MHz；defmt 时间戳

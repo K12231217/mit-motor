@@ -130,12 +130,19 @@ pub fn space_vector_pwm(alpha: f32, beta: f32) -> [ClampedModulation; 3] {
         }
     };
 
-    let full = pwm_full as f32;
-    [ta, tb, tc].map(|duty| {
-        let clamped = duty.clamp(0, max_duty);
-        let ratio = clamped as f32 / full;
+    let inv_full = 1.0 / (pwm_full as f32);
+    let to_mod = |duty: i32| {
+        let clamped = if duty < 0 {
+            0
+        } else if duty > max_duty {
+            max_duty
+        } else {
+            duty
+        };
+        let ratio = (clamped as f32) * inv_full;
         ClampedModulation::new_clamped(Q15::from_ratio(2.0 * ratio - 1.0))
-    })
+    };
+    [to_mod(ta), to_mod(tb), to_mod(tc)]
 }
 
 /// 伏特 → 调制量：`m = 1.5 · v / vbus`（源文档的 `voltage_normalize`）。

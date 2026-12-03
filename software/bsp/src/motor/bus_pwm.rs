@@ -14,7 +14,7 @@ use contracts::motor::config_hw::{PWM_ARR, PWM_DEADTIME_NS};
 use contracts::{ClampedModulation, Duty};
 use embassy_stm32::gpio::{Input, Level, Output, OutputType, Pull, Speed};
 use embassy_stm32::pac::timer::vals::{Cms, Dir, Ocm, Ossi, Ossr};
-use embassy_stm32::pac::{RCC, TIM1 as TIM1_REGS};
+use embassy_stm32::pac::{GPIOC, RCC, TIM1 as TIM1_REGS};
 use embassy_stm32::peripherals::{PA10, PA8, PA9, PB13, PB14, PB15, PC7, PC8, TIM1};
 use embassy_stm32::timer::complementary_pwm::ComplementaryPwmPin;
 use embassy_stm32::timer::simple_pwm::{Ch1, Ch2, Ch3, PwmPin};
@@ -46,6 +46,25 @@ pub enum PwmFault {
     AoeSet,
     /// `nFAULT` 为低：驱动已报故障。
     NfaultLow,
+    /// `TIM1_SR.BIF` 硬件 Break 仍处于锁存态。
+    BreakLatched,
+}
+
+/// 故障/异常无锁硬关桥：立刻清 `MOE`、关六路 `CCER`、拉低 `PC7 (nSLEEP)`。
+///
+/// 供 `#[panic_handler]`、`HardFault` 与上电最早安全电平初始化直接调用，不依赖任何句柄或锁。
+pub fn emergency_moe_off() {
+    let r = TIM1_REGS;
+    r.bdtr().modify(|w| w.set_moe(false));
+    r.ccer().write(|w| w.0 = 0);
+    // PC7 (nSLEEP) 写 BSRR reset bit (1 << (7 + 16))，硬件原子拉低。
+    GPIOC.bsrr().write(|w| w.set_br(7, true));
+    cortex_m::asm::dsb();
+}
+
+/// 读取当前 `TIM1.CNT`（供低边窗口相位实证核验 `CNT ≈ ARR`）。
+pub fn tim1_cnt() -> u16 {
+    TIM1_REGS.cnt().read().cnt()
 }
 
 /// 只读回读，供 bring-up 日志与 HIL 记录。
@@ -158,6 +177,10 @@ impl Pwm {
             w.set_ossr(Ossr::IDLELEVEL);
         });
         r.egr().write(|w| w.set_ug(true));
+        // 相位钉死在低边共导中心（CNT = ARR）：UG 后置 CNT=1 且 DIR=DOWN，使首次过 0 只消耗
+        // RCR(1->0) 不发 UEV，此后每次到达顶峰 CNT=ARR（PWM1 下三路高边全关、低边共导）才发 UEV+TRGO2。
+        r.cnt().write(|w| w.set_cnt(1));
+        r.cr1().modify(|w| w.set_dir(Dir::DOWN));
         // 20 kHz 电流环由 TIM1 更新事件驱动；清掉 UG 产生的 pending。
         r.sr().modify(|w| w.set_uif(false));
         r.dier().modify(|w| w.set_uie(true));
@@ -228,6 +251,9 @@ impl Pwm {
         if self.n_fault.is_low() {
             return Err(PwmFault::NfaultLow);
         }
+        if r.sr().read().bif() {
+            return Err(PwmFault::BreakLatched);
+        }
 
         // 先在输出关闭时写入 50 % 零矢量，再开通道与 MOE。
         self.set_duty(Duty::zero_modulation());
@@ -259,6 +285,18 @@ impl Pwm {
             }
         });
         self.n_sleep.set_low();
+    }
+
+    /// 运行期检测 `nFAULT` 是否拉低（供 20 kHz ISR 零延迟监控）。
+    #[inline]
+    pub fn nfault_low(&self) -> bool {
+        self.n_fault.is_low()
+    }
+
+    /// 运行期检测 `TIM1_SR.BIF` 硬件 Break 标志是否置位。
+    #[inline]
+    pub fn break_tripped(&self) -> bool {
+        TIM1_REGS.sr().read().bif()
     }
 
     /// 当前寄存器回读。
