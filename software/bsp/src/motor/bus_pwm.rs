@@ -179,9 +179,9 @@ impl Pwm {
             w.set_ossr(Ossr::IDLELEVEL);
         });
         r.egr().write(|w| w.set_ug(true));
-        // 20 kHz 电流环由 TIM1 更新事件驱动；清掉 UG 产生的 pending。
-        r.sr().modify(|w| w.set_uif(false));
-        r.dier().modify(|w| w.set_uie(true));
+        // 保持 CEN=1 让 TIM1_TRGO2 继续驱动上电 32 拍 ADC 零位标定；更新中断延迟到
+        // `enable_update_irq`，避免 init 期间 ISR 抢占。UIF 用 rc_w0 直写清除。
+        r.sr().write(|w| w.0 = !1);
         r.cr1().modify(|w| w.set_cen(true));
 
         Self {
@@ -195,6 +195,16 @@ impl Pwm {
             n_sleep,
             n_fault,
         }
+    }
+
+    /// 使能 TIM1 更新中断。
+    ///
+    /// 先以 `rc_w0` 直写清 `UIF`（绝不读改写，避免把硬件 Break 的 `BIF` 一并清掉），
+    /// 再置 `DIER.UIE`。组合根应在所有上电标定完成后把它作为最后一个硬件步骤调用。
+    pub fn enable_update_irq(&mut self) {
+        let r = TIM1_REGS;
+        r.sr().write(|w| w.0 = !1);
+        r.dier().modify(|w| w.set_uie(true));
     }
 
     /// 设置三相输出；`Duty::Coast` 等价于六路全低。

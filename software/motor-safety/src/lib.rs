@@ -30,7 +30,8 @@
 pub mod motor;
 
 pub use crate::motor::service_safety::{
-    CalibrationBank, PromotionPermit, PwmGateToken, RawSafetyInput, SafetyConfig, SafetySupervisor,
+    CalibrationBank, PromotionPermit, PwmGateToken, RawSafetyInput, SafetyConfig, SafetyInterlock,
+    SafetySupervisor,
 };
 
 #[cfg(test)]

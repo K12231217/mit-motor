@@ -2,21 +2,67 @@
 //!
 //! 每帧严格对应 [`RawTraceFrame`]（12 字节 = 3 个 `AtomicU32`）：
 //! 1024 × 12 B = 12,288 B，放在 `memory.x` 的独立 16 KiB `SRAM2` `.uninit.blackbox` 段。
-//! 复位后 `cortex-m-rt` 不清零该段；上电通过 `MAGIC` 校验识别上次复位前残留的故障现场。
-//! 全程零 `unsafe`、零 `static mut`，20 kHz ISR 单写者无锁写入。
+//! 复位后 `cortex-m-rt` 不清零该段；上电按 `RCC_CSR` 复位原因与 `MAGIC`/CRC 校验识别
+//! 上次复位前残留的故障现场。全程零 `unsafe`、零 `static mut`，20 kHz ISR 单写者无锁写入。
 
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use contracts::motor::protocol_safety::RawTraceFrame;
+use contracts::motor::protocol_safety::{RawTraceFrame, TripReason};
 
 /// 环形槽数（2 的幂）：1024 × 12 B = 12 KiB。
 pub const BLACKBOX_FRAMES: usize = 1024;
 const BLACKBOX_MASK: usize = BLACKBOX_FRAMES - 1;
 const BLACKBOX_MAGIC: u32 = 0xB1AC_B0C2;
 
+const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
+const FNV_PRIME: u32 = 0x0100_0193;
+
 const _: () = assert!(BLACKBOX_FRAMES.is_power_of_two());
 const _: () = assert!(size_of::<RawTraceFrame>() == 12);
+
+/// 复位原因分类；由 `RCC_CSR` 原始标志位按严格优先级归约。
+///
+/// `raw = (csr >> 24) as u8` 的位布局：
+/// bit0 保留、bit1 `OBLRSTF`、bit2 `PINRSTF`、bit3 `BORRSTF`、
+/// bit4 `SFTRSTF`、bit5 `IWDGRSTF`、bit6 `WWDGRSTF`、bit7 `LPWRRSTF`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResetCause {
+    /// 欠压/低功耗复位：`SRAM2` 内容不可信，无条件丢弃故障现场。
+    BrownOut = 0,
+    /// 看门狗、软件或选项字节装载复位。
+    FaultOrSoftware = 1,
+    /// 仅复位引脚。
+    PinReset = 2,
+    /// 无法归类。
+    Unknown = 3,
+}
+
+impl ResetCause {
+    const OBLRSTF: u8 = 1 << 1;
+    const PINRSTF: u8 = 1 << 2;
+    const BORRSTF: u8 = 1 << 3;
+    const SFTRSTF: u8 = 1 << 4;
+    const IWDGRSTF: u8 = 1 << 5;
+    const WWDGRSTF: u8 = 1 << 6;
+    const LPWRRSTF: u8 = 1 << 7;
+
+    /// 严格优先级分类：欠压 → 看门狗/软件/选项字节 → 引脚 → 未知。
+    ///
+    /// `PINRSTF` 永远不会掩盖 `BORRSTF` 或看门狗标志。
+    pub const fn from_flags(flags: u8) -> Self {
+        if flags & (Self::BORRSTF | Self::LPWRRSTF) != 0 {
+            Self::BrownOut
+        } else if flags & (Self::IWDGRSTF | Self::WWDGRSTF | Self::SFTRSTF | Self::OBLRSTF) != 0 {
+            Self::FaultOrSoftware
+        } else if flags & Self::PINRSTF != 0 {
+            Self::PinReset
+        } else {
+            Self::Unknown
+        }
+    }
+}
 
 /// 12 B 原子帧槽（与 `RawTraceFrame` 逐位一致）。
 struct RawSlot {
@@ -53,6 +99,10 @@ pub struct BlackboxSummary {
     pub total: u32,
     /// 是否已因故障冻结。
     pub frozen: bool,
+    /// 魔数存在但头部/负载 CRC 校验失败。
+    pub corrupted: bool,
+    /// 冻结时的跳闸原因编号（`TripReason` 的 `repr(u8)`）。
+    pub fault_reason: u32,
 }
 
 /// 放在 `SRAM2` `.uninit.blackbox` 的单写者环形黑匣子。
@@ -61,6 +111,9 @@ pub struct Blackbox {
     head: AtomicU32,
     total: AtomicU32,
     frozen: AtomicU32,
+    fault_reason: AtomicU32,
+    header_crc: AtomicU32,
+    payload_crc: AtomicU32,
     slots: [RawSlot; BLACKBOX_FRAMES],
 }
 
@@ -71,22 +124,77 @@ impl Blackbox {
             head: AtomicU32::new(0),
             total: AtomicU32::new(0),
             frozen: AtomicU32::new(0),
+            fault_reason: AtomicU32::new(0),
+            header_crc: AtomicU32::new(0),
+            payload_crc: AtomicU32::new(0),
             slots: [const { RawSlot::zero() }; BLACKBOX_FRAMES],
         }
     }
 
-    /// 上电检查魔数并复位计数（保留上次故障摘要供启动日志打印）。
-    pub fn init_or_recover(&self) -> BlackboxSummary {
-        let prev = BlackboxSummary {
-            recovered: self.magic.load(Ordering::Acquire) == BLACKBOX_MAGIC,
-            total: self.total.load(Ordering::Relaxed),
-            frozen: self.frozen.load(Ordering::Relaxed) != 0,
-        };
-        self.head.store(0, Ordering::Relaxed);
-        self.total.store(0, Ordering::Relaxed);
-        self.frozen.store(0, Ordering::Relaxed);
+    /// 上电按复位原因与 CRC 恢复故障现场。
+    ///
+    /// - 欠压/低功耗复位：无条件丢弃，`recovered = false`；
+    /// - 魔数不符：清空并重新武装；
+    /// - 已冻结且头部/负载 CRC 均通过：保留 `frozen = 1` 与全部现场；
+    /// - 已冻结但 CRC 失败：清空并标记 `corrupted = true`；
+    /// - 未冻结的正常热复位：清空计数并重新武装。
+    pub fn init_or_recover(&self, reset_cause: ResetCause) -> BlackboxSummary {
+        if reset_cause == ResetCause::BrownOut {
+            self.wipe();
+            return BlackboxSummary {
+                recovered: false,
+                total: 0,
+                frozen: false,
+                corrupted: false,
+                fault_reason: 0,
+            };
+        }
+
+        if self.magic.load(Ordering::Acquire) != BLACKBOX_MAGIC {
+            self.wipe();
+            return BlackboxSummary {
+                recovered: false,
+                total: 0,
+                frozen: false,
+                corrupted: false,
+                fault_reason: 0,
+            };
+        }
+
+        let total = self.total.load(Ordering::Relaxed);
+        let frozen = self.frozen.load(Ordering::Acquire) != 0;
+        let fault_reason = self.fault_reason.load(Ordering::Relaxed);
+
+        if frozen {
+            if !self.verify() {
+                self.wipe();
+                return BlackboxSummary {
+                    recovered: false,
+                    total: 0,
+                    frozen: false,
+                    corrupted: true,
+                    fault_reason: 0,
+                };
+            }
+            return BlackboxSummary {
+                recovered: true,
+                total,
+                frozen: true,
+                corrupted: false,
+                fault_reason,
+            };
+        }
+
+        // 正常热复位：没有故障证据需要保护，清空计数并重新武装。
+        self.reset_counters();
         self.magic.store(BLACKBOX_MAGIC, Ordering::Release);
-        prev
+        BlackboxSummary {
+            recovered: true,
+            total: 0,
+            frozen: false,
+            corrupted: false,
+            fault_reason: 0,
+        }
     }
 
     /// 20 kHz ISR 单写者写入一帧 12 B `RawTraceFrame`；冻结后只读不覆盖。
@@ -103,8 +211,17 @@ impl Blackbox {
         self.head.store(head.wrapping_add(1), Ordering::Release);
         self.total.fetch_add(1, Ordering::Relaxed);
         if freeze_now {
-            self.frozen.store(1, Ordering::Release);
+            self.seal();
         }
+    }
+
+    /// 故障路径冻结：记录原因、计算完整头部/负载 CRC，最后 `Release` 置 `frozen`。
+    ///
+    /// 由 `#[panic_handler]` 与 `HardFault` 在关中断后调用。
+    pub fn freeze_from_fault(&self, reason: TripReason) {
+        self.fault_reason
+            .store(u32::from(reason as u8), Ordering::Relaxed);
+        self.seal();
     }
 
     /// 当前运行期摘要（供低优先级 `monitor` 只读）。
@@ -113,10 +230,78 @@ impl Blackbox {
             recovered: self.magic.load(Ordering::Acquire) == BLACKBOX_MAGIC,
             total: self.total.load(Ordering::Relaxed),
             frozen: self.frozen.load(Ordering::Acquire) != 0,
+            corrupted: false,
+            fault_reason: self.fault_reason.load(Ordering::Relaxed),
         }
+    }
+
+    fn seal(&self) {
+        let payload = self.compute_payload_crc();
+        let header = self.compute_header_crc();
+        self.payload_crc.store(payload, Ordering::Relaxed);
+        self.header_crc.store(header, Ordering::Relaxed);
+        self.frozen.store(1, Ordering::Release);
+    }
+
+    fn verify(&self) -> bool {
+        self.header_crc.load(Ordering::Relaxed) == self.compute_header_crc()
+            && self.payload_crc.load(Ordering::Relaxed) == self.compute_payload_crc()
+    }
+
+    fn compute_header_crc(&self) -> u32 {
+        let mut hash = FNV_OFFSET_BASIS;
+        hash = fnv1a_word(hash, self.magic.load(Ordering::Relaxed));
+        hash = fnv1a_word(hash, self.head.load(Ordering::Relaxed));
+        hash = fnv1a_word(hash, self.total.load(Ordering::Relaxed));
+        hash = fnv1a_word(hash, self.fault_reason.load(Ordering::Relaxed));
+        hash
+    }
+
+    /// 冷路径：只扫描已写入槽位，`#[inline(never)]` 避免撑大 `TIM1_UP_TIM16` 栈帧。
+    #[cold]
+    #[inline(never)]
+    fn compute_payload_crc(&self) -> u32 {
+        let total = self.total.load(Ordering::Relaxed) as usize;
+        let written = if total > BLACKBOX_FRAMES {
+            BLACKBOX_FRAMES
+        } else {
+            total
+        };
+        let mut hash = FNV_OFFSET_BASIS;
+        for slot in self.slots.iter().take(written) {
+            hash = fnv1a_word(hash, slot.w0.load(Ordering::Relaxed));
+            hash = fnv1a_word(hash, slot.w1.load(Ordering::Relaxed));
+            hash = fnv1a_word(hash, slot.w2.load(Ordering::Relaxed));
+        }
+        hash
+    }
+
+    fn reset_counters(&self) {
+        self.head.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.frozen.store(0, Ordering::Relaxed);
+        self.fault_reason.store(0, Ordering::Relaxed);
+        self.header_crc.store(0, Ordering::Relaxed);
+        self.payload_crc.store(0, Ordering::Relaxed);
+    }
+
+    fn wipe(&self) {
+        self.reset_counters();
+        self.magic.store(BLACKBOX_MAGIC, Ordering::Release);
     }
 }
 
-/// 唯一黑匣子实例：链接在 `SRAM2` `.uninit.blackbox`（12 KiB + 16 B 头）。
+const fn fnv1a_word(mut hash: u32, word: u32) -> u32 {
+    let mut i = 0u32;
+    while i < 4 {
+        let byte = (word >> (i * 8)) & 0xFF;
+        hash ^= byte;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+/// 唯一黑匣子实例：链接在 `SRAM2` `.uninit.blackbox`（12 KiB + 28 B 头）。
 #[link_section = ".uninit.blackbox"]
 pub static BLACKBOX: Blackbox = Blackbox::new();

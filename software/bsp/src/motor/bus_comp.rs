@@ -3,7 +3,7 @@
 //! 物理事实（`Netlist_Schematic14_1_2026-11-27.tel` + RM0440 Rev 9）：
 //! - `VBUS_ADC` 接 `PB11`，直接是 `COMP6_INP`（`INPSEL = 0`）；前端 RC `7.56 kΩ × 100 nF`
 //!   (`τ ≈ 0.756 ms`)，硬件 COMP6 的核心价值是**不依赖 CPU/ISR 存活的异步硬件关桥**。
-//! - 参考端钉死在片内 `DAC4_CH2`（`INMSEL = 0b101`），避开 `DAC1` 遥测通道与低阈值 `VREFINT`。
+//! - 参考端钉死在片内 `DAC4_CH2`（`INMSEL = 0b100`），避开 `DAC1` 遥测通道与低阈值 `VREFINT`。
 //! - `SYSCFG_CFGR2` 写入 `CLL | SPL | PVDL | ECCL`，使 CPU Lockup / SRAM 校验 / PVD / Flash ECC
 //!   硬件直连 TIM1 Break；`BDTR.AOE = 0` 保证绝不自动恢复出力。
 //! - `stm32-metapac 15.0.0` 缺少 `COMP6`、`DAC4` 与 `TIM1_AF1` 的类型化寄存器封装，
@@ -84,7 +84,7 @@ pub fn init_ovp(ovp_code_12bit: u16) -> CompOvpState {
     // 等 DAC4 内部输出建立（>10 µs @ 170 MHz）。
     cortex_m::asm::delay(2_000);
 
-    // SAFETY: RM0440 §23.6.1 COMP6_CSR 位于 0x4001_0214；INPSEL=0 (PB11), INMSEL=101 (DAC4_CH2)。
+    // SAFETY: RM0440 §23.6.1 COMP6_CSR 位于 0x4001_0214；INPSEL=0 (PB11), INMSEL=100 (DAC4_CH2)。
     unsafe {
         write_volatile(
             COMP6_CSR_ADDR as *mut u32,

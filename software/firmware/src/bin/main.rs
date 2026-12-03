@@ -30,16 +30,16 @@ use bsp::motor::service_trace::{Trace, TracePins};
 use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
 use contracts::motor::config_hw;
 use contracts::motor::protocol_safety::{
-    RawTraceFrame, TripReason, FLAG_RAIL_CLIP, FLAG_TRIPPED, FLAG_WINDOW_A, FLAG_WINDOW_B,
-    FLAG_WINDOW_C,
+    RawTraceFrame, SafetyState, TripReason, FLAG_RAIL_CLIP, FLAG_TRIPPED, FLAG_WINDOW_A,
+    FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 use contracts::motor::protocol_types::{DqTarget, Duty};
 use cortex_m_rt::{exception, ExceptionFrame};
 use defmt_rtt as _;
-use embassy_stm32::pac::TIM1 as TIM1_REGS;
+use embassy_stm32::pac::{RCC, TIM1 as TIM1_REGS};
 use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
 use foc_fast_core::motor::chain_sense::SenseParams;
-use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
+use motor_safety::{CalibrationBank, RawSafetyInput, SafetyInterlock, SafetySupervisor};
 use rtic::app;
 use rtic_monotonics::systick::prelude::*;
 
@@ -62,6 +62,10 @@ static LAST_VBUS_RAW: AtomicU32 = AtomicU32::new(0);
 static LAST_TIM1_CNT: AtomicU32 = AtomicU32::new(0);
 static SAFETY_TRIPS: AtomicU32 = AtomicU32::new(0);
 static PROMOTIONS: AtomicU32 = AtomicU32::new(0);
+
+/// 跨上下文权威跳闸联锁：`current` 与 `init` 跳闸时 `Release` 置位，
+/// `calib @2` 签发 `PromotionPermit` 前 `Acquire` 检查，消除双监督器 split-brain。
+static SAFETY_INTERLOCK: SafetyInterlock = SafetyInterlock::new();
 
 /// 双缓冲活动标定库（`motor-safety` 无锁原子实现）。
 static CALIB_BANK: CalibrationBank = CalibrationBank::new();
@@ -219,9 +223,27 @@ fn run_fast_step(fast: &mut FastLoop, code: [u16; 3], vbus_raw: u16) -> Duty {
     }
 }
 
+/// 跳闸并锁存唯一权威监督器，同时置位跨上下文联锁。
+///
+/// 仅在 `Armed → Tripped/Latched` 的真实跃迁上增加 `SAFETY_TRIPS`；后续每拍重复
+/// 调用只保持锁存，不会把 50 µs 周期累加成虚假计数。
+#[inline]
+fn latch_trip(safety: &mut SafetySupervisor, reason: TripReason) {
+    let was_armed = safety.state() == SafetyState::Armed;
+    let _ = safety.trip(reason);
+    let _ = safety.latch();
+    SAFETY_INTERLOCK.latch();
+    if was_armed {
+        SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // 先关中断：否则 TIM1_UP_TIM16 会继续唤醒 wfi 并覆盖 SRAM2 故障现场。
+    cortex_m::interrupt::disable();
     emergency_moe_off();
+    trace::BLACKBOX.freeze_from_fault(TripReason::CtrlInvalid);
     loop {
         cortex_m::asm::wfi();
     }
@@ -229,7 +251,9 @@ fn panic(_info: &PanicInfo) -> ! {
 
 #[exception]
 unsafe fn HardFault(_ef: &ExceptionFrame) -> ! {
+    cortex_m::interrupt::disable();
     emergency_moe_off();
+    trace::BLACKBOX.freeze_from_fault(TripReason::HardFault);
     loop {
         cortex_m::asm::wfi();
     }
@@ -250,6 +274,8 @@ mod app {
         active_gen: u32,
         max_cycles: u32,
         bridge_enabled: bool,
+        driver_awake: bool,
+        last_tick: u32,
     }
 
     #[shared]
@@ -259,7 +285,6 @@ mod app {
     struct Local {
         current: CurrentState,
         tls_gate: TlsGainGate,
-        promo_safety: SafetySupervisor,
         promo_gen: u32,
         _timebase: ServiceTimebase,
         _encoder: Encoder,
@@ -269,7 +294,14 @@ mod app {
     fn init(cx: init::Context) -> (Shared, Local) {
         // 0. 上电第一条指令立即硬关桥，消除任何冷启动浮空窗。
         emergency_moe_off();
-        let prev_bb = trace::BLACKBOX.init_or_recover();
+
+        // 复位原因必须在任何 RCC 写操作前一次性捕获并清除：欠压复位时 SRAM2 不可信。
+        let csr_raw = RCC.csr().read().0;
+        let reset_flags = (csr_raw >> 24) as u8;
+        RCC.csr().modify(|w| w.set_rmvf(true));
+        RCC.csr().modify(|w| w.set_rmvf(false));
+        let reset_cause = trace::ResetCause::from_flags(reset_flags);
+        let prev_bb = trace::BLACKBOX.init_or_recover(reset_cause);
 
         let p = embassy_stm32::init(service_clock::config());
         if !service_clock::verify() {
@@ -284,10 +316,14 @@ mod app {
         let dwt = Dwt::new(cx.core.DWT, cx.core.DCB, SYS_CLK_HZ);
         let timebase = ServiceTimebase::init(p.TIM5);
         defmt::info!(
-            "clock=ok (HSE 16M / PLL 170M) blackbox_prev recovered={} total={} frozen={}",
+            "clock=ok (HSE 16M / PLL 170M) rcc_csr=0x{=u32:x} reset_cause={=u8} blackbox_prev recovered={} total={} frozen={} corrupted={} fault_reason={=u32}",
+            csr_raw,
+            reset_cause as u8,
             prev_bb.recovered,
             prev_bb.total,
-            prev_bb.frozen
+            prev_bb.frozen,
+            prev_bb.corrupted,
+            prev_bb.fault_reason
         );
 
         // 1. 立即初始化 PWM（nSLEEP=0, MOE=0, AOE=0），在编码器与任何延时之前钉死安全电平。
@@ -444,16 +480,21 @@ mod app {
             }
         };
 
+        // 唯一权威监督器：上电自检失败与硬件 Break 都必须在这里锁存并联锁发布。
         let mut safety = SafetySupervisor::with_boot_offset(boot_offset);
         if !vbus_plausible {
-            let _ = safety.trip(TripReason::OverVoltage);
-            let _ = safety.latch();
+            latch_trip(&mut safety, TripReason::OverVoltage);
         }
-        let promo_safety = SafetySupervisor::with_boot_offset(boot_offset);
+        if comp.bif {
+            latch_trip(&mut safety, TripReason::Comp6Break);
+        }
 
         let _ = calib::spawn();
         let _ = monitor::spawn();
         defmt::info!("current=go (20 kHz TIM1_UP, Wave 2 S->F->validate_duty->CCR)");
+
+        // 最后一个硬件步骤：所有上电 ADC 零位标定完成后才打开 20 kHz 更新中断。
+        pwm.enable_update_irq();
 
         (
             Shared {},
@@ -468,9 +509,10 @@ mod app {
                     active_gen: 0,
                     max_cycles: 0,
                     bridge_enabled,
+                    driver_awake: wake_ok,
+                    last_tick: 0,
                 },
                 tls_gate: TlsGainGate::new(),
-                promo_safety,
                 promo_gen: 0,
                 _timebase: timebase,
                 _encoder: encoder,
@@ -481,7 +523,9 @@ mod app {
     /// 20 kHz 硬实时电流任务：严格按 `nFAULT/BIF → ADC → S → F → validate_duty → CCR` 执行。
     #[task(binds = TIM1_UP_TIM16, priority = 8, local = [current])]
     fn current(cx: current::Context) {
-        TIM1_REGS.sr().modify(|w| w.set_uif(false));
+        // rc_w0 直写只清 UIF；读改写会与硬件 COMP6 Break 置 BIF 竞争，可能把 BIF 的
+        // 1 读回后写 0，静默丢掉硬件过压证据。
+        TIM1_REGS.sr().write(|w| w.0 = !1);
         let current = cx.local.current;
         let start = current.dwt.now_cycles();
         current.trace.sync_loop_high();
@@ -492,15 +536,11 @@ mod app {
             current.pwm.coast();
             current.bridge_enabled = false;
             OVP_TRIPPED.store(1, Ordering::Relaxed);
-            let _ = current.safety.trip(TripReason::Comp6Break);
-            let _ = current.safety.latch();
-            SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
-        } else if current.bridge_enabled && current.pwm.nfault_low() {
+            latch_trip(&mut current.safety, TripReason::Comp6Break);
+        } else if current.driver_awake && current.pwm.nfault_low() {
             current.pwm.coast();
             current.bridge_enabled = false;
-            let _ = current.safety.trip(TripReason::NfaultPin);
-            let _ = current.safety.latch();
-            SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
+            latch_trip(&mut current.safety, TripReason::NfaultPin);
         }
 
         // 2. ADC 单 rank 注入采样；超时立即关桥并触发 S-Plane 锁存。
@@ -509,10 +549,20 @@ mod app {
                 ADC_ERRORS.fetch_add(1, Ordering::Relaxed);
                 current.pwm.coast();
                 current.bridge_enabled = false;
-                let _ = current.safety.trip(TripReason::AdcTimeout);
-                let _ = current.safety.latch();
+                latch_trip(&mut current.safety, TripReason::AdcTimeout);
+                let tick = current.last_tick.wrapping_add(1);
+                current.last_tick = tick;
+                trace::BLACKBOX.push(
+                    RawTraceFrame {
+                        tick,
+                        code: [0; 3],
+                        flags: FLAG_TRIPPED,
+                    },
+                    true,
+                );
             }
             Ok(sample) => {
+                current.last_tick = sample.raw.tick;
                 LAST_VBUS_RAW.store(u32::from(sample.vbus_raw), Ordering::Relaxed);
                 LAST_TIM1_CNT.store(u32::from(sample.tim1_cnt), Ordering::Relaxed);
 
@@ -521,11 +571,11 @@ mod app {
                     current.pwm.coast();
                     current.bridge_enabled = false;
                     OVP_TRIPPED.store(1, Ordering::Relaxed);
-                    let _ = current.safety.trip(TripReason::OverVoltage);
-                    let _ = current.safety.latch();
+                    latch_trip(&mut current.safety, TripReason::OverVoltage);
                 }
 
                 let all_valid = sample.valid_mask == VALID_MASK_ALL;
+                let was_armed = current.safety.state() == SafetyState::Armed;
                 let verdict = current.safety.evaluate_raw(RawSafetyInput {
                     code: sample.raw.code,
                     window_ok: !current.bridge_enabled || sample.window_ok,
@@ -537,10 +587,14 @@ mod app {
                 if tripped {
                     current.pwm.coast();
                     current.bridge_enabled = false;
-                    SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
+                    let _ = current.safety.latch();
+                    SAFETY_INTERLOCK.latch();
+                    if was_armed {
+                        SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
+                    }
                 } else {
-                    // 3. 同步双缓冲活动标定快照（仅当 generation 递增）。
-                    if let Some(cal) = CALIB_BANK.snapshot() {
+                    // 3. 同步双缓冲活动标定快照（仅当 generation 递增，快路径 1 次 Acquire）。
+                    if let Some(cal) = CALIB_BANK.snapshot_if_newer(current.active_gen) {
                         if cal.generation != current.active_gen {
                             current.fast.set_calibration(&cal);
                             current.active_gen = cal.generation;
@@ -554,6 +608,7 @@ mod app {
                         Duty::Coast
                     };
 
+                    let duty_was_armed = current.safety.state() == SafetyState::Armed;
                     if current.safety.validate_duty(duty).is_ok() {
                         if current.bridge_enabled {
                             current.pwm.set_duty(duty);
@@ -562,7 +617,11 @@ mod app {
                         current.pwm.coast();
                         current.bridge_enabled = false;
                         tripped = true;
-                        SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
+                        let _ = current.safety.latch();
+                        SAFETY_INTERLOCK.latch();
+                        if duty_was_armed {
+                            SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
 
@@ -589,11 +648,10 @@ mod app {
         }
     }
 
-    /// 低优先级标定任务：`TlsGainGate` 唯一写者，经 `SafetySupervisor::authorize_promotion` 发布到 `CALIB_BANK`。
-    #[task(priority = 2, local = [tls_gate, promo_safety, promo_gen])]
+    /// 低优先级标定任务：`TlsGainGate` 唯一写者，经权威联锁签发许可后发布到 `CALIB_BANK`。
+    #[task(priority = 2, local = [tls_gate, promo_gen])]
     async fn calib(cx: calib::Context) {
         let gate = cx.local.tls_gate;
-        let safety = cx.local.promo_safety;
         let generation = cx.local.promo_gen;
         loop {
             while let Some(input) = CALIB_QUEUE.pop() {
@@ -603,7 +661,7 @@ mod app {
                     if let Some(candidate) = gate.candidate() {
                         let next_gen = generation.wrapping_add(1);
                         let active = candidate.into_active(next_gen);
-                        if let Some(permit) = safety.authorize_promotion(&active) {
+                        if let Some(permit) = SAFETY_INTERLOCK.authorize_promotion(&active) {
                             if CALIB_BANK.publish(active, permit) {
                                 *generation = next_gen;
                                 PROMOTIONS.fetch_add(1, Ordering::Relaxed);

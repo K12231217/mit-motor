@@ -5,7 +5,7 @@
 //! [`PromotionPermit`] 后调用 [`CalibrationBank::publish`]；`foc-fast-core` 只消费
 //! [`ActiveCalibration`] 快照值。三个纯 crate 之间没有依赖边。
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use contracts::motor::config_hw;
 use contracts::motor::protocol_safety::{
@@ -130,6 +130,7 @@ pub struct CalibrationBank {
     bank0: [AtomicU32; BANK_WORDS],
     bank1: [AtomicU32; BANK_WORDS],
     active: AtomicU8,
+    published_gen: AtomicU32,
 }
 
 impl CalibrationBank {
@@ -139,13 +140,15 @@ impl CalibrationBank {
             bank0: empty_bank(),
             bank1: empty_bank(),
             active: AtomicU8::new(0),
+            published_gen: AtomicU32::new(0),
         }
     }
 
     /// 发布一条标定快照。
     ///
     /// 先校验 CRC（拒绝被篡改或构造错误的快照），再以 `Relaxed` 写非活动 bank，
-    /// 最后以 `Release` 切换 `active`。返回 `false` 表示 CRC 不通过，库保持不变。
+    /// 以 `Release` 切换 `active`，最后以 `Release` 发布 generation。返回 `false`
+    /// 表示 CRC 不通过，库保持不变。
     pub fn publish(&self, cal: ActiveCalibration, _permit: PromotionPermit) -> bool {
         if !cal.is_valid() {
             return false;
@@ -159,7 +162,21 @@ impl CalibrationBank {
         };
         write_bank(bank, cal.to_words());
         self.active.store(target, Ordering::Release);
+        self.published_gen.store(cal.generation, Ordering::Release);
         true
+    }
+
+    /// 快路径：仅当已发布 generation 与 `known_gen` 不同且非零时读取完整快照。
+    ///
+    /// 20 kHz 电流环每拍调用；命中 fast return 时只做一次 `Acquire` 读，
+    /// 避免无谓的 32 B 双缓冲复制与 CRC 重算。
+    #[inline]
+    pub fn snapshot_if_newer(&self, known_gen: u32) -> Option<ActiveCalibration> {
+        let generation = self.published_gen.load(Ordering::Acquire);
+        if generation == 0 || generation == known_gen {
+            return None;
+        }
+        self.snapshot()
     }
 
     /// 读当前活动快照；CRC 校验失败或从未发布时返回 `None`。
@@ -202,6 +219,78 @@ fn write_bank(bank: &[AtomicU32; BANK_WORDS], words: [u32; BANK_WORDS]) {
     for (slot, word) in bank.iter().zip(words) {
         slot.store(word, Ordering::Relaxed);
     }
+}
+
+/// 跨上下文权威发布联锁。
+///
+/// 20 kHz `current` 任务持有唯一 `SafetySupervisor`；低优先级 `calib` 任务无法直接
+/// 观测它的锁存状态。任一上下文跳闸时调用 [`SafetyInterlock::latch`]（`Release`），
+/// `calib` 在签发 [`PromotionPermit`] 前用 `Acquire` 读取，因此单实例监督器一旦
+/// 跳闸，标定发布永久拒绝，直到显式 [`SafetyInterlock::rearm`]。
+pub struct SafetyInterlock {
+    tripped: AtomicBool,
+}
+
+impl SafetyInterlock {
+    /// 未跳闸的联锁。
+    pub const fn new() -> Self {
+        Self {
+            tripped: AtomicBool::new(false),
+        }
+    }
+
+    /// 记录一次跳闸；`Release` 保证此前对共享状态的写入先于本标记可见。
+    pub fn latch(&self) {
+        self.tripped.store(true, Ordering::Release);
+    }
+
+    /// 联锁是否已置位。
+    pub fn is_latched(&self) -> bool {
+        self.tripped.load(Ordering::Acquire)
+    }
+
+    /// 显式复位联锁；只能与监督器 `rearm` 同步调用。
+    pub fn rearm(&self) {
+        self.tripped.store(false, Ordering::Release);
+    }
+
+    /// 签发标定发布许可：联锁未置位且快照通过 CRC、物理包络与对称归一化。
+    pub fn authorize_promotion(&self, cal: &ActiveCalibration) -> Option<PromotionPermit> {
+        if self.is_latched() {
+            return None;
+        }
+        calibration_permit(cal)
+    }
+}
+
+impl Default for SafetyInterlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// CRC 与物理包络校验；`Armed` 判据由调用方负责。
+fn calibration_permit(cal: &ActiveCalibration) -> Option<PromotionPermit> {
+    if !cal.is_valid() {
+        return None;
+    }
+    let [gain_a, gain_b, gain_c] = cal.gain;
+    if !(0.92..=1.08).contains(&gain_a)
+        || !(0.92..=1.08).contains(&gain_b)
+        || !(0.92..=1.08).contains(&gain_c)
+    {
+        return None;
+    }
+    let gain_sum = gain_a + gain_b + gain_c - 3.0;
+    if !(-0.01..=0.01).contains(&gain_sum) {
+        return None;
+    }
+    for offset in cal.offset_lsb {
+        if !(1_024.0..=3_072.0).contains(&offset) {
+            return None;
+        }
+    }
+    Some(PromotionPermit { _seal: () })
 }
 
 /// 安全监督：显式锁存的 `Armed → Tripped → Latched` 状态机与原始判据。
@@ -313,7 +402,8 @@ impl SafetySupervisor {
             let duty_c = (c.get().to_ratio() + 1.0) * 0.5;
             let valid = |value: f32| (0.0..=config_hw::D_MAX).contains(&value);
             if !valid(duty_a) || !valid(duty_b) || !valid(duty_c) {
-                return Err(self.trip(TripReason::CtrlInvalid));
+                let _ = self.trip(TripReason::CtrlInvalid);
+                return Err(self.latch());
             }
         }
         Ok(PwmGateToken { _seal: () })
@@ -324,26 +414,10 @@ impl SafetySupervisor {
     /// 物理包络：`gain ∈ [0.92, 1.08]`，`|Σ gain - 3| ≤ 0.01`，
     /// `offset_lsb ∈ [1024, 3072]`。范围判据同时拒绝 `NaN`（比较全假）与 `±Inf`。
     pub fn authorize_promotion(&mut self, cal: &ActiveCalibration) -> Option<PromotionPermit> {
-        if self.state != SafetyState::Armed || !cal.is_valid() {
+        if self.state != SafetyState::Armed {
             return None;
         }
-        let [gain_a, gain_b, gain_c] = cal.gain;
-        if !(0.92..=1.08).contains(&gain_a)
-            || !(0.92..=1.08).contains(&gain_b)
-            || !(0.92..=1.08).contains(&gain_c)
-        {
-            return None;
-        }
-        let gain_sum = gain_a + gain_b + gain_c - 3.0;
-        if !(-0.01..=0.01).contains(&gain_sum) {
-            return None;
-        }
-        for offset in cal.offset_lsb {
-            if !(1_024.0..=3_072.0).contains(&offset) {
-                return None;
-            }
-        }
-        Some(PromotionPermit { _seal: () })
+        calibration_permit(cal)
     }
 
     /// 用一拍原始 ADC 码评估安全判据；任一判据触发即跳闸并返回结论。
@@ -422,7 +496,10 @@ impl Default for SafetySupervisor {
 
 #[cfg(test)]
 mod tests {
-    use super::{CalibrationBank, PromotionPermit, PwmGateToken, RawSafetyInput, SafetySupervisor};
+    use super::{
+        write_bank, CalibrationBank, PromotionPermit, PwmGateToken, RawSafetyInput,
+        SafetyInterlock, SafetySupervisor,
+    };
     use contracts::motor::config_hw;
     use contracts::motor::protocol_safety::{ActiveCalibration, SafetyState, TripReason};
     use contracts::Duty;
@@ -476,6 +553,65 @@ mod tests {
             assert!(!bank.publish(tampered, permit));
         }
         assert_eq!(bank.snapshot(), Some(cal));
+    }
+
+    #[test]
+    fn snapshot_if_newer_skips_empty_and_known_generations() {
+        let bank = CalibrationBank::new();
+        assert!(bank.snapshot_if_newer(0).is_none());
+
+        let mut supervisor = SafetySupervisor::new();
+        let cal = sample(3);
+        if let Some(permit) = supervisor.authorize_promotion(&cal) {
+            assert!(bank.publish(cal, permit));
+        } else {
+            panic!("valid calibration was refused");
+        }
+
+        assert_eq!(bank.snapshot_if_newer(0), Some(cal));
+        assert!(bank.snapshot_if_newer(3).is_none());
+    }
+
+    #[test]
+    fn snapshot_if_newer_rejects_a_tampered_payload() {
+        let bank = CalibrationBank::new();
+        let mut supervisor = SafetySupervisor::new();
+        let cal = sample(4);
+        if let Some(permit) = supervisor.authorize_promotion(&cal) {
+            assert!(bank.publish(cal, permit));
+        } else {
+            panic!("valid calibration was refused");
+        }
+
+        // 新库第一次发布写入 bank1；篡改 generation 字破坏 CRC。
+        let [generation, gain_a, gain_b, gain_c, off_a, off_b, off_c, crc] = cal.to_words();
+        let tampered = [
+            generation.wrapping_add(1),
+            gain_a,
+            gain_b,
+            gain_c,
+            off_a,
+            off_b,
+            off_c,
+            crc,
+        ];
+        write_bank(&bank.bank1, tampered);
+        assert!(bank.snapshot_if_newer(0).is_none());
+    }
+
+    #[test]
+    fn interlock_blocks_promotion_after_a_trip() {
+        let interlock = SafetyInterlock::new();
+        let cal = sample(2);
+        assert!(interlock.authorize_promotion(&cal).is_some());
+
+        interlock.latch();
+        assert!(interlock.is_latched());
+        assert!(interlock.authorize_promotion(&cal).is_none());
+
+        interlock.rearm();
+        assert!(!interlock.is_latched());
+        assert!(interlock.authorize_promotion(&cal).is_some());
     }
 
     #[test]
