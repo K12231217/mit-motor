@@ -46,5 +46,7 @@ pub use crate::motor::service_encoder::{
     angle_rad, jump_limit_lsb, parse, AngleOutcome, EncoderMonitor, EncoderParams, Fault, Frame,
     FrameError, Health,
 };
-pub use crate::motor::service_gate::{GainGate, GateParams, GateReport};
+pub use crate::motor::service_gate::{
+    GainGate, GateParams, GateReport, TlsGainGate, TlsGateStatus, TlsSampleInput,
+};
 pub use contracts::Trust;

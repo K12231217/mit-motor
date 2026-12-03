@@ -261,6 +261,81 @@ pub const DO_LSB_HALF_WIDTH: f32 = 0.5;
 /// 预测界会系统性偏乐观。有效性由 `gate` 的 `do2` 测试守住（`do2 > 0` ⇒ `pred` 更大）。
 pub const DO2_LSB2: f32 = (2.0 * DO_LSB_HALF_WIDTH) * (2.0 * DO_LSB_HALF_WIDTH) / 12.0;
 
+/// TLS 标定窗样本数 `N`：`256` 拍 = 12.8 ms @ 20 kHz。
+///
+/// 选择依据：`i64` 中心化散度的整数项与协方差量级在 256 点上仍能安全分离，
+/// 同时窗口覆盖若干电周期，保证三相激励的协方差秩为 2。
+pub const TLS_WINDOW_SAMPLES: u32 = 256;
+
+/// TLS 采样准入下轨：原始码低于它判贴轨，窗口作废。
+pub const TLS_RAIL_LOW_CODE: u16 = 64;
+
+/// TLS 采样准入上轨：原始码高于它判贴轨，窗口作废。
+pub const TLS_RAIL_HIGH_CODE: u16 = 4_032;
+
+/// TLS 采样准入的单拍最大码跳变，单位 LSB。
+///
+/// 这是"瞬移"判据而不是斜率限幅：越过它意味着丢帧、换相或通道接错，
+/// 不是正常工作电流的纹波。
+pub const TLS_MAX_STEP_CODE: u16 = 1_024;
+
+/// 二阶主子空间比下限 `lambda_2 / lambda_1`。
+pub const TLS_PE_RATIO_MIN: f32 = 0.03;
+
+/// 最大特征值下限 `lambda_1`，单位 A²。
+pub const TLS_PE_LAM1_MIN_A2: f32 = 0.04;
+
+/// 噪声底上限 `lambda_3 / lambda_1`；超过即冻结。
+pub const TLS_PE_LAM3_RATIO_MAX: f32 = 0.02;
+
+/// 相对增益物理箱下限。
+pub const TLS_GAIN_MIN: f32 = 0.92;
+
+/// 相对增益物理箱上限。
+pub const TLS_GAIN_MAX: f32 = 1.08;
+
+/// 已跟踪增益的最大变化率，单位 1/s。
+pub const TLS_MAX_RATE_PER_S: f32 = 0.01;
+
+/// 标定窗时长，单位 s：`N · ISR 周期`。
+pub const TLS_WINDOW_DT_S: f32 = (TLS_WINDOW_SAMPLES * budget::ISR_PERIOD_US) as f32 / 1_000_000.0;
+
+/// 每窗允许的增益变化步长：`TLS_MAX_RATE_PER_S · TLS_WINDOW_DT_S`。
+pub const TLS_RATE_STEP: f32 = TLS_MAX_RATE_PER_S * TLS_WINDOW_DT_S;
+
+/// 一致性检查的连续窗口数。
+pub const TLS_CONSISTENT_WINDOWS: u8 = 5;
+
+/// 一致窗口之间的最大逐相增益差。
+pub const TLS_CONSISTENT_DIFF_MAX: f32 = 0.004;
+
+/// holdout 残差 RMS 降幅下限；方差比取其平方。
+pub const TLS_HOLDOUT_REDUCTION_MIN: f32 = 3.0;
+
+/// 窗口级 KCL 残差占比上限 `rho`。
+pub const TLS_RHO_FAULT_MAX: f32 = 0.115;
+
+/// 单拍 KCL 残差上限，单位 A。
+pub const TLS_RESIDUAL_FAULT_A: f32 = 0.40;
+
+const _: () = assert!(TLS_WINDOW_SAMPLES > 0);
+const _: () = assert!(TLS_RAIL_LOW_CODE < TLS_RAIL_HIGH_CODE);
+const _: () = assert!(TLS_RAIL_HIGH_CODE < 4_095);
+const _: () = assert!(TLS_MAX_STEP_CODE > 0);
+const _: () = assert!(TLS_PE_RATIO_MIN > 0.0 && TLS_PE_RATIO_MIN < 1.0);
+const _: () = assert!(TLS_PE_LAM1_MIN_A2 > 0.0);
+const _: () = assert!(TLS_PE_LAM3_RATIO_MAX > 0.0);
+const _: () = assert!(TLS_PE_LAM3_RATIO_MAX < TLS_PE_RATIO_MIN);
+const _: () = assert!(TLS_GAIN_MIN > 0.0 && TLS_GAIN_MIN < 1.0);
+const _: () = assert!(TLS_GAIN_MAX > 1.0);
+const _: () = assert!(TLS_MAX_RATE_PER_S > 0.0);
+const _: () = assert!(TLS_RATE_STEP > 0.0);
+const _: () = assert!(TLS_CONSISTENT_WINDOWS >= 2);
+const _: () = assert!(TLS_CONSISTENT_DIFF_MAX > 0.0);
+const _: () = assert!(TLS_HOLDOUT_REDUCTION_MIN > 1.0);
+const _: () = assert!(TLS_RHO_FAULT_MAX > 0.0 && TLS_RHO_FAULT_MAX < 1.0);
+const _: () = assert!(TLS_RESIDUAL_FAULT_A > 0.0);
+
 // 策略参数自身不许自相矛盾（门限的取值范围，不含物理推导）。
 const _: () = assert!(R_MAX < 1.0);
 const _: () = assert!(D_MIN > 0.0);

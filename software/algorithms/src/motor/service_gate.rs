@@ -14,6 +14,8 @@ mod math;
 mod tests;
 pub mod tls;
 
+pub use self::tls::{TlsGainGate, TlsGateStatus, TlsSampleInput};
+
 use self::accum::{chi2_estimates, GainAccum, GroupWindow};
 use self::math::{do2_from_half_width, powi_f32};
 use crate::motor::config_policy as policy;
