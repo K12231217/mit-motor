@@ -13,6 +13,7 @@ use contracts::joint::protocol_wire::modulation_to_duty_norm;
 use contracts::motor::config_hw::{PWM_ARR, PWM_DEADTIME_NS};
 use contracts::{ClampedModulation, Duty};
 use embassy_stm32::gpio::{Input, Level, Output, OutputType, Pull, Speed};
+use embassy_stm32::pac::gpio::vals::Moder;
 use embassy_stm32::pac::timer::vals::{Cms, Dir, Ocm, Ossi, Ossr};
 use embassy_stm32::pac::{GPIOC, RCC, TIM1 as TIM1_REGS};
 use embassy_stm32::peripherals::{PA10, PA8, PA9, PB13, PB14, PB15, PC7, PC8, TIM1};
@@ -53,12 +54,20 @@ pub enum PwmFault {
 /// 故障/异常无锁硬关桥：立刻清 `MOE`、关六路 `CCER`、拉低 `PC7 (nSLEEP)`。
 ///
 /// 供 `#[panic_handler]`、`HardFault` 与上电最早安全电平初始化直接调用，不依赖任何句柄或锁。
+/// 冷启动或 `embassy_stm32::init()` 之前 `GPIOC`/`TIM1` 时钟未开、`PC7` 仍是 Hi-Z 时，
+/// 原实现的外设写入会被静默丢弃；这里先强制开时钟并把 `PC7` 钉成推挽输出低电平。
 pub fn emergency_moe_off() {
+    RCC.ahb2enr().modify(|w| w.set_gpiocen(true));
+    RCC.apb2enr().modify(|w| w.set_tim1en(true));
+    cortex_m::asm::dsb();
+
+    // PC7 (nSLEEP) 先设为输出，再写 BSRR reset bit (1 << (7 + 16)) 原子拉低。
+    GPIOC.moder().modify(|w| w.set_moder(7, Moder::OUTPUT));
+    GPIOC.bsrr().write(|w| w.set_br(7, true));
+
     let r = TIM1_REGS;
     r.bdtr().modify(|w| w.set_moe(false));
     r.ccer().write(|w| w.0 = 0);
-    // PC7 (nSLEEP) 写 BSRR reset bit (1 << (7 + 16))，硬件原子拉低。
-    GPIOC.bsrr().write(|w| w.set_br(7, true));
     cortex_m::asm::dsb();
 }
 

@@ -4,6 +4,9 @@
 //! 1024 × 12 B = 12,288 B，放在 `memory.x` 的独立 16 KiB `SRAM2` `.uninit.blackbox` 段。
 //! 复位后 `cortex-m-rt` 不清零该段；上电按 `RCC_CSR` 复位原因与 `MAGIC`/CRC 校验识别
 //! 上次复位前残留的故障现场。全程零 `unsafe`、零 `static mut`，20 kHz ISR 单写者无锁写入。
+//!
+//! 冻结分三态，20 kHz ISR 只做 O(1) 状态切换：`Recording → FreezePending`（ISR 内禁止后续
+//! 写入）→ `Sealed`（低优先级任务或故障处理器计算 12 KiB 负载 CRC 与头部 CRC）。
 
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -17,6 +20,16 @@ const BLACKBOX_MAGIC: u32 = 0xB1AC_B0C2;
 
 const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
 const FNV_PRIME: u32 = 0x0100_0193;
+
+/// `frozen` 三态：正常录波。
+const RECORDING: u32 = 0;
+/// 已请求冻结（ISR 内 O(1) 置位），等待后台任务封存 CRC。
+const FREEZE_PENDING: u32 = 1;
+/// 头部/负载 CRC 已计算并落盘，黑匣子现场可跨复位校验。
+const SEALED: u32 = 2;
+
+/// `HardFault`/`panic` 撞上 12 B 槽半写时置入 `fault_reason` 的最高位。
+const IN_FLIGHT_TEAR_BIT: u32 = 1 << 31;
 
 const _: () = assert!(BLACKBOX_FRAMES.is_power_of_two());
 const _: () = assert!(size_of::<RawTraceFrame>() == 12);
@@ -97,7 +110,7 @@ pub struct BlackboxSummary {
     pub recovered: bool,
     /// 累计写入帧数。
     pub total: u32,
-    /// 是否已因故障冻结。
+    /// 是否已因故障冻结（运行期为 `frozen != Recording`，恢复期仅 `Sealed` 证据为真）。
     pub frozen: bool,
     /// 魔数存在但头部/负载 CRC 校验失败。
     pub corrupted: bool,
@@ -111,6 +124,7 @@ pub struct Blackbox {
     head: AtomicU32,
     total: AtomicU32,
     frozen: AtomicU32,
+    in_flight: AtomicU32,
     fault_reason: AtomicU32,
     header_crc: AtomicU32,
     payload_crc: AtomicU32,
@@ -123,7 +137,8 @@ impl Blackbox {
             magic: AtomicU32::new(0),
             head: AtomicU32::new(0),
             total: AtomicU32::new(0),
-            frozen: AtomicU32::new(0),
+            frozen: AtomicU32::new(RECORDING),
+            in_flight: AtomicU32::new(0),
             fault_reason: AtomicU32::new(0),
             header_crc: AtomicU32::new(0),
             payload_crc: AtomicU32::new(0),
@@ -135,9 +150,10 @@ impl Blackbox {
     ///
     /// - 欠压/低功耗复位：无条件丢弃，`recovered = false`；
     /// - 魔数不符：清空并重新武装；
-    /// - 已冻结且头部/负载 CRC 均通过：保留 `frozen = 1` 与全部现场；
-    /// - 已冻结但 CRC 失败：清空并标记 `corrupted = true`；
-    /// - 未冻结的正常热复位：清空计数并重新武装。
+    /// - `Sealed` 且头部/负载 CRC 均通过：保留 `SEALED` 与全部现场；
+    /// - `Sealed` 但 CRC 失败：清空并标记 `corrupted = true`；
+    /// - `FreezePending`：复位早于后台封存 CRC，字节不可信，清空并标记 `corrupted = true`；
+    /// - `Recording` 的正常热复位：清空计数并重新武装。
     pub fn init_or_recover(&self, reset_cause: ResetCause) -> BlackboxSummary {
         if reset_cause == ResetCause::BrownOut {
             self.wipe();
@@ -161,48 +177,66 @@ impl Blackbox {
             };
         }
 
+        let state = self.frozen.load(Ordering::Acquire);
         let total = self.total.load(Ordering::Relaxed);
-        let frozen = self.frozen.load(Ordering::Acquire) != 0;
         let fault_reason = self.fault_reason.load(Ordering::Relaxed);
 
-        if frozen {
-            if !self.verify() {
+        match state {
+            SEALED => {
+                if !self.verify() {
+                    self.wipe();
+                    return BlackboxSummary {
+                        recovered: false,
+                        total: 0,
+                        frozen: false,
+                        corrupted: true,
+                        fault_reason: 0,
+                    };
+                }
+                BlackboxSummary {
+                    recovered: true,
+                    total,
+                    frozen: true,
+                    corrupted: false,
+                    fault_reason,
+                }
+            }
+            FREEZE_PENDING => {
+                // 复位发生在后台封存 CRC 之前：可能半写，按损坏现场丢弃。
                 self.wipe();
-                return BlackboxSummary {
+                BlackboxSummary {
                     recovered: false,
                     total: 0,
                     frozen: false,
                     corrupted: true,
                     fault_reason: 0,
-                };
+                }
             }
-            return BlackboxSummary {
-                recovered: true,
-                total,
-                frozen: true,
-                corrupted: false,
-                fault_reason,
-            };
-        }
-
-        // 正常热复位：没有故障证据需要保护，清空计数并重新武装。
-        self.reset_counters();
-        self.magic.store(BLACKBOX_MAGIC, Ordering::Release);
-        BlackboxSummary {
-            recovered: true,
-            total: 0,
-            frozen: false,
-            corrupted: false,
-            fault_reason: 0,
+            _ => {
+                // 正常热复位：没有故障证据需要保护，清空计数并重新武装。
+                self.reset_counters();
+                self.magic.store(BLACKBOX_MAGIC, Ordering::Release);
+                BlackboxSummary {
+                    recovered: true,
+                    total: 0,
+                    frozen: false,
+                    corrupted: false,
+                    fault_reason: 0,
+                }
+            }
         }
     }
 
     /// 20 kHz ISR 单写者写入一帧 12 B `RawTraceFrame`；冻结后只读不覆盖。
+    ///
+    /// `freeze_reason` 为 `Some` 时只做 O(1) 的 `fault_reason`/`FreezePending` 落位，
+    /// 12 KiB CRC 由 [`Self::seal_if_pending`] 在低优先级任务中完成。
     #[inline]
-    pub fn push(&self, frame: RawTraceFrame, freeze_now: bool) {
-        if self.frozen.load(Ordering::Relaxed) != 0 {
+    pub fn push(&self, frame: RawTraceFrame, freeze_reason: Option<TripReason>) {
+        if self.frozen.load(Ordering::Relaxed) != RECORDING {
             return;
         }
+        self.in_flight.store(1, Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
         let idx = (head as usize) & BLACKBOX_MASK;
         if let Some(slot) = self.slots.get(idx) {
@@ -210,17 +244,37 @@ impl Blackbox {
         }
         self.head.store(head.wrapping_add(1), Ordering::Release);
         self.total.fetch_add(1, Ordering::Relaxed);
-        if freeze_now {
-            self.seal();
+        self.in_flight.store(0, Ordering::Release);
+        if let Some(reason) = freeze_reason {
+            self.fault_reason
+                .store(u32::from(reason as u8), Ordering::Relaxed);
+            self.frozen.store(FREEZE_PENDING, Ordering::Release);
         }
     }
 
-    /// 故障路径冻结：记录原因、计算完整头部/负载 CRC，最后 `Release` 置 `frozen`。
+    /// 低优先级后台封存：`FreezePending` 时计算头部/负载 CRC 并进入 `Sealed`。
     ///
-    /// 由 `#[panic_handler]` 与 `HardFault` 在关中断后调用。
+    /// 幂等；由 `calib`/`monitor` 任务周期调用，返回本次是否完成封存。
+    pub fn seal_if_pending(&self) -> bool {
+        if self.frozen.load(Ordering::Acquire) != FREEZE_PENDING {
+            return false;
+        }
+        self.seal();
+        true
+    }
+
+    /// 故障路径冻结：记录原因（含撕裂位）、计算完整头部/负载 CRC，最后 `Release` 置 `Sealed`。
+    ///
+    /// 由 `#[panic_handler]` 与 `HardFault` 在关中断后调用；CPU 已停止，
+    /// 可以同步承担 12 KiB CRC 而不影响 20 kHz 控制环。
     pub fn freeze_from_fault(&self, reason: TripReason) {
-        self.fault_reason
-            .store(u32::from(reason as u8), Ordering::Relaxed);
+        let mut fault = u32::from(reason as u8);
+        if self.in_flight.load(Ordering::Relaxed) != 0 {
+            fault |= IN_FLIGHT_TEAR_BIT;
+        }
+        if self.frozen.load(Ordering::Relaxed) == RECORDING {
+            self.fault_reason.store(fault, Ordering::Relaxed);
+        }
         self.seal();
     }
 
@@ -240,7 +294,7 @@ impl Blackbox {
         let header = self.compute_header_crc();
         self.payload_crc.store(payload, Ordering::Relaxed);
         self.header_crc.store(header, Ordering::Relaxed);
-        self.frozen.store(1, Ordering::Release);
+        self.frozen.store(SEALED, Ordering::Release);
     }
 
     fn verify(&self) -> bool {
@@ -279,7 +333,8 @@ impl Blackbox {
     fn reset_counters(&self) {
         self.head.store(0, Ordering::Relaxed);
         self.total.store(0, Ordering::Relaxed);
-        self.frozen.store(0, Ordering::Relaxed);
+        self.frozen.store(RECORDING, Ordering::Relaxed);
+        self.in_flight.store(0, Ordering::Relaxed);
         self.fault_reason.store(0, Ordering::Relaxed);
         self.header_crc.store(0, Ordering::Relaxed);
         self.payload_crc.store(0, Ordering::Relaxed);

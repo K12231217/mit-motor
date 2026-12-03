@@ -174,7 +174,7 @@ fn push_trace_and_queue(
     code: [u16; 3],
     window_ok: bool,
     all_valid: bool,
-    tripped: bool,
+    freeze_reason: Option<TripReason>,
 ) {
     let [ca, cb, cc] = code;
     let rail_clip =
@@ -186,10 +186,10 @@ fn push_trace_and_queue(
     if rail_clip {
         flags |= FLAG_RAIL_CLIP;
     }
-    if tripped {
+    if freeze_reason.is_some() {
         flags |= FLAG_TRIPPED;
     }
-    trace::BLACKBOX.push(RawTraceFrame { tick, code, flags }, tripped);
+    trace::BLACKBOX.push(RawTraceFrame { tick, code, flags }, freeze_reason);
     CALIB_QUEUE.push(TlsSampleInput {
         code,
         window_all_three: window_ok && all_valid,
@@ -558,7 +558,7 @@ mod app {
                         code: [0; 3],
                         flags: FLAG_TRIPPED,
                     },
-                    true,
+                    Some(TripReason::AdcTimeout),
                 );
             }
             Ok(sample) => {
@@ -631,7 +631,11 @@ mod app {
                     sample.raw.code,
                     sample.window_ok,
                     all_valid,
-                    tripped,
+                    if tripped {
+                        current.safety.reason()
+                    } else {
+                        None
+                    },
                 );
             }
         }
@@ -654,6 +658,7 @@ mod app {
         let gate = cx.local.tls_gate;
         let generation = cx.local.promo_gen;
         loop {
+            trace::BLACKBOX.seal_if_pending();
             while let Some(input) = CALIB_QUEUE.pop() {
                 let status = gate.step(input);
                 CALIB_STEPS.fetch_add(1, Ordering::Relaxed);
@@ -661,11 +666,18 @@ mod app {
                     if let Some(candidate) = gate.candidate() {
                         let next_gen = generation.wrapping_add(1);
                         let active = candidate.into_active(next_gen);
-                        if let Some(permit) = SAFETY_INTERLOCK.authorize_promotion(&active) {
-                            if CALIB_BANK.publish(active, permit) {
-                                *generation = next_gen;
-                                PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+                        // 授权与发布之间必须原子：周期任务优先级 2 可被 20 kHz 的 current(@8)
+                        // 抢占，若期间跳闸锁存，授权结果已失效。临界区仅在 ~16 Hz 事件路径。
+                        let published = cortex_m::interrupt::free(|_| {
+                            if let Some(permit) = SAFETY_INTERLOCK.authorize_promotion(&active) {
+                                CALIB_BANK.publish(active, permit)
+                            } else {
+                                false
                             }
+                        });
+                        if published {
+                            *generation = next_gen;
+                            PROMOTIONS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -678,6 +690,7 @@ mod app {
     #[task(priority = 1)]
     async fn monitor(_cx: monitor::Context) {
         Mono::delay(1_000.millis()).await;
+        trace::BLACKBOX.seal_if_pending();
         let bb = trace::BLACKBOX.summary();
         let comp = bus_comp::state();
         defmt::info!(
