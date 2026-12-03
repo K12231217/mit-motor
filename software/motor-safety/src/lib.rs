@@ -9,8 +9,9 @@
 //!   在 `Armed` 状态返回，Wave 2 的 `bsp`/`firmware` 写 CCR 前必须持有它。
 //! - [`CalibrationBank`]：双缓冲 `[AtomicU32; 8] × 2` + `AtomicU8`，由
 //!   `#![forbid(unsafe_code)]` 保证零裸操作、零 `UnsafeCell`，Cortex-M4F 上无锁。
-//! - [`SafetySupervisor`]：`Armed → Tripped → Latched` 的显式锁存骨架；`rho`、原始
-//!   过流与贴轨逻辑在 Wave 1 Slice S 补齐。
+//! - [`SafetySupervisor`]：`Armed → Tripped → Latched` 的显式锁存状态机。原始判据
+//!   （ADC 超时、丢拍、采样窗口、贴轨、原始过流、KCL 残差）只读原始码、标称标度与
+//!   上电零位；标定发布另需物理包络与 `Σ gain = 3` 校验。
 //!
 //! `no_std` 对 host 单测同样成立：测试模块通过 `extern crate std` 使用测试框架。
 
@@ -29,7 +30,7 @@
 pub mod motor;
 
 pub use crate::motor::service_safety::{
-    CalibrationBank, PromotionPermit, PwmGateToken, SafetySupervisor,
+    CalibrationBank, PromotionPermit, PwmGateToken, RawSafetyInput, SafetyConfig, SafetySupervisor,
 };
 
 #[cfg(test)]
