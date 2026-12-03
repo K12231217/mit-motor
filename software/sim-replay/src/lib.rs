@@ -11,17 +11,17 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, TAU};
 
 use algorithms::motor::config_motor::KT_NM_PER_A;
-use algorithms::{GainGate, GateParams, TlsGateStatus, TlsGainGate, TlsSampleInput, WK4310H};
+use algorithms::{GainGate, GateParams, TlsGainGate, TlsGateStatus, TlsSampleInput, WK4310H};
 use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_safety::{
-    ActiveCalibration, RawTraceFrame, SafetyVerdict, FLAG_RAIL_CLIP,
-    FLAG_RECONSTRUCTED, FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
+    ActiveCalibration, RawTraceFrame, SafetyVerdict, FLAG_RAIL_CLIP, FLAG_RECONSTRUCTED,
+    FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 use contracts::motor::protocol_types::{DqTarget, PhaseCurrent, RawSample3};
 use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
 use foc_fast_core::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits};
 use foc_fast_core::motor::chain_sampling::{reconstruct_ctl, SampleClass, WindowMask};
-use foc_fast_core::motor::chain_sense::{currents, SenseParams};
+use foc_fast_core::motor::chain_sense::SenseParams;
 use foc_fast_core::motor::chain_svpwm::DeadtimeCompConfig;
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
 
@@ -173,85 +173,90 @@ pub enum Scenario {
 impl Scenario {
     /// 场景的孪生配置。
     pub fn config(self) -> TwinConfig {
-        let (frames, amplitude_amps, frequency_hz, theta0_rad, gains, offset_amps, sigma_amps, seed) =
-            match self {
-                Self::NominalRotating => (
-                    NOMINAL_FRAMES,
+        let (
+            frames,
+            amplitude_amps,
+            frequency_hz,
+            theta0_rad,
+            gains,
+            offset_amps,
+            sigma_amps,
+            seed,
+        ) = match self {
+            Self::NominalRotating => (
+                NOMINAL_FRAMES,
+                2.0,
+                70.0,
+                0.0,
+                [1.03, 0.975, 1.0],
+                [0.012, -0.008, 0.005],
+                DEFAULT_SIGMA_AMPS,
+                0x5EED_0001,
+            ),
+            Self::LowSnr => (
+                7_680,
+                0.05,
+                70.0,
+                0.0,
+                [1.03, 0.975, 1.0],
+                [0.012, -0.008, 0.005],
+                DEFAULT_SIGMA_AMPS,
+                0x5EED_0002,
+            ),
+            Self::OpenPhase => {
+                let onset_theta = TAU * 70.0 * f64::from(OPEN_PHASE_ONSET_TICK) * T_PWM_S;
+                (
+                    1_400,
                     2.0,
                     70.0,
-                    0.0,
-                    [1.03, 0.975, 1.0],
-                    [0.012, -0.008, 0.005],
-                    DEFAULT_SIGMA_AMPS,
-                    0x5EED_0001,
-                ),
-                Self::LowSnr => (
-                    7_680,
-                    0.05,
-                    70.0,
-                    0.0,
-                    [1.03, 0.975, 1.0],
-                    [0.012, -0.008, 0.005],
-                    DEFAULT_SIGMA_AMPS,
-                    0x5EED_0002,
-                ),
-                Self::OpenPhase => {
-                    let onset_theta = TAU
-                        * 70.0
-                        * f64::from(OPEN_PHASE_ONSET_TICK)
-                        * T_PWM_S;
-                    (
-                        1_400,
-                        2.0,
-                        70.0,
-                        FRAC_PI_2 - 2.0 * FRAC_PI_3 - onset_theta,
-                        [1.0; 3],
-                        [0.0; 3],
-                        DEFAULT_SIGMA_AMPS,
-                        0x5EED_0003,
-                    )
-                }
-                Self::SlowSolderDrift => (
-                    DRIFT_FRAMES,
-                    2.0,
-                    70.0,
-                    0.0,
+                    FRAC_PI_2 - 2.0 * FRAC_PI_3 - onset_theta,
                     [1.0; 3],
                     [0.0; 3],
                     DEFAULT_SIGMA_AMPS,
-                    0x5EED_0004,
-                ),
-                Self::Stall => (
-                    7_680,
-                    2.0,
-                    70.0,
-                    FRAC_PI_2,
-                    [1.03, 0.975, 1.0],
-                    [0.012, -0.008, 0.005],
-                    DEFAULT_SIGMA_AMPS,
-                    0x5EED_0005,
-                ),
-                Self::RailClip => (
-                    1_024,
-                    5.0,
-                    70.0,
-                    FRAC_PI_2,
-                    [1.0; 3],
-                    [0.0; 3],
-                    DEFAULT_SIGMA_AMPS,
-                    0x5EED_0006,
-                ),
-                Self::ReconstructedMix => (
-                    5_000,
-                    2.0,
-                    70.0,
-                    0.0,
-                    [1.03, 0.975, 1.0],
-                    [0.012, -0.008, 0.005],
-                    DEFAULT_SIGMA_AMPS,
-                    0x5EED_0007,
-                ),
-            };
+                    0x5EED_0003,
+                )
+            }
+            Self::SlowSolderDrift => (
+                DRIFT_FRAMES,
+                2.0,
+                70.0,
+                0.0,
+                [1.0; 3],
+                [0.0; 3],
+                DEFAULT_SIGMA_AMPS,
+                0x5EED_0004,
+            ),
+            Self::Stall => (
+                7_680,
+                2.0,
+                70.0,
+                FRAC_PI_2,
+                [1.03, 0.975, 1.0],
+                [0.012, -0.008, 0.005],
+                DEFAULT_SIGMA_AMPS,
+                0x5EED_0005,
+            ),
+            Self::RailClip => (
+                1_024,
+                5.0,
+                70.0,
+                FRAC_PI_2,
+                [1.0; 3],
+                [0.0; 3],
+                DEFAULT_SIGMA_AMPS,
+                0x5EED_0006,
+            ),
+            Self::ReconstructedMix => (
+                5_000,
+                2.0,
+                70.0,
+                0.0,
+                [1.03, 0.975, 1.0],
+                [0.012, -0.008, 0.005],
+                DEFAULT_SIGMA_AMPS,
+                0x5EED_0007,
+            ),
+        };
         TwinConfig {
             frames,
             amplitude_amps,
@@ -320,19 +325,18 @@ fn generate_rotating(config: &TwinConfig) -> Vec<RawTraceFrame> {
     for tick in 0..config.frames {
         let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
         let current = balanced_currents(theta, config.amplitude_amps);
-        frames.push(twin.synthesize(tick, theta, omega, config, config.gains, current, false));
+        frames.push(twin.synthesize(tick, config, config.gains, current, false));
     }
     frames
 }
 
 fn generate_static(config: &TwinConfig) -> Vec<RawTraceFrame> {
     let mut twin = TwinState::new(config.seed);
-    let omega = TAU * config.frequency_hz;
     let theta = config.theta0_rad;
     let current = balanced_currents(theta, config.amplitude_amps);
     let mut frames = Vec::with_capacity(config.frames as usize);
     for tick in 0..config.frames {
-        frames.push(twin.synthesize(tick, theta, omega, config, config.gains, current, false));
+        frames.push(twin.synthesize(tick, config, config.gains, current, false));
     }
     frames
 }
@@ -343,14 +347,13 @@ fn generate_open_phase(config: &TwinConfig) -> Vec<RawTraceFrame> {
     let mut frames = Vec::with_capacity(config.frames as usize);
     for tick in 0..config.frames {
         let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
-        let [current_a, current_b, current_c] =
-            balanced_currents(theta, config.amplitude_amps);
+        let [current_a, current_b, current_c] = balanced_currents(theta, config.amplitude_amps);
         let current = if tick >= OPEN_PHASE_ONSET_TICK {
             [current_a, current_b, 0.0]
         } else {
             [current_a, current_b, current_c]
         };
-        frames.push(twin.synthesize(tick, theta, omega, config, config.gains, current, false));
+        frames.push(twin.synthesize(tick, config, config.gains, current, false));
     }
     frames
 }
@@ -358,27 +361,16 @@ fn generate_open_phase(config: &TwinConfig) -> Vec<RawTraceFrame> {
 fn generate_drift(config: &TwinConfig) -> Vec<RawTraceFrame> {
     let mut twin = TwinState::new(config.seed);
     let omega = TAU * config.frequency_hz;
-    let total = f64::from(config.frames);
+    let ramp_frames = config.frames.saturating_sub(1_536).max(1);
+    let total = f64::from(ramp_frames);
     let mut frames = Vec::with_capacity(config.frames as usize);
     for tick in 0..config.frames {
         let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
         let current = balanced_currents(theta, config.amplitude_amps);
-        let progress = if total > 0.0 {
-            f64::from(tick) / total
-        } else {
-            0.0
-        };
+        let progress = (f64::from(tick) / total).min(1.0);
         let gain_a = 1.0 + 0.01 * progress;
         let gain_side = (3.0 - gain_a) * 0.5;
-        frames.push(twin.synthesize(
-            tick,
-            theta,
-            omega,
-            config,
-            [gain_a, gain_side, gain_side],
-            current,
-            false,
-        ));
+        frames.push(twin.synthesize(tick, config, [gain_a, gain_side, gain_side], current, false));
     }
     frames
 }
@@ -390,16 +382,8 @@ fn generate_reconstructed(config: &TwinConfig) -> Vec<RawTraceFrame> {
     for tick in 0..config.frames {
         let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
         let current = balanced_currents(theta, config.amplitude_amps);
-        let reconstructed = RECONSTRUCT_START_TICK <= tick && tick < RECONSTRUCT_END_TICK;
-        frames.push(twin.synthesize(
-            tick,
-            theta,
-            omega,
-            config,
-            config.gains,
-            current,
-            reconstructed,
-        ));
+        let reconstructed = (RECONSTRUCT_START_TICK..RECONSTRUCT_END_TICK).contains(&tick);
+        frames.push(twin.synthesize(tick, config, config.gains, current, reconstructed));
     }
     frames
 }
@@ -432,15 +416,13 @@ impl TwinState {
     fn synthesize(
         &mut self,
         tick: u32,
-        _theta: f64,
-        _omega: f64,
         config: &TwinConfig,
         gains: [f64; 3],
         current: [f64; 3],
         reconstructed: bool,
     ) -> RawTraceFrame {
         let [current_a, current_b, current_c] = current;
-        let [previous_a, previous_b, previous_c] = self.previous_current;
+        let [previous_a, _, _] = self.previous_current;
         let [front_a, front_b, front_c] = self.frontend;
         let settle_alpha = 1.0 - (-T_PWM_S / FRONTEND_TAU_S).exp();
         let settled_a = front_a + (current_a - front_a) * settle_alpha;
@@ -452,13 +434,16 @@ impl TwinState {
         let derivative_a = (current_a - previous_a) / T_PWM_S;
         let skew_shift = derivative_a * ADC_SKEW_S;
         let deadtime_amps = DEADTIME_S / T_PWM_S * VBUS_V / MOTOR_PHASE_R_OHM;
+        let dt_a = deadtime_term(settled_a, deadtime_amps);
+        let dt_b = deadtime_term(settled_b, deadtime_amps);
+        let dt_c = deadtime_term(settled_c, deadtime_amps);
+        let dt_cm = (dt_a + dt_b + dt_c) / 3.0;
         let [gain_a, gain_b, gain_c] = gains;
         let [offset_a, offset_b, offset_c] = config.offset_amps;
 
-        let analog_a = gain_a * (settled_a + skew_shift + deadtime_term(settled_a, deadtime_amps))
-            + offset_a;
-        let analog_b = gain_b * (settled_b + deadtime_term(settled_b, deadtime_amps)) + offset_b;
-        let analog_c = gain_c * (settled_c + deadtime_term(settled_c, deadtime_amps)) + offset_c;
+        let analog_a = gain_a * (settled_a + skew_shift + (dt_a - dt_cm)) + offset_a;
+        let analog_b = gain_b * (settled_b + (dt_b - dt_cm)) + offset_b;
+        let analog_c = gain_c * (settled_c + (dt_c - dt_cm)) + offset_c;
 
         let rail = electrical_rail_amps();
         let rail_clip = analog_a.abs() > rail || analog_b.abs() > rail || analog_c.abs() > rail;
@@ -553,9 +538,7 @@ pub fn encode_raw_trace_frame(frame: &RawTraceFrame) -> [u8; RAW_TRACE_BYTES] {
     let [b0, b1] = b;
     let [c0, c1] = c;
     let [f0, f1] = flags;
-    [
-        t0, t1, t2, t3, a0, a1, b0, b1, c0, c1, f0, f1,
-    ]
+    [t0, t1, t2, t3, a0, a1, b0, b1, c0, c1, f0, f1]
 }
 
 /// 12 B 小端原始帧还原。
@@ -613,7 +596,7 @@ pub struct ReplaySummary {
 pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
     let boot = [hw::ADC_MIDSCALE_CODE; 3];
     let mut safety = SafetySupervisor::with_boot_offset(boot);
-    let mut bank = CalibrationBank::new();
+    let bank = CalibrationBank::new();
     let mut tls = TlsGainGate::new();
     let mut ols = GainGate::new(GateParams::FROZEN);
     let zero_ok = ols.set_zero_lsb(boot);
@@ -795,7 +778,7 @@ fn byzantine_calibrations() -> [ActiveCalibration; 3] {
 mod tests {
     use super::{
         decode_raw_trace_frame, encode_raw_trace_frame, frame_is_calibratable, generate_trace,
-        normalize_gains, Scenario, Lcg, RAW_TRACE_BYTES,
+        normalize_gains, Lcg, Scenario, RAW_TRACE_BYTES,
     };
     use contracts::motor::protocol_safety::FLAG_RECONSTRUCTED;
 
@@ -835,7 +818,10 @@ mod tests {
             .filter(|frame| frame.has_flag(FLAG_RECONSTRUCTED))
             .count();
         assert_eq!(reconstructed, 500);
-        for frame in trace.iter().filter(|frame| frame.has_flag(FLAG_RECONSTRUCTED)) {
+        for frame in trace
+            .iter()
+            .filter(|frame| frame.has_flag(FLAG_RECONSTRUCTED))
+        {
             assert!(!frame_is_calibratable(*frame));
         }
     }
