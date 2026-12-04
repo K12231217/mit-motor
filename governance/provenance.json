@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "symbol": "ISR_PERIOD_US",
+      "code_file": "software/contracts/src/joint/config_budget.rs",
+      "value": "50",
+      "unit": "us",
+      "source_kind": "DERIVED",
+      "primary_ref": "1 / CURRENT_LOOP_HZ = 1 / 20 kHz (HR-302: ADC-injected current loop at 20 kHz)",
+      "status": "VERIFIED",
+      "notes": "Design budget, not a device fact; compile-time assert CURRENT_LOOP_HZ == 1_000_000 / ISR_PERIOD_US."
+    },
+    {
+      "symbol": "PWM_ARR",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "4250",
+      "unit": "count",
+      "source_kind": "DERIVED",
+      "primary_ref": "SYS_CLK 170 MHz / (2 * 20 kHz center-aligned) = 4250 (HR-302; RM0440 TIM1 up/down counting)",
+      "status": "VERIFIED",
+      "notes": "compile-time assert SYS_CLK_HZ == 2 * PWM_ARR * CURRENT_LOOP_HZ."
+    },
+    {
+      "symbol": "PWM_HALF_PERIOD_NS",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "25000",
+      "unit": "ns",
+      "source_kind": "DERIVED",
+      "primary_ref": "ISR_PERIOD_US * 1000 / 2 = 50 us / 2 (center-aligned half period)",
+      "status": "VERIFIED",
+      "notes": "Two low-side common-conduction windows per 50 us period."
+    },
+    {
+      "symbol": "PWM_DEADTIME_NS",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "500",
+      "unit": "ns",
+      "source_kind": "DATASHEET",
+      "primary_ref": "MP6540HGU-A-Z datasheet t_d; HR-302 recommends 200-500 ns, upper bound selected (ADR-20)",
+      "status": "VERIFIED",
+      "notes": "E6 LA measurement deferred by ADR-20; compile-time assert bounds 200..=500 ns."
+    },
+    {
+      "symbol": "LOW_SIDE_T_SET_NS",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "is_rust_const": false,
+      "value": "2000",
+      "unit": "ns",
+      "source_kind": "UNVERIFIED_OPEN",
+      "primary_ref": "UNVERIFIED: no primary source; requires E3 oscilloscope measurement or MP6540HA datasheet low-side settling time",
+      "status": "OPEN_BLOCKER",
+      "notes": "docs/archive/hardware-facts.md 2.3 does NOT contain 2.0 us; it only gives front-end tau. This is a comment assumption in config_hw.rs, not a pub const."
+    },
+    {
+      "symbol": "SAMPLE_WINDOW_MIN_NS",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "5000",
+      "unit": "ns",
+      "source_kind": "UNVERIFIED_OPEN",
+      "primary_ref": "Derived from UNVERIFIED t_set 2.0 us + ADC 92.5 cyc @ 42.5 MHz (2.176 us) + conversion 0.294 us + 0.5 us margin",
+      "status": "OPEN_BLOCKER",
+      "notes": "Window budget directly relies on LOW_SIDE_T_SET_NS; cannot be VERIFIED until E3 oscilloscope measurement closes t_set."
+    },
+    {
+      "symbol": "D_MAX",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "0.8",
+      "unit": "duty",
+      "source_kind": "DERIVED",
+      "primary_ref": "1 - SAMPLE_WINDOW_MIN_NS / PWM_HALF_PERIOD_NS = 1 - 5 us / 25 us (HR-305 d <= 90 % is the looser bound)",
+      "status": "VERIFIED",
+      "notes": "Formula is exact; input SAMPLE_WINDOW_MIN_NS is OPEN_BLOCKER, re-derive after E3. Compile-time assert PWM_HALF_PERIOD_NS * (1000 - 800) >= 1000 * SAMPLE_WINDOW_MIN_NS."
+    },
+    {
+      "symbol": "VREF_V",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "2.5",
+      "unit": "V",
+      "source_kind": "DATASHEET",
+      "primary_ref": "TL431 2.5 V reference on VREF+ (board VREF is TL431, not internal VREFBUF); 2026-11-27 bench U1.28 = 2.4948 V",
+      "status": "VERIFIED",
+      "notes": "R11 = 470 ohm sits between VDDA and VREF+ and is outside the SOx divider."
+    },
+    {
+      "symbol": "SOX_RATIO_PER_AMP",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "1/9200",
+      "unit": "1/A",
+      "source_kind": "DATASHEET",
+      "primary_ref": "MP6540HGU-A-Z datasheet SOx current-sense ratio: 1/9200 typical, 1/10500..1/7800 range",
+      "status": "VERIFIED",
+      "notes": "Datasheet value; board-level gain calibration absorbs part spread."
+    },
+    {
+      "symbol": "SOX_LOAD_OHMS",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "2495",
+      "unit": "ohm",
+      "source_kind": "DERIVED",
+      "primary_ref": "4.99 kohm || 4.99 kohm bias network Thevenin resistance (HR-203; Schematic14_1 netlist)",
+      "status": "VERIFIED",
+      "notes": "Series 100 ohm and 100 pF form the front-end low-pass; R11 = 470 ohm is not part of this divider."
+    },
+    {
+      "symbol": "SOX_VOLTS_PER_AMP",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "0.2712",
+      "unit": "V/A",
+      "source_kind": "DERIVED",
+      "primary_ref": "SOX_RATIO_PER_AMP * SOX_LOAD_OHMS = (1/9200) * 2495 = 0.271195... V/A (HR-203 feature value 0.2712)",
+      "status": "VERIFIED",
+      "notes": "Compile-time assert bounds 0.268..0.274 V/A at +/-1 %."
+    },
+    {
+      "symbol": "SOX_AMPS_PER_LSB",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "value": "0.00225",
+      "unit": "A/LSB",
+      "source_kind": "DERIVED",
+      "primary_ref": "VREF_V / ADC_FULL_SCALE_CODE / SOX_VOLTS_PER_AMP = 2.5 / 4096 / 0.2712 (HR-203 feature value 2.25 mA/LSB)",
+      "status": "VERIFIED",
+      "notes": "Electrical full scale about +/-4.61 A at 2.5 V reference."
+    },
+    {
+      "symbol": "FRONTEND_TAU_NS",
+      "code_file": "software/contracts/src/motor/config_hw.rs",
+      "is_rust_const": false,
+      "value": "260",
+      "unit": "ns",
+      "source_kind": "DERIVED",
+      "primary_ref": "(SOX_LOAD_OHMS + 100 ohm) * 100 pF = (2495 + 100) * 100 pF = 259.5 ns (HR-202)",
+      "status": "VERIFIED",
+      "notes": "Comment assumption in config_hw.rs, not a pub const; docs/archive/hardware-facts.md 2.3 states 110 ns from the 100 ohm/100 pF alone, which omits the 2.495 kohm source resistance."
+    },
+    {
+      "symbol": "R_OHM",
+      "code_file": "software/algorithms/src/motor/config_motor.rs",
+      "value": "5.16",
+      "unit": "ohm",
+      "source_kind": "DERIVED",
+      "primary_ref": "WK4310H manufacturer spec phase-to-phase R = 10.32 ohm; star / 2 (docs/motor-wk4310h.md 2)",
+      "status": "VERIFIED",
+      "notes": "Per-phase value assumed from star connection with phase-to-phase measurement."
+    },
+    {
+      "symbol": "L_H",
+      "code_file": "software/algorithms/src/motor/config_motor.rs",
+      "value": "0.00238",
+      "unit": "H",
+      "source_kind": "DERIVED",
+      "primary_ref": "WK4310H manufacturer spec phase-to-phase L = 4.76 mH; star / 2 (docs/motor-wk4310h.md 2)",
+      "status": "VERIFIED",
+      "notes": "Mutual inductance ignored; LCR per-phase re-measurement is the documented fallback."
+    },
+    {
+      "symbol": "POLE_PAIRS",
+      "code_file": "software/algorithms/src/motor/config_motor.rs",
+      "value": "14",
+      "unit": "pairs",
+      "source_kind": "DATASHEET",
+      "primary_ref": "WK4310H manufacturer spec: 14 pole pairs (docs/motor-wk4310h.md 2)",
+      "status": "VERIFIED",
+      "notes": "Drives electrical angle and blind-push bounds in config_policy.rs."
+    },
+    {
+      "symbol": "FLUX_WB",
+      "code_file": "software/algorithms/src/motor/config_motor.rs",
+      "value": "0.010952",
+      "unit": "Wb",
+      "source_kind": "DERIVED",
+      "primary_ref": "psi = Kt / (1.5 * p) = 0.23 / (1.5 * 14) from WK4310H nameplate Kt (docs/motor-wk4310h.md 4)",
+      "status": "VERIFIED",
+      "notes": "Nameplate Kt chosen over 60/(2*pi*Kv) which differs by about 3.5 %."
+    },
+    {
+      "symbol": "ROTOR_INERTIA_KG_M2",
+      "code_file": "software/algorithms/src/motor/config_motor.rs",
+      "value": "0.0000161",
+      "unit": "kg*m^2",
+      "source_kind": "DATASHEET",
+      "primary_ref": "WK4310H manufacturer spec rotor inertia 161 g*cm^2 = 1.61e-5 kg*m^2 (docs/motor-wk4310h.md 3)",
+      "status": "VERIFIED",
+      "notes": "Unit conversion only."
+    },
+    {
+      "symbol": "TLS_CAL_D_MAX",
+      "code_file": "software/algorithms/src/motor/config_policy.rs",
+      "value": "0.75",
+      "unit": "duty",
+      "source_kind": "DERIVED",
+      "primary_ref": "(1 - 0.75) * PWM_HALF_PERIOD_NS = 6.25 us; 1.25 us above SAMPLE_WINDOW_MIN_NS (config_policy.rs comment)",
+      "status": "VERIFIED",
+      "notes": "Calibration-plane duty cap consumes the same sampling-window budget; revalidate together with the E3 open item."
+    }
+  ]
+}

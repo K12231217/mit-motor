@@ -1,4 +1,4 @@
-//! 协作卫生检查：docs/archive/agent-guardrails.md 的 H2 / H4 / H5 / H6 / H7。
+//! 协作卫生检查：docs/archive/agent-guardrails.md 的 H2 / H4 / H5 / H6 / H7 / H8。
 //!
 //! 扫描随固件发布的三个源码树，`xtask` 自身不扫（检查器里的标记字符串会被自己命中）。
 //! 注释识别是行级的：`//` 之后到行尾算注释文本，字符串字面量里出现 `//` 会误判；
@@ -100,14 +100,15 @@ const MAX_MODULE_DOC_PROSE_LINES: usize = 14;
 
 type CheckResult = Result<String, (String, Vec<String>)>;
 
-/// 跑 H2 / H5 / H4 / H6 / H7 并打印报告；有 FAIL 则返回错误（main 映射成退出码 1）。
+/// 跑 H2 / H5 / H4 / H6 / H7 / H8 并打印报告；有 FAIL 则返回错误（main 映射成退出码 1）。
 pub fn run() -> Result<(), String> {
-    let checks: [(&str, CheckResult); 5] = [
+    let checks: [(&str, CheckResult); 6] = [
         ("H2", check_todo_ownership()),
         ("H5", check_comment_markers()),
         ("H4", check_module_docs()),
         ("H6", check_module_registry()),
         ("H7", check_control_docs()),
+        ("H8", crate::anchors::check_iron_plates()),
     ];
 
     let mut failed = false;
@@ -129,7 +130,7 @@ pub fn run() -> Result<(), String> {
         println!("hygiene: FAIL —— 见上面 FAIL 行");
         Err(String::new())
     } else {
-        println!("hygiene: PASS —— H2/H4/H5/H6/H7 全部通过");
+        println!("hygiene: PASS —— H2/H4/H5/H6/H7/H8 全部通过");
         Ok(())
     }
 }
