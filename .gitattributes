@@ -9,3 +9,6 @@
 *.png   binary
 *.xlsx  binary
 *.epro2 binary
+
+# Simulink model files are binary containers.
+*.slx   binary

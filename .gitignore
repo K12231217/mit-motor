@@ -38,3 +38,10 @@ __pycache__/
 
 # 本地探针配置与日志（mcu.py / embeddedskills 技能产物）
 /.embeddedskills/
+
+# MATLAB / Simulink build artifacts (switching-level model)
+/simulation/out/
+/simulation/**/slprj/
+*.slxc
+*.autosave
+*.asv
