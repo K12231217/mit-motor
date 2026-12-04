@@ -29,6 +29,7 @@ use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
 pub mod closed_loop;
 pub mod csv_bridge;
 pub mod params;
+pub mod sim_to_real;
 pub mod units;
 
 pub use closed_loop::{
