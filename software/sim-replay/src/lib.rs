@@ -29,13 +29,20 @@ use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
 pub mod closed_loop;
 pub mod csv_bridge;
 pub mod params;
+pub mod units;
 
 pub use closed_loop::{
-    classify_operating_regime, run_closed_loop, ClosedLoopConfig, ClosedLoopReport, GainStep,
-    OperatingRegime, SpeedMode, CONVERGENCE_PPM, SIL_SUBSTEPS,
+    classify_operating_regime, deadtime_phase_volts, electromagnetic_torque_nm,
+    inverter_voltage_dq, phase_currents, plant_derivative, quantize, rc_update, rc_update_checked,
+    rk4_step, run_closed_loop, snap_coast, ClosedLoopConfig, ClosedLoopReport, GainStep,
+    OperatingRegime, PlantDeriv, PlantState, SpeedMode, CONVERGENCE_PPM, SIL_SUBSTEPS,
 };
 pub use csv_bridge::{frames_from_csv, frames_to_csv, RAW_TRACE_CSV_HEADER};
 pub use params::{render_sim_params_json, verify_sim_params_json, GEAR_RATIO};
+pub use units::{
+    assert_rc_resolution, Amps, AmpsPerLsb, BridgeState, FirstOrderGuard, Henries, Lsb, Ohms,
+    RadPerSec, Seconds, Volts,
+};
 
 /// 12 B 原始帧的字节数。
 pub const RAW_TRACE_BYTES: usize = 12;
