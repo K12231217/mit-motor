@@ -170,27 +170,9 @@ pub fn evaluate_scope(
     let is_agent_role = role.starts_with("sandbox") || role == "adjudicator";
     let constitutional_ok = mode == Mode::Merge && allow_constitutional && !is_agent_role;
 
-    let mut tier1_hits = Vec::new();
-    for path in changed {
-        if policy.is_tier1(path) && !constitutional_ok {
-            tier1_hits.push(format!("Tier-1 frozen path modified: {path}"));
-        }
-    }
-    if !tier1_hits.is_empty() {
-        println!("FAIL  scope-check (Tier-1 Physical Survival Lock)");
-        for h in &tier1_hits {
-            println!("          {h}");
-        }
-        return Err(TaskError::with_code(
-            EXIT_CIRCUIT_SCOPE,
-            format!("CIRCUIT_BREAK: TIER1_FROZEN ({} file(s))", tier1_hits.len()),
-        ));
-    }
-
-    let mut violations = Vec::new();
-
     // Iron Plate lock applies in every mode: `prod`/`explore` unconditionally, and
     // adjudicator too, so only a human constitutional `merge` can rewrite ground truth.
+    // Checked before generic Tier-1 so callers always see the specific IRON_PLATE_LOCK reason.
     let mut iron_hits = Vec::new();
     for path in changed {
         if is_iron_plate(path) && !constitutional_ok {
@@ -212,6 +194,25 @@ pub fn evaluate_scope(
             ),
         ));
     }
+
+    let mut tier1_hits = Vec::new();
+    for path in changed {
+        if policy.is_tier1(path) && !constitutional_ok {
+            tier1_hits.push(format!("Tier-1 frozen path modified: {path}"));
+        }
+    }
+    if !tier1_hits.is_empty() {
+        println!("FAIL  scope-check (Tier-1 Physical Survival Lock)");
+        for h in &tier1_hits {
+            println!("          {h}");
+        }
+        return Err(TaskError::with_code(
+            EXIT_CIRCUIT_SCOPE,
+            format!("CIRCUIT_BREAK: TIER1_FROZEN ({} file(s))", tier1_hits.len()),
+        ));
+    }
+
+    let mut violations = Vec::new();
 
     match mode {
         Mode::Prod => {
