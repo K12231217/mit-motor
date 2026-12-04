@@ -8,9 +8,12 @@
 
 用法：
 
-    # 1) 从探针读 12 KiB 段，再校验导出（需要 J-Link 已连接且目标已上电）
+    # 1) 从探针读 12 KiB 段，再校验导出（默认走 OpenOCD，目标已上电）
     python tools/blackbox_export.py --elf software/firmware/target/thumbv7em-none-eabihf/release/main \\
         --read .scratch/hil/blackbox_raw.bin --out /tmp/idle.csv
+
+    # 1b) 换 J-Link Commander 读（本机 V9.68 与该 J-Link OB 不兼容，仅保留备用）
+    python tools/blackbox_export.py --engine jlink --elf ... --read ... --out ...
 
     # 2) 只校验已有的段镜像（不需要探针）
     python tools/blackbox_export.py --bin .scratch/hil/blackbox_raw.bin --out /tmp/idle.csv
@@ -174,13 +177,30 @@ def find_jlink() -> str:
     raise ExportError("找不到 JLink.exe；用 --jlink 指定或设置 JLINK_EXE")
 
 
-def read_section(elf: str, dst: str, args) -> None:
-    readelf = args.readelf or find_readelf()
-    addr, size = section_range(elf, readelf)
+def _dump_openocd(addr: int, size: int, dst: str, args) -> subprocess.CompletedProcess:
+    exe = args.openocd or "openocd"
+    cmd = [exe]
+    if args.openocd_search:
+        cmd += ["-s", args.openocd_search]
+    cmd += [
+        "-f", args.openocd_interface,
+        "-c", f"transport select {args.transport}",
+        "-c", f"adapter speed {args.speed_khz}",
+        "-f", args.openocd_target,
+        "-c", "init",
+        "-c", "halt",
+        "-c", f"dump_image {{{os.path.abspath(dst).replace(os.sep, '/')}}} 0x{addr:08X} 0x{size:0X}",
+        "-c", "resume",
+        "-c", "exit",
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def _dump_jlink(addr: int, size: int, dst: str, args) -> subprocess.CompletedProcess:
     exe = args.jlink or find_jlink()
     script = "\n".join(
         [
-            f"si SWD",
+            "si SWD",
             f"speed {args.speed_khz}",
             "connect",
             "halt",
@@ -193,7 +213,7 @@ def read_section(elf: str, dst: str, args) -> None:
         f.write(script)
         script_path = f.name
     try:
-        out = subprocess.run(
+        return subprocess.run(
             [exe, "-NoGui", "1", "-ExitOnError", "1", "-AutoConnect", "0",
              "-CommanderScript", script_path],
             capture_output=True,
@@ -201,9 +221,18 @@ def read_section(elf: str, dst: str, args) -> None:
         )
     finally:
         os.unlink(script_path)
+
+
+def read_section(elf: str, dst: str, args) -> None:
+    readelf = args.readelf or find_readelf()
+    addr, size = section_range(elf, readelf)
+    if args.engine == "jlink":
+        out = _dump_jlink(addr, size, dst, args)
+    else:
+        out = _dump_openocd(addr, size, dst, args)
     if out.returncode != 0 or not os.path.isfile(dst):
-        tail = (out.stdout + out.stderr).strip().splitlines()[-6:]
-        raise ExportError("J-Link 读取失败：\n" + "\n".join(tail))
+        tail = (out.stdout + out.stderr).strip().splitlines()[-8:]
+        raise ExportError(f"{args.engine} 读取失败：\n" + "\n".join(tail))
     print(f"read  {elf}:{SECTION} @ 0x{addr:08X} +0x{size:05X} → {dst}")
 
 
@@ -251,6 +280,12 @@ def main() -> int:
     ap.add_argument("--out", help="输出 5 列 CSV")
     ap.add_argument("--readelf")
     ap.add_argument("--jlink")
+    ap.add_argument("--openocd")
+    ap.add_argument("--openocd-search", help="OpenOCD scripts 目录（-s）")
+    ap.add_argument("--openocd-interface", default="interface/jlink.cfg")
+    ap.add_argument("--openocd-target", default="target/stm32g4x.cfg")
+    ap.add_argument("--transport", default="swd", choices=["swd", "jtag"])
+    ap.add_argument("--engine", default="openocd", choices=["openocd", "jlink"])
     ap.add_argument("--speed-khz", type=int, default=4000)
     ap.add_argument(
         "--allow-gaps",

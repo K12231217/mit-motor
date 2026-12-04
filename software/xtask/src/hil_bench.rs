@@ -37,6 +37,8 @@ pub struct BenchSample {
     pub ovp: u32,
     pub calib_steps: u32,
     pub calib_dropped: u32,
+    /// 三相 CCR 回读（`hil-enable-zero` 的零矢量判据；旧固件无此字段时为 `None`）。
+    pub ccr: Option<[u16; 3]>,
 }
 
 /// 入口：`cargo xtask bench|hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]`。
@@ -202,6 +204,9 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
     if sample.calib_dropped > 0 {
         fail_reasons.push(format!("calib_dropped={} > 0", sample.calib_dropped));
     }
+    if let Some(reason) = zero_vector_violation(enable_zero, sample.ccr) {
+        fail_reasons.push(reason);
+    }
 
     let pass = fail_reasons.is_empty();
     let ts_unix = SystemTime::now()
@@ -254,6 +259,7 @@ pub(crate) fn parse_summary_log(text: &str) -> Option<BenchSample> {
     let mut ovp = None;
     let mut calib_steps = None;
     let mut calib_dropped = None;
+    let mut ccr = None;
 
     for tok in line.split_whitespace() {
         let Some((k, v)) = tok.split_once('=') else {
@@ -269,6 +275,7 @@ pub(crate) fn parse_summary_log(text: &str) -> Option<BenchSample> {
             "ovp" => ovp = v.parse().ok(),
             "calib_steps" => calib_steps = v.parse().ok(),
             "calib_dropped" => calib_dropped = v.parse().ok(),
+            "ccr" => ccr = parse_ccr(v),
             _ => {}
         }
     }
@@ -283,7 +290,50 @@ pub(crate) fn parse_summary_log(text: &str) -> Option<BenchSample> {
         ovp: ovp?,
         calib_steps: calib_steps?,
         calib_dropped: calib_dropped?,
+        ccr,
     })
+}
+
+/// 解析 `ccr=<a>,<b>,<c>`；任一字段非法则视为缺失。
+fn parse_ccr(text: &str) -> Option<[u16; 3]> {
+    let mut it = text.split(',');
+    let a = it.next()?.parse().ok()?;
+    let b = it.next()?.parse().ok()?;
+    let c = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some([a, b, c])
+}
+
+/// `--enable-zero` 的机械判据：零矢量要求三相 CCR 相等（差 ≤ 1 个计数）。
+///
+/// 空载下电流环会对采样偏置积分，把“零矢量”跑成大电压矢量（实测占空比
+/// 0.20/0.52/0.80），采样窗随之失效；仅靠人看日志抓不到。
+pub(crate) fn zero_vector_violation(enable_zero: bool, ccr: Option<[u16; 3]>) -> Option<String> {
+    if !enable_zero {
+        return None;
+    }
+    let Some([a, b, c]) = ccr else {
+        return Some("zero_vector_ccr 回读缺失（固件汇总行没有 ccr=）".to_string());
+    };
+    let mut max = a;
+    let mut min = a;
+    for v in [b, c] {
+        if v > max {
+            max = v;
+        }
+        if v < min {
+            min = v;
+        }
+    }
+    if max - min > 1 {
+        return Some(format!(
+            "zero_vector_ccr 不一致: {a}/{b}/{c} (spread={})",
+            max - min
+        ));
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,8 +352,12 @@ pub(crate) fn format_receipt_json(
         None => "null".to_string(),
     };
     let log_str = json_escape(&log_path.to_string_lossy().replace('\\', "/"));
+    let ccr_json = match s.ccr {
+        Some([a, b, c]) => format!("[{a}, {b}, {c}]"),
+        None => "null".to_string(),
+    };
     format!(
-        "{{\n  \"git_head\": \"{}\",\n  \"mode\": \"{mode}\",\n  \"elf_sha256\": \"{elf_sha256}\",\n  \"pass\": {pass},\n  \"timestamp_utc\": {timestamp_unix},\n  \"max_cycles_cap\": {cap_json},\n  \"dwt\": {{\n    \"isr_last\": {},\n    \"isr_max\": {},\n    \"isr_overruns\": {},\n    \"isr_budget\": {},\n    \"isr_count\": {},\n    \"adc_errors\": {},\n    \"ovp\": {},\n    \"calib_steps\": {},\n    \"calib_dropped\": {}\n  }},\n  \"log\": \"{log_str}\"\n}}\n",
+        "{{\n  \"git_head\": \"{}\",\n  \"mode\": \"{mode}\",\n  \"elf_sha256\": \"{elf_sha256}\",\n  \"pass\": {pass},\n  \"timestamp_utc\": {timestamp_unix},\n  \"max_cycles_cap\": {cap_json},\n  \"zero_vector_ccr\": {ccr_json},\n  \"dwt\": {{\n    \"isr_last\": {},\n    \"isr_max\": {},\n    \"isr_overruns\": {},\n    \"isr_budget\": {},\n    \"isr_count\": {},\n    \"adc_errors\": {},\n    \"ovp\": {},\n    \"calib_steps\": {},\n    \"calib_dropped\": {}\n  }},\n  \"log\": \"{log_str}\"\n}}\n",
         json_escape(git_head),
         s.isr_last,
         s.isr_max,
@@ -361,6 +415,19 @@ mod tests {
             parsed.get("dwt").unwrap().u64_field("isr_max").unwrap(),
             1830
         );
+    }
+
+    #[test]
+    fn enable_zero_requires_equal_three_phase_ccr() {
+        use super::{parse_ccr, zero_vector_violation};
+
+        assert_eq!(parse_ccr("2125,2125,2125"), Some([2125, 2125, 2125]));
+        assert_eq!(parse_ccr("2045,3394,856"), Some([2045, 3394, 856]));
+        assert_eq!(parse_ccr("1,2"), None);
+        assert_eq!(zero_vector_violation(false, None), None);
+        assert_eq!(zero_vector_violation(true, Some([2125, 2125, 2125])), None);
+        assert!(zero_vector_violation(true, Some([2045, 3394, 856])).is_some());
+        assert!(zero_vector_violation(true, None).is_some());
     }
 
     #[test]

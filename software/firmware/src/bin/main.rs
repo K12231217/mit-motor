@@ -756,8 +756,13 @@ mod app {
         trace::BLACKBOX.seal_if_pending();
         let bb = trace::BLACKBOX.summary();
         let comp = bus_comp::state();
+        // CCR 回读：`hil-enable-zero` 的“零矢量”必须是三相共导 50%，闭环积分会让它变成
+        // 一个大电压矢量（实测占空比 0.20/0.52/0.80）。这一行让 bench 能机械断言，而不是靠人看。
+        let ccr1 = TIM1_REGS.ccr(0).read().ccr();
+        let ccr2 = TIM1_REGS.ccr(1).read().ccr();
+        let ccr3 = TIM1_REGS.ccr(2).read().ccr();
         defmt::info!(
-            "current errors={=u32} isr_last={=u32} isr_max={=u32} isr_overruns={=u32} isr_budget={=u32} isr_count={=u32} ovp={=u32} calib_steps={=u32} calib_dropped={=u32} trips={=u32} promo={=u32} vbus_raw={=u32} tim1_cnt={=u32} bb_total={=u32} bb_frozen={} comp6_en={} bke={} bif={}",
+            "current errors={=u32} isr_last={=u32} isr_max={=u32} isr_overruns={=u32} isr_budget={=u32} isr_count={=u32} ovp={=u32} calib_steps={=u32} calib_dropped={=u32} trips={=u32} promo={=u32} vbus_raw={=u32} tim1_cnt={=u32} bb_total={=u32} bb_frozen={} ccr={=u16},{=u16},{=u16} comp6_en={} bke={} bif={}",
             ADC_ERRORS.load(Ordering::Relaxed),
             ISR_CYCLES_LAST.load(Ordering::Relaxed),
             ISR_CYCLES_MAX.load(Ordering::Relaxed),
@@ -773,6 +778,9 @@ mod app {
             LAST_TIM1_CNT.load(Ordering::Relaxed),
             bb.total,
             bb.frozen,
+            ccr1,
+            ccr2,
+            ccr3,
             comp.comp6_en,
             comp.bdtr_bke,
             comp.bif
