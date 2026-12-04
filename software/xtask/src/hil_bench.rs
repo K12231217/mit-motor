@@ -39,6 +39,15 @@ pub struct BenchSample {
     pub calib_dropped: u32,
     /// 三相 CCR 回读（`hil-enable-zero` 的零矢量判据；旧固件无此字段时为 `None`）。
     pub ccr: Option<[u16; 3]>,
+    /// 使能态零位自检：`mean(code) - 使用中的 offset`（毫 LSB）。
+    pub zero_chk: Option<ZeroChk>,
+}
+
+/// `zero_chk` RTT 行：使能态均值与使用中零位的差（毫 LSB）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroChk {
+    pub n: u32,
+    pub d_milli: [i32; 3],
 }
 
 /// 入口：`cargo xtask bench|hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]`。
@@ -175,12 +184,15 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
         }
     }
 
-    let Some(sample) = parsed else {
+    let Some(mut sample) = parsed else {
         return Err(TaskError::generic(format!(
             "在 {timeout_secs} s 内未收到实板 `current errors=...` 汇总行（日志：{}）",
             log_path.display()
         )));
     };
+    if let Ok(text) = std::fs::read_to_string(&log_path) {
+        sample.zero_chk = parse_zero_chk(&text);
+    }
 
     // 3. 判定硬约束并输出标准 JSON + 结构化回执。
     let mut fail_reasons: Vec<String> = Vec::new();
@@ -205,6 +217,9 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
         fail_reasons.push(format!("calib_dropped={} > 0", sample.calib_dropped));
     }
     if let Some(reason) = zero_vector_violation(enable_zero, sample.ccr) {
+        fail_reasons.push(reason);
+    }
+    if let Some(reason) = zero_offset_violation(enable_zero, sample.zero_chk.as_ref()) {
         fail_reasons.push(reason);
     }
 
@@ -291,6 +306,7 @@ pub(crate) fn parse_summary_log(text: &str) -> Option<BenchSample> {
         calib_steps: calib_steps?,
         calib_dropped: calib_dropped?,
         ccr,
+        zero_chk: None,
     })
 }
 
@@ -304,6 +320,56 @@ fn parse_ccr(text: &str) -> Option<[u16; 3]> {
         return None;
     }
     Some([a, b, c])
+}
+
+/// `--enable-zero` 的机械判据：使能态均值与使用中的零位必须一致（B/C 的 |d| ≤ 2 LSB）。
+///
+/// 零位若在 `Trace::init`（DAC1 上电）之前采，B/C 会恒差 +7..+9 LSB，即控制环吃到
+/// +16..+20 mA 的假电流——与 18 mA 目标信号同量级。
+///
+/// A 相不参与门禁：它本身在 2031/2035/2048 多电平间逐拍跳变（σ≈5 LSB），单次标定
+/// 的均值天然有数 LSB 偏差，卡 2 LSB 只会把“测量噪声”判成故障。A 的 `d` 仍写进回执。
+pub(crate) fn zero_offset_violation(enable_zero: bool, zc: Option<&ZeroChk>) -> Option<String> {
+    if !enable_zero {
+        return None;
+    }
+    let Some(zc) = zc else {
+        return Some("zero_chk 行缺失（固件未输出使能态零位自检）".to_string());
+    };
+    if zc.n < 1024 {
+        return Some(format!("zero_chk n={} < 1024，统计窗不足", zc.n));
+    }
+    let worst = zc.d_milli[1].abs().max(zc.d_milli[2].abs());
+    if worst > 2_000 {
+        return Some(format!(
+            "zero_chk B/C |d|={} mLSB > 2000（d={}/{}/{} mLSB）：零位标定态与采样态不一致",
+            worst, zc.d_milli[0], zc.d_milli[1], zc.d_milli[2]
+        ));
+    }
+    None
+}
+
+/// 解析最后一条 `zero_chk` 行（毫 LSB 整数，无浮点格式歧义）。
+pub(crate) fn parse_zero_chk(text: &str) -> Option<ZeroChk> {
+    let line = text.lines().rev().find(|l| l.contains("zero_chk"))?;
+    let mut n = None;
+    let mut d = [None; 3];
+    for tok in line.split_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        match k {
+            "n" => n = v.parse().ok(),
+            "d_a_milli" => d[0] = v.parse().ok(),
+            "d_b_milli" => d[1] = v.parse().ok(),
+            "d_c_milli" => d[2] = v.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(ZeroChk {
+        n: n?,
+        d_milli: [d[0]?, d[1]?, d[2]?],
+    })
 }
 
 /// `--enable-zero` 的机械判据：零矢量要求三相 CCR 相等（差 ≤ 1 个计数）。
@@ -356,8 +422,15 @@ pub(crate) fn format_receipt_json(
         Some([a, b, c]) => format!("[{a}, {b}, {c}]"),
         None => "null".to_string(),
     };
+    let zero_chk_json = match &s.zero_chk {
+        Some(zc) => format!(
+            "{{\"n\": {}, \"d_milli\": [{}, {}, {}]}}",
+            zc.n, zc.d_milli[0], zc.d_milli[1], zc.d_milli[2]
+        ),
+        None => "null".to_string(),
+    };
     format!(
-        "{{\n  \"git_head\": \"{}\",\n  \"mode\": \"{mode}\",\n  \"elf_sha256\": \"{elf_sha256}\",\n  \"pass\": {pass},\n  \"timestamp_utc\": {timestamp_unix},\n  \"max_cycles_cap\": {cap_json},\n  \"zero_vector_ccr\": {ccr_json},\n  \"dwt\": {{\n    \"isr_last\": {},\n    \"isr_max\": {},\n    \"isr_overruns\": {},\n    \"isr_budget\": {},\n    \"isr_count\": {},\n    \"adc_errors\": {},\n    \"ovp\": {},\n    \"calib_steps\": {},\n    \"calib_dropped\": {}\n  }},\n  \"log\": \"{log_str}\"\n}}\n",
+        "{{\n  \"git_head\": \"{}\",\n  \"mode\": \"{mode}\",\n  \"elf_sha256\": \"{elf_sha256}\",\n  \"pass\": {pass},\n  \"timestamp_utc\": {timestamp_unix},\n  \"max_cycles_cap\": {cap_json},\n  \"zero_vector_ccr\": {ccr_json},\n  \"zero_chk\": {zero_chk_json},\n  \"dwt\": {{\n    \"isr_last\": {},\n    \"isr_max\": {},\n    \"isr_overruns\": {},\n    \"isr_budget\": {},\n    \"isr_count\": {},\n    \"adc_errors\": {},\n    \"ovp\": {},\n    \"calib_steps\": {},\n    \"calib_dropped\": {}\n  }},\n  \"log\": \"{log_str}\"\n}}\n",
         json_escape(git_head),
         s.isr_last,
         s.isr_max,
@@ -428,6 +501,30 @@ mod tests {
         assert_eq!(zero_vector_violation(true, Some([2125, 2125, 2125])), None);
         assert!(zero_vector_violation(true, Some([2045, 3394, 856])).is_some());
         assert!(zero_vector_violation(true, None).is_some());
+    }
+
+    #[test]
+    fn zero_offset_gate_parses_milli_and_covers_b_c_only() {
+        use super::{parse_zero_chk, zero_offset_violation, ZeroChk};
+
+        let text = "0.1 [INFO ] zero_chk n=20008 d_a_milli=6124 d_b_milli=54 d_c_milli=94 (main)";
+        let zc = parse_zero_chk(text).expect("zero_chk must parse");
+        assert_eq!(zc.n, 20008);
+        assert_eq!(zc.d_milli, [6124, 54, 94]);
+        assert_eq!(zero_offset_violation(false, Some(&zc)), None);
+        assert_eq!(zero_offset_violation(true, Some(&zc)), None);
+
+        let boot_offset_used = ZeroChk {
+            n: 20008,
+            d_milli: [0, 7412, 9001],
+        };
+        assert!(zero_offset_violation(true, Some(&boot_offset_used)).is_some());
+        let short_window = ZeroChk {
+            n: 100,
+            d_milli: [0, 1, 1],
+        };
+        assert!(zero_offset_violation(true, Some(&short_window)).is_some());
+        assert!(zero_offset_violation(true, None).is_some());
     }
 
     #[test]

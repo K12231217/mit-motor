@@ -61,6 +61,11 @@ static ISR_COUNT: AtomicU32 = AtomicU32::new(0);
 static CALIB_STEPS: AtomicU32 = AtomicU32::new(0);
 static LAST_VBUS_RAW: AtomicU32 = AtomicU32::new(0);
 static LAST_TIM1_CNT: AtomicU32 = AtomicU32::new(0);
+/// 使能态零位自检：ISR 累加 `bridge_enabled && window_ok && all_valid` 的原始码。
+static ZERO_SUM: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static ZERO_N: AtomicU32 = AtomicU32::new(0);
+/// 当前实际使用的零位码 ×1000（全 `f32` 无法原子化；monitor 读回做差）。
+static ACTIVE_OFF_MILLI: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static SAFETY_TRIPS: AtomicU32 = AtomicU32::new(0);
 static PROMOTIONS: AtomicU32 = AtomicU32::new(0);
 
@@ -250,6 +255,25 @@ fn run_fast_step(fast: &mut FastLoop, code: [u16; 3], vbus_raw: u16) -> Duty {
             c: out.duty[2],
         },
         None => Duty::Coast,
+    }
+}
+
+/// LSB → 毫 LSB 的整数化，避免 `f32` 直接进 RTT 解析。
+#[inline]
+fn milli(x: f32) -> i32 {
+    let scaled = x * 1_000.0;
+    if scaled >= 0.0 {
+        (scaled + 0.5) as i32
+    } else {
+        (scaled - 0.5) as i32
+    }
+}
+
+/// 记录当前实际使用的零位码（供 `zero_chk` 自检做差）。
+#[inline]
+fn store_active_offset(off: [f32; 3]) {
+    for (i, v) in off.iter().enumerate() {
+        ACTIVE_OFF_MILLI[i].store(milli(*v) as u32, Ordering::Relaxed);
     }
 }
 
@@ -507,8 +531,42 @@ mod app {
             0.5_f32,
         );
 
+        // 使能态零位：`Trace::init` 打开 DAC1（PA4/PA5）后，三路零流中点整体上移约
+        // +9 LSB（实测 2039→2048，与 MOE 无关）。boot 零偏在 `Trace::init` 之前采，
+        // 直接拿去做导通态采样会让控制环吃到 +10..+20 mA 假电流——与 18 mA 目标信号
+        // 同量级。这里在 `Trace::init` 之后、桥已使能时重采；桥未使能的生产路径不变。
+        let mut zero_offset = boot_offset;
+        if bridge_enabled {
+            let mut zsum = [0u32; 3];
+            let mut zn = 0u32;
+            for _ in 0..256 {
+                if let Ok(s) = adc.take_sample() {
+                    zsum[0] += u32::from(s.raw.code[0]);
+                    zsum[1] += u32::from(s.raw.code[1]);
+                    zsum[2] += u32::from(s.raw.code[2]);
+                    zn += 1;
+                }
+            }
+            if zn >= 128 {
+                let inv = 1.0 / (zn as f32);
+                zero_offset = [
+                    zsum[0] as f32 * inv,
+                    zsum[1] as f32 * inv,
+                    zsum[2] as f32 * inv,
+                ];
+            }
+            defmt::info!(
+                "zero_cal n={=u32} a={} b={} c={}",
+                zn,
+                zero_offset[0],
+                zero_offset[1],
+                zero_offset[2]
+            );
+        }
+
         let mut sense = SenseParams::nominal();
-        sense.offset_code = boot_offset;
+        sense.offset_code = zero_offset;
+        store_active_offset(zero_offset);
         let Some(fast) = FastLoop::new(sense, WK4310H, policy::CURRENT_BW_RAD_S) else {
             emergency_moe_off();
             defmt::error!("fast loop init failed");
@@ -518,7 +576,7 @@ mod app {
         };
 
         // 唯一权威监督器：上电自检失败与硬件 Break 都必须在这里锁存并联锁发布。
-        let mut safety = SafetySupervisor::with_boot_offset(boot_offset);
+        let mut safety = SafetySupervisor::with_boot_offset(zero_offset);
         if !vbus_plausible {
             latch_trip(&mut safety, TripReason::OverVoltage);
         }
@@ -552,7 +610,7 @@ mod app {
                     window_mask: WindowMask { valid: [false; 3] },
                     cal_snapshot: ActiveCalibration::default(),
                 },
-                tls_gate: TlsGainGate::new_with_offset(boot_offset),
+                tls_gate: TlsGainGate::new_with_offset(zero_offset),
                 promo_gen: 0,
                 _timebase: timebase,
                 _encoder: encoder,
@@ -619,6 +677,12 @@ mod app {
                 }
 
                 let all_valid = sample.valid_mask == VALID_MASK_ALL;
+                if current.bridge_enabled && sample.window_ok && all_valid {
+                    ZERO_SUM[0].fetch_add(u32::from(sample.raw.code[0]), Ordering::Relaxed);
+                    ZERO_SUM[1].fetch_add(u32::from(sample.raw.code[1]), Ordering::Relaxed);
+                    ZERO_SUM[2].fetch_add(u32::from(sample.raw.code[2]), Ordering::Relaxed);
+                    ZERO_N.fetch_add(1, Ordering::Relaxed);
+                }
                 let was_armed = current.safety.state() == SafetyState::Armed;
                 let verdict = current.safety.evaluate_raw(RawSafetyInput {
                     code: sample.raw.code,
@@ -690,6 +754,7 @@ mod app {
         if CALIB_BANK.snapshot_if_newer_into(current.active_gen, &mut current.cal_snapshot) {
             current.active_gen = current.cal_snapshot.generation;
             current.fast.set_calibration(&current.cal_snapshot);
+            store_active_offset(current.cal_snapshot.offset_lsb);
         }
     }
 
@@ -756,6 +821,36 @@ mod app {
         trace::BLACKBOX.seal_if_pending();
         let bb = trace::BLACKBOX.summary();
         let comp = bus_comp::state();
+        let zero_n = ZERO_N.swap(0, Ordering::Relaxed);
+        let zero_sum = [
+            ZERO_SUM[0].swap(0, Ordering::Relaxed),
+            ZERO_SUM[1].swap(0, Ordering::Relaxed),
+            ZERO_SUM[2].swap(0, Ordering::Relaxed),
+        ];
+        if zero_n > 0 {
+            let inv = 1.0 / (zero_n as f32);
+            let d = [
+                milli(
+                    zero_sum[0] as f32 * inv
+                        - ACTIVE_OFF_MILLI[0].load(Ordering::Relaxed) as f32 * 0.001,
+                ),
+                milli(
+                    zero_sum[1] as f32 * inv
+                        - ACTIVE_OFF_MILLI[1].load(Ordering::Relaxed) as f32 * 0.001,
+                ),
+                milli(
+                    zero_sum[2] as f32 * inv
+                        - ACTIVE_OFF_MILLI[2].load(Ordering::Relaxed) as f32 * 0.001,
+                ),
+            ];
+            defmt::info!(
+                "zero_chk n={=u32} d_a_milli={=i32} d_b_milli={=i32} d_c_milli={=i32}",
+                zero_n,
+                d[0],
+                d[1],
+                d[2]
+            );
+        }
         // CCR 回读：`hil-enable-zero` 的“零矢量”必须是三相共导 50%，闭环积分会让它变成
         // 一个大电压矢量（实测占空比 0.20/0.52/0.80）。这一行让 bench 能机械断言，而不是靠人看。
         let ccr1 = TIM1_REGS.ccr(0).read().ccr();
