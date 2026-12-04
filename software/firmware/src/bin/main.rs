@@ -640,8 +640,16 @@ mod app {
                     // 3. 同步活动标定快照。
                     sync_calibration(current);
                     // 4. 控制面 F → validate_duty → CCR。
+                    //
+                    // `hil-enable-zero` 是无电机零矢量台架工况，必须保持 50% 共导矢量：
+                    // 空载下电流环只会对采样偏置积分（实测 CCR 漂到 0.20/0.52/0.80），
+                    // 把"零矢量"跑成大电压矢量，三相采样窗随之作废。
                     let duty = if current.bridge_enabled {
-                        run_fast_step(&mut current.fast, sample.raw.code, sample.vbus_raw)
+                        if cfg!(feature = "hil-enable-zero") {
+                            Duty::zero_modulation()
+                        } else {
+                            run_fast_step(&mut current.fast, sample.raw.code, sample.vbus_raw)
+                        }
                     } else {
                         Duty::Coast
                     };
