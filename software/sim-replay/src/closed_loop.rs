@@ -241,7 +241,7 @@ pub struct ClosedLoopReport {
     pub last_promotion_tick: Option<u32>,
     /// 全程平均电频率，单位 Hz（判 PE 饥饿用）。
     pub mean_electrical_hz: f64,
-    /// TLS 状态直方图，顺序见 [`status_index`]。
+    /// TLS 状态直方图（通过 [`Self::status_count`] 按状态读取）。
     pub status_counts: [u32; 7],
     /// 三相采样窗全部有效的拍数（`TLS_CAL_D_MAX` 门限）。
     pub three_of_three_ticks: u32,
