@@ -36,8 +36,8 @@ use contracts::motor::protocol_calib::{
     window_settled, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
 };
 use contracts::motor::protocol_safety::{
-    ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_RAIL_CLIP, FLAG_TRIPPED,
-    FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
+    ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_FROZEN, FLAG_RAIL_CLIP,
+    FLAG_TRIPPED, FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 use contracts::motor::protocol_types::{DqTarget, Duty};
 use cortex_m_rt::{exception, ExceptionFrame};
@@ -73,6 +73,8 @@ static SAFETY_TRIPS: AtomicU32 = AtomicU32::new(0);
 static PROMOTIONS: AtomicU32 = AtomicU32::new(0);
 /// 零位标定失败码（`OffsetFault as u8`）；0 = 成功或未执行。
 static CALIB_FAULT: AtomicU32 = AtomicU32::new(0);
+/// 诊断用毛刺计数：原始码越界（仅无电机台架使能）。
+static GLITCH_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// 跨上下文权威跳闸联锁：`current` 与 `init` 跳闸时 `Release` 置位，
 /// `calib @2` 签发 `PromotionPermit` 前 `Acquire` 检查，消除双监督器 split-brain。
@@ -204,8 +206,13 @@ fn push_trace_and_queue(tick: u32, code: [u16; 3], status: u8, freeze_reason: Op
     if rail_clip {
         flags |= FLAG_RAIL_CLIP;
     }
-    if freeze_reason.is_some() {
-        flags |= FLAG_TRIPPED;
+    if let Some(reason) = freeze_reason {
+        // 诊断毛刺只标 FROZEN，不能伪装成安全跳闸。
+        flags |= if reason == TripReason::Glitch {
+            FLAG_FROZEN
+        } else {
+            FLAG_TRIPPED
+        };
     }
     trace::BLACKBOX.push(RawTraceFrame { tick, code, flags }, freeze_reason);
     // `WindowMask` 只缩窄标定准入；`safety.evaluate_raw` 的硬件窗口仍是 `window_ok`。
@@ -855,6 +862,24 @@ mod app {
                     tripped = apply_duty(current, duty);
                 }
 
+                // 4b. 诊断毛刺锁存：无电机台架下原始码越过 ±140 LSB 时冻结黑匣子留证，
+                //     不改变安全状态、不关桥。真实电机工况会常态越界，故仅在台架特性下启用。
+                let mut glitch = false;
+                if !tripped && cfg!(feature = "hil-enable-zero") {
+                    const GLITCH_LO: u16 = 1_908;
+                    const GLITCH_HI: u16 = 2_188;
+                    if sample
+                        .raw
+                        .code
+                        .iter()
+                        .any(|c| *c < GLITCH_LO || *c > GLITCH_HI)
+                    {
+                        glitch = true;
+                        GLITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+                        current.trace.freeze();
+                    }
+                }
+
                 // 5. 写入 SRAM2 12 B 黑匣子与低优先级 TLS 标定队列。
                 let [wa, wb, wc] = current.window_mask.valid;
                 let status = u8::from(wa)
@@ -864,6 +889,8 @@ mod app {
                     | (u8::from(all_valid) << 4);
                 let freeze_reason = if tripped {
                     current.safety.reason()
+                } else if glitch {
+                    Some(TripReason::Glitch)
                 } else {
                     None
                 };
