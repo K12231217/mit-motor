@@ -350,6 +350,10 @@ mod app {
     const CALIB_TIMEOUT_US: u32 = 1_500_000;
     /// 一个 128 拍窗口（6.4 ms）允许的最大机械转角（14 bit 计数，对应约 0.5 rpm × 20 ms）。
     const CALIB_STILL_COUNTS: u16 = 4;
+    /// 0.5 rpm 对应的 14 bit 计数率（16384 × 0.5 / 60 ≈ 136.5 counts/s）。
+    const CALIB_STILL_COUNTS_PER_SEC: u16 = 136;
+    /// 收敛后用于运行态零位的稳态样本数（4096 × 50 µs ≈ 205 ms）。
+    const CALIB_FINAL_SAMPLES: u32 = 4096;
 
     /// MT6701 原始 24 bit 帧 → 14 bit 角度（`[19:6]`）。
     fn encoder_angle(raw: Option<[u8; 3]>) -> Option<u16> {
@@ -566,12 +570,17 @@ mod app {
             let bench_no_magnet = cfg!(feature = "hil-enable-zero");
             let mut win = OffsetWindow::new();
             let mut prev_med: Option<[i16; 3]> = None;
-            let mut settled: Option<[f32; 3]> = None;
+            let mut settled_med: Option<[i16; 3]> = None;
+            // 判定用中位数；运行态零位用稳态窗口的均值（与 zero_chk 统计口径一致）。
+            let mut acc = [0u64; 3];
+            let mut acc_n = 0u32;
+            let mut final_mean: Option<[f32; 3]> = None;
+            let mut acc_start_us = 0u32;
             let t0 = service_timebase::now_us();
             let mut accepted_n = 0u32;
             let mut enc_start = encoder_angle(encoder.read_raw(EncoderId::E1));
             let mut iterations = 0u32;
-            while settled.is_none() && calib_fault.is_none() {
+            while final_mean.is_none() && calib_fault.is_none() {
                 iterations = iterations.wrapping_add(1);
                 if iterations > 100_000
                     || service_timebase::now_us().wrapping_sub(t0) > CALIB_TIMEOUT_US
@@ -580,7 +589,7 @@ mod app {
                     break;
                 }
                 if let Ok(s) = adc.take_sample() {
-                    win.push(OffsetInput {
+                    let input = OffsetInput {
                         code: s.raw.code,
                         adc_ok: s.valid_mask == VALID_MASK_ALL,
                         window_ok: s.window_ok,
@@ -590,9 +599,17 @@ mod app {
                             && u32::from(s.vbus_raw) < u32::from(policy::VBUS_OVP_RAW),
                         // 逐拍用窗首角度占位；真正的静止判据在窗末统一核验。
                         encoder_still: true,
-                    });
+                    };
+                    if settled_med.is_none() {
+                        win.push(input);
+                    } else if input.gates_ok() {
+                        acc[0] += u64::from(input.code[0]);
+                        acc[1] += u64::from(input.code[1]);
+                        acc[2] += u64::from(input.code[2]);
+                        acc_n += 1;
+                    }
                 }
-                if win.is_full() {
+                if settled_med.is_none() && win.is_full() {
                     let enc_end = encoder_angle(encoder.read_raw(EncoderId::E1));
                     let still = bench_no_magnet
                         || match (enc_start, enc_end) {
@@ -607,14 +624,11 @@ mod app {
                     match win.finish() {
                         Ok(med) => {
                             if prev_med.is_none_or(|p| window_settled(p, med)) {
-                                // 判定用中位数，运行态用均值（与 zero_chk 统计口径一致）。
+                                settled_med = Some(med);
                                 accepted_n = win.samples() as u32;
-                                let mean = win.mean_lsb();
-                                settled = Some([
-                                    f32::from(OFFSET_MID_CODE) + mean[0],
-                                    f32::from(OFFSET_MID_CODE) + mean[1],
-                                    f32::from(OFFSET_MID_CODE) + mean[2],
-                                ]);
+                                acc_start_us = service_timebase::now_us();
+                                acc = [0u64; 3];
+                                acc_n = 0;
                             } else {
                                 prev_med = Some(med);
                             }
@@ -623,13 +637,50 @@ mod app {
                     }
                     win = OffsetWindow::new();
                 }
+                if settled_med.is_some() && acc_n >= CALIB_FINAL_SAMPLES {
+                    let enc_end = encoder_angle(encoder.read_raw(EncoderId::E1));
+                    let elapsed_us = service_timebase::now_us().wrapping_sub(acc_start_us);
+                    // 0.5 rpm 对应的 14 bit 计数上限，按窗口实际时长缩放；+2 抵消量化。
+                    let limit = ((u64::from(elapsed_us) * u64::from(CALIB_STILL_COUNTS_PER_SEC))
+                        / 1_000_000) as u16
+                        + 2;
+                    let still = bench_no_magnet
+                        || match (enc_start, enc_end) {
+                            (Some(a), Some(b)) => angle_delta(a, b) <= limit,
+                            _ => false,
+                        };
+                    if !still {
+                        calib_fault = Some(OffsetFault::BadWindow);
+                        break;
+                    }
+                    let inv = 1.0 / (acc_n as f32);
+                    final_mean = Some([
+                        (acc[0] as f32) * inv - f32::from(OFFSET_MID_CODE),
+                        (acc[1] as f32) * inv - f32::from(OFFSET_MID_CODE),
+                        (acc[2] as f32) * inv - f32::from(OFFSET_MID_CODE),
+                    ]);
+                }
             }
-            if let Some(codes) = settled {
-                zero_offset = codes;
+            if let Some(mean) = final_mean {
+                zero_offset = [
+                    f32::from(OFFSET_MID_CODE) + mean[0],
+                    f32::from(OFFSET_MID_CODE) + mean[1],
+                    f32::from(OFFSET_MID_CODE) + mean[2],
+                ];
+            } else if let Some(med) = settled_med {
+                zero_offset = [
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[0]),
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[1]),
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[2]),
+                ];
             }
             defmt::info!(
                 "zero_cal n={=u32} a={} b={} c={} fault={=u8}",
-                accepted_n,
+                if final_mean.is_some() {
+                    acc_n
+                } else {
+                    accepted_n
+                },
                 zero_offset[0],
                 zero_offset[1],
                 zero_offset[2],
