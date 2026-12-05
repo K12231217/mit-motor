@@ -32,6 +32,9 @@ use bsp::motor::service_timebase::{self, Timebase as ServiceTimebase};
 use bsp::motor::service_trace::{Trace, TracePins};
 use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
 use contracts::motor::config_hw;
+use contracts::motor::protocol_calib::{
+    window_settled, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
+};
 use contracts::motor::protocol_safety::{
     ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_RAIL_CLIP, FLAG_TRIPPED,
     FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
@@ -68,6 +71,8 @@ static ZERO_N: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_OFF_MILLI: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static SAFETY_TRIPS: AtomicU32 = AtomicU32::new(0);
 static PROMOTIONS: AtomicU32 = AtomicU32::new(0);
+/// 零位标定失败码（`OffsetFault as u8`）；0 = 成功或未执行。
+static CALIB_FAULT: AtomicU32 = AtomicU32::new(0);
 
 /// 跨上下文权威跳闸联锁：`current` 与 `init` 跳闸时 `Release` 置位，
 /// `calib @2` 签发 `PromotionPermit` 前 `Acquire` 检查，消除双监督器 split-brain。
@@ -341,6 +346,24 @@ mod app {
     #[shared]
     struct Shared {}
 
+    /// 零位标定等待上限：驱动唤醒 + 两窗中位数收敛的硬上限。
+    const CALIB_TIMEOUT_US: u32 = 1_500_000;
+    /// 一个 128 拍窗口（6.4 ms）允许的最大机械转角（14 bit 计数，对应约 0.5 rpm × 20 ms）。
+    const CALIB_STILL_COUNTS: u16 = 4;
+
+    /// MT6701 原始 24 bit 帧 → 14 bit 角度（`[19:6]`）。
+    fn encoder_angle(raw: Option<[u8; 3]>) -> Option<u16> {
+        let r = raw?;
+        let v = (u32::from(r[0]) << 16) | (u32::from(r[1]) << 8) | u32::from(r[2]);
+        Some(((v >> 6) & 0x3FFF) as u16)
+    }
+
+    /// 两角度的环形差（0..8192）。
+    fn angle_delta(a: u16, b: u16) -> u16 {
+        let d = (i32::from(a) - i32::from(b)).rem_euclid(16_384) as u16;
+        d.min(16_384 - d)
+    }
+
     #[local]
     struct Local {
         current: CurrentState,
@@ -531,37 +554,87 @@ mod app {
             0.5_f32,
         );
 
-        // 使能态零位：`Trace::init` 打开 DAC1（PA4/PA5）后，三路零流中点整体上移约
-        // +9 LSB（实测 2039→2048，与 MOE 无关）。boot 零偏在 `Trace::init` 之前采，
-        // 直接拿去做导通态采样会让控制环吃到 +10..+20 mA 假电流——与 18 mA 目标信号
-        // 同量级。这里在 `Trace::init` 之后、桥已使能时重采；桥未使能的生产路径不变。
+        // 使能态零位：`Trace::init` 打开 DAC1（PA4/PA5）后三路零流中点会整体上移，
+        // boot 零偏在 `Trace::init` 之前采，直接拿去做导通态采样会给控制环注入
+        // +10..+20 mA 假电流。这里在使能后按“六项门控 + 中位数 + 双窗收敛”重标：
+        // 任意一项失败即关桥并锁存 `CalInvalid`（fail-closed），绝不带错误零位进闭环。
         let mut zero_offset = boot_offset;
+        let mut calib_fault: Option<OffsetFault> = None;
         if bridge_enabled {
-            let mut zsum = [0u32; 3];
-            let mut zn = 0u32;
-            for _ in 0..256 {
+            // 无磁铁台架（hil-enable-zero）没有可用的机械速度，静止判据由编译特性豁免；
+            // 生产构型必须在接入 MT6701 速度估计后才允许使能态标定。
+            let bench_no_magnet = cfg!(feature = "hil-enable-zero");
+            let mut win = OffsetWindow::new();
+            let mut prev_med: Option<[i16; 3]> = None;
+            let mut settled: Option<[i16; 3]> = None;
+            let t0 = service_timebase::now_us();
+            let mut enc_start = encoder_angle(encoder.read_raw(EncoderId::E1));
+            let mut iterations = 0u32;
+            while settled.is_none() && calib_fault.is_none() {
+                iterations = iterations.wrapping_add(1);
+                if iterations > 100_000
+                    || service_timebase::now_us().wrapping_sub(t0) > CALIB_TIMEOUT_US
+                {
+                    calib_fault = Some(OffsetFault::NotSettled);
+                    break;
+                }
                 if let Ok(s) = adc.take_sample() {
-                    zsum[0] += u32::from(s.raw.code[0]);
-                    zsum[1] += u32::from(s.raw.code[1]);
-                    zsum[2] += u32::from(s.raw.code[2]);
-                    zn += 1;
+                    win.push(OffsetInput {
+                        code: s.raw.code,
+                        adc_ok: s.valid_mask == VALID_MASK_ALL,
+                        window_ok: s.window_ok,
+                        nfault_high: !pwm.nfault_low(),
+                        n_sleep_high: pwm.state().n_sleep,
+                        vbus_ok: s.vbus_raw > 0
+                            && u32::from(s.vbus_raw) < u32::from(policy::VBUS_OVP_RAW),
+                        // 逐拍用窗首角度占位；真正的静止判据在窗末统一核验。
+                        encoder_still: true,
+                    });
+                }
+                if win.is_full() {
+                    let enc_end = encoder_angle(encoder.read_raw(EncoderId::E1));
+                    let still = bench_no_magnet
+                        || match (enc_start, enc_end) {
+                            (Some(a), Some(b)) => angle_delta(a, b) <= CALIB_STILL_COUNTS,
+                            _ => false,
+                        };
+                    enc_start = enc_end;
+                    if !still {
+                        calib_fault = Some(OffsetFault::BadWindow);
+                        break;
+                    }
+                    match win.finish() {
+                        Ok(med) => {
+                            if prev_med.is_none_or(|p| window_settled(p, med)) {
+                                settled = Some(med);
+                            } else {
+                                prev_med = Some(med);
+                            }
+                        }
+                        Err(f) => calib_fault = Some(f),
+                    }
+                    win = OffsetWindow::new();
                 }
             }
-            if zn >= 128 {
-                let inv = 1.0 / (zn as f32);
+            if let Some(med) = settled {
                 zero_offset = [
-                    zsum[0] as f32 * inv,
-                    zsum[1] as f32 * inv,
-                    zsum[2] as f32 * inv,
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[0]),
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[1]),
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[2]),
                 ];
             }
             defmt::info!(
-                "zero_cal n={=u32} a={} b={} c={}",
-                zn,
+                "zero_cal n={=u32} a={} b={} c={} fault={=u8}",
+                win.samples() as u32,
                 zero_offset[0],
                 zero_offset[1],
-                zero_offset[2]
+                zero_offset[2],
+                calib_fault.map_or(0u8, |f| f as u8)
             );
+            if calib_fault.is_some() {
+                pwm.coast();
+                bridge_enabled = false;
+            }
         }
 
         let mut sense = SenseParams::nominal();
@@ -582,6 +655,10 @@ mod app {
         }
         if comp.bif {
             latch_trip(&mut safety, TripReason::Comp6Break);
+        }
+        if let Some(fault) = calib_fault {
+            CALIB_FAULT.store(u32::from(fault as u8), Ordering::Relaxed);
+            latch_trip(&mut safety, TripReason::CalInvalid);
         }
 
         let _ = calib::spawn();
