@@ -697,6 +697,9 @@ mod app {
                     current.bridge_enabled = false;
                     let _ = current.safety.latch();
                     SAFETY_INTERLOCK.latch();
+                    // 示波器触发标记：跳闸当拍拉高 PB7（TP_SYNC_FREEZE）并把 DAC1_OUT2
+                    // 推到满码。毛刺到跳闸只隔几 µs，预触发窗口能把模拟波形一起抓下来。
+                    current.trace.freeze();
                     if was_armed {
                         SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
                     }
