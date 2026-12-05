@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Read-only silicon golden traces (Top Iron Plate). Only real hardware captures may carry status SILICON_VERIFIED; never forge or overwrite.",
+  "traces": []
+}

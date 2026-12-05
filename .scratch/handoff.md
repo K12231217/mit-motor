@@ -7,9 +7,11 @@
 
 | ID | 模式 | 目标 | 冻结/基线 | 状态 |
 |---|---|---|---|---|
-| T-015 | B | 20 kHz current task：TIM1_UP → OPAMP/ADC → GainGate 残差 → DAC/TP_SYNC/录波 | T-014 HIL 后 | **HIL PASS（ADC/rate/DAC/freeze；2026-11-28 无电机复跑）**：`adc0≈2039`、`r_lsb∈{-1,0,1}`、`isr_count=20004/s`、`isr_cycles=692`（MOE=0）/1789（MOE=1）；`--enable-zero` 时 `trigger=true locked=true`；TP1=1.2623 V、TP2=2.496 V；六路门极/死区波形未测 |
-| T-014 | B | trace 基础设施：PB6/PB7 TP_SYNC、DAC1_OUT1 残差/OUT2 冻结、TIM5 1 MHz、DWT、512/1536 预/后触发环与 `stride` | T-012 HIL 后 | **HIL: PASS（RTT/寄存器）**：`recorder pre=512 post=1536 len=2048`；stride 1/10 均锁存；物理 DAC/TP_SYNC 未测 |
 | T-016 | A | 编码器 bring-up：SPI1 软件片选 + 两片 MT6701 原始帧（无磁铁、无电机） | T-012 关闭后 | **HIL PASS（SPI/CRC）**：两片各 8/8 帧 CRC 通过；SPI Mode 1 实测（Mode 0/2/3 全 0）；T_PwrUp 后需等 ≥32 ms 再读；`mag=10`（弱场 + 失锁位），无磁铁角度无意义；角度/零位/跳变待装磁铁 |
+| T-017 | B | A 相前端异常 / 零位标定 | T-015 HIL 后 | **2048 漏斗根因 = VREF+ 动态阻抗（10 µF 飞线验证：缺码带消失；外置 CSA/挪零点被驳回）**；**protocol_calib v2 + fail-closed 零位标定已实现**（64 B 双套 LSB 零位、128 拍中位数 + p95−p5/2048 占比 + 双窗收敛 + 5 类故障码；台架烧录后 `CALIB_FAULT=0`、MOE=1、零位 A2035/B2039/C2039）；`verify` 16/17，`tier` 仅差 bench 回执（需提交后重跑）。证据 `.scratch/a-channel-vm-finding.md` §9–§13 |
+
+已关闭：T-014（trace 基础设施 HIL PASS，2026-12-01 物理 TP1/TP2/PB6/PB7 已人测）、
+T-015（20 kHz current task HIL PASS；死区 LA 实测按 ADR-20 暂缓）。
 
 ## 2. 当前工作区
 
@@ -20,6 +22,15 @@
 - 引脚/测试点只查 `docs/hardware-requirements.md` §3.1 / §4.3 / §5；不复制到别处。
 - 架构降熵治理：`docs/architecture/governance.md` 记有轮次 1–13 的熵源、方案、反证与验证；门禁现覆盖 firmware / 根 / xtask / bsp 四个 workspace，`cargo xtask test` 含检查器自测。
 - T-014 环：2048×16 B = 32 KiB `.bss`；512 预 + 1536 后触发；stride=1 → 102.4 ms，stride=10 → 1.024 s（见 `docs/instrumentation.md` §4.2）。
+- **台架供电陷阱（2026-12-05 实测，已闭环）**：KA3005P 输出 OFF（VM=0）时 MCU 仍在运行；万用表实测
+  J-Link 接时 `3V3=3.07 V/TP1=1.248 V`，拔 J-Link USB 后 `3V3=0 V/TP1=0.007 V` ⇒ **逻辑 3V3 由探针供给**。
+  PSU OFF 时 `VBUS=2.564 V`，推断为 3V3 经 U7 buck 体二极管反灌，MP6540 处于 UVLO。
+  **"关电源"不等于板子断电；台架断电必须拔探针。**
+- A 相专题证据与待做实验：`.scratch/a-channel-vm-finding.md`（VM=0 → A/B/C 恒 2048；VM=24 V → 多电平）。
+- extreme 两条线的交付物已收口到 main：`.scratch/extreme/*.md`、`.scratch/patches/{P1-ckmode-sync,P2-dual-rank-pb0}.patch`
+  （两者 `git apply --check` 均通过，未落盘）、`.scratch/extreme/ckmode_compare.py`；源 worktree 为 `K12231217/extreme-{adc,timing}`。
+- 2026-12-04/05 提交：`f9317fa` 黑匣子导出器、`be11b0a` 零矢量保持、`352fcac` 黑匣子/零矢量门禁、`d3a86f2` Trace 后重标零位、`d7ca02d` 跳闸 PB7 标记。
+  最近完整门禁：`cargo xtask verify` 17/17 PASS；`hil-bench` safe-off/enable-zero 均 `pass=true`。
 
 ## 3. HIL
 
@@ -175,8 +186,32 @@ HIL: PASS 2026-12-01 DAC HFSEL 修正（RM0440 Rev 9 Table 191，`hil-bench` saf
 - 人测 A/B：`HFSEL=0b10` 与 `0b00` 两种设置下 `dac 2 4095` 的 TP2 均为 **2.49 V** ⇒ HFSEL 只约束 DOR 更新率，不影响模拟输出；`--boot-freeze` 下 TP2/PB7 两路 **1 s** 脉冲均已在示波器抓到。
 - 边界：HFSEL 只约束 DOR 更新率（≤7 AHB cycles），不改变模拟建立时间；TP2 沿是否变化仍待人复测。
 
+HIL: PASS/OPEN 2026-12-04～05 T-017 A 相零偏（裸板无电机，J-Link V9.70，`bench --enable-zero`）
+
+- `FACT`：PSU 输出 OFF 时 A/B/C 曾恒 2048；PSU 输出 ON（VM=24 V）出现 2031/2035/2048 多电平。
+  **真断电 10 min 40 s（ST-Link 实测 Target 0.003 V）→ 18:04 上电复现**：3.4 s 时 A=2035 主导、P(2048)=0.03，
+  27.5 s 0.13、102.5 s 0.28、152.5 s 0.41、302.5 s 0.50，B/C 全程 2048.0；与 12-04 `warm_10`（321 s，0.48）重合。
+  ⇒ 状态锚定 **VM 使能**，上电后数分钟单调向 2048 收敛；VM UVLO 时 A 恒 2048。17:46 半程实验的"推翻"解读作废。
+- `FACT`：**A 并不收敛到 2048**。同一上电会话 18:13–18:44 长尾采样稳态为 2048≈60%/2035≈25%/2031≈5%/2037≈3%，
+  均值 ≈2043（−5 LSB）；B/C 始终 2048.0。⇒ A 通道有持续的离散零流偏置，非一次性瞬态。
+  注意 `hla_swd` 每点 dump ~40 s、halt 期间 tick 停走，3.1 表的时间轴是累计运行时间而非墙钟。
+- `FACT`：PSU OFF 时 MCU 未断电（SWD `VTarget=3.287 V`，黑匣子 tick 1766.69→1771.70 s 连续），
+  逻辑 3V3 由探针侧供电 ⇒ 此前"断电冷却"实验无效，MCU 从未冷却。
+- `FACT`：VM 使能后同一会话内 P(2048) 随时刻上升（`cold_0` 0.01 → `cold_1..5` 0.17–0.21 → `warm_1` 0.34 → `warm_10` 0.48），
+  但 `cold2` 重新使能后 180 s 在 0.11–0.37 抖动、无单调收敛；温度未直接测量。
+- `FACT`：`CKMODE` 00↔11 的 A/B/A 对照改变 A 分布（mean 2037.07→2032.47、P(2048) 0.157→0.030，回退即恢复）；
+  `SMP` 92.5→24.5 cycles 不改变 A 形态。该结论在未控制 VM/温度前不得单独定性。
+- 证据：`.scratch/a-channel-vm-finding.md`；原始 `.scratch/hil/{cold2_*,pwr_a,pwr_b,cold_*,warm_*,dec_*,decay_*,boot_*}.bin` 与 `.scratch/hil/csv/`。
+- 待做（见文件 §3）：3V3 供电通路确认、VM 冷/热 0–20 s 采样、PB0 有地线示波器、VM 掉电瞬间抓 PB0。
+
 ## 4. 待裁决（人）
 
 - nSLEEP 唤醒时间缺 MP6540HA 手册确认（现实现：`wake` ≤100 ms 轮询 nFAULT，`enable` 另等 1 ms；多次 HIL 未见抖动）。
 - T-013 的 A/C 映射由 HR §3.1 固定（本文件不复写引脚），不作为 HIL 项。
+- **T-017 A 相零偏幅度是否可接受**：使能态 A 比 B/C 低 −13 LSB（≈ −29 mA 等效），且随 VM 使能时间漂移；
+  需决定目标（零位每次使能后重标 / 放宽 `RailClip` / 认定 MP6540 静态特性并只做软件补偿）。证据见 `.scratch/a-channel-vm-finding.md`。
+- ~~3V3 供电通路待确认~~ 已闭环（2026-12-05）：逻辑 3V3 由探针供给，拔探针才真正断电；PSU OFF 时 VM≈2.56 V 反灌。
+- **T-017 还需一次有温度参照的冷/热实验**：VM OFF ≥10 min（3V3 由探针保持 3.07 V）→ VM 24 V → 0–300 s 采样；
+  记录 PSU 电流，最好同时有热电偶/壳温，否则"温度"仍是推断。
+- 已裁决 2026-12-05：跳闸单帧深跌落（`A=25`）暂不追，用户怀疑与断电/VM 瞬态有关；`d7ca02d` 的 PB7 跳闸标记保留备用。
 - 已裁决 2026-11-28：硬件过压 break（只做软件 OVP）、死区（暂不 LA 实测，保持 500 ns）、NTC（不装）→ INDEX §3 ADR-18/19/20；标定档案 `CalibRecord` 48 B 布局、CRC-32、seq A/B 选新与 bank 2 擦写 → `protocol_calib` / `service_calib`（轮次 20 HIL 通过）。

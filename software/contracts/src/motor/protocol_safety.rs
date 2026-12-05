@@ -206,6 +206,8 @@ pub enum TripReason {
     Comp6Break = 12,
     /// `HardFault`。
     HardFault = 13,
+    /// 诊断用：原始码越界触发黑匣子冻结，不属于安全跳闸（桥保持原状态）。
+    Glitch = 14,
 }
 
 impl TripReason {
@@ -226,6 +228,7 @@ impl TripReason {
             11 => Some(Self::CalInvalid),
             12 => Some(Self::Comp6Break),
             13 => Some(Self::HardFault),
+            14 => Some(Self::Glitch),
             _ => None,
         }
     }
@@ -369,7 +372,8 @@ mod tests {
 
         assert_eq!(TripReason::from_u8(0), Some(TripReason::OverCurrentRaw));
         assert_eq!(TripReason::from_u8(13), Some(TripReason::HardFault));
-        assert_eq!(TripReason::from_u8(14), None);
+        assert_eq!(TripReason::from_u8(14), Some(TripReason::Glitch));
+        assert_eq!(TripReason::from_u8(15), None);
 
         let verdict = SafetyVerdict::trip(SafetyState::Tripped, TripReason::KclRho);
         assert!(verdict.is_tripped());

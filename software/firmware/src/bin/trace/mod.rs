@@ -119,6 +119,11 @@ pub struct BlackboxSummary {
 }
 
 /// 放在 `SRAM2` `.uninit.blackbox` 的单写者环形黑匣子。
+///
+/// 布局是固件与外部 dump 工具（`tools/blackbox_export.py`）之间的硬契约：
+/// `repr(C)` 钉死字段顺序，偏移断言把“头部在 `+0`、槽在 `+32`”变成编译期事实；
+/// 导出器额外兼容槽在前的镜像，固件侧只承诺这一种。
+#[repr(C)]
 pub struct Blackbox {
     magic: AtomicU32,
     head: AtomicU32,
@@ -130,6 +135,9 @@ pub struct Blackbox {
     payload_crc: AtomicU32,
     slots: [RawSlot; BLACKBOX_FRAMES],
 }
+
+const _: () = assert!(core::mem::offset_of!(Blackbox, slots) == 32);
+const _: () = assert!(size_of::<Blackbox>() == 32 + BLACKBOX_FRAMES * size_of::<RawSlot>());
 
 impl Blackbox {
     const fn new() -> Self {

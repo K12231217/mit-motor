@@ -3,6 +3,7 @@
 //! Every build / check / size / audit / scope / bench action lives here so IDEs,
 //! agents and CI execute the same code path. Zero external crate dependencies.
 
+mod anchors;
 mod bench_guard;
 mod checks;
 mod circuit;

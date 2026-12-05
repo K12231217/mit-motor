@@ -8,7 +8,10 @@
     ".cargo/config.toml",
     ".github/workflows/",
     "hardware/",
-    "governance/policy.json"
+    "governance/policy.json",
+    "anchors/hardware_golden/",
+    "governance/provenance.json",
+    "software/sim-replay/tests/physics_anchors.rs"
   ],
   "tier2_locked_paths": [
     "software/contracts/",
