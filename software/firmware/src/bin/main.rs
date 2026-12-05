@@ -566,8 +566,9 @@ mod app {
             let bench_no_magnet = cfg!(feature = "hil-enable-zero");
             let mut win = OffsetWindow::new();
             let mut prev_med: Option<[i16; 3]> = None;
-            let mut settled: Option<[i16; 3]> = None;
+            let mut settled: Option<[f32; 3]> = None;
             let t0 = service_timebase::now_us();
+            let mut accepted_n = 0u32;
             let mut enc_start = encoder_angle(encoder.read_raw(EncoderId::E1));
             let mut iterations = 0u32;
             while settled.is_none() && calib_fault.is_none() {
@@ -606,7 +607,14 @@ mod app {
                     match win.finish() {
                         Ok(med) => {
                             if prev_med.is_none_or(|p| window_settled(p, med)) {
-                                settled = Some(med);
+                                // 判定用中位数，运行态用均值（与 zero_chk 统计口径一致）。
+                                accepted_n = win.samples() as u32;
+                                let mean = win.mean_lsb();
+                                settled = Some([
+                                    f32::from(OFFSET_MID_CODE) + mean[0],
+                                    f32::from(OFFSET_MID_CODE) + mean[1],
+                                    f32::from(OFFSET_MID_CODE) + mean[2],
+                                ]);
                             } else {
                                 prev_med = Some(med);
                             }
@@ -616,16 +624,12 @@ mod app {
                     win = OffsetWindow::new();
                 }
             }
-            if let Some(med) = settled {
-                zero_offset = [
-                    f32::from(OFFSET_MID_CODE) + f32::from(med[0]),
-                    f32::from(OFFSET_MID_CODE) + f32::from(med[1]),
-                    f32::from(OFFSET_MID_CODE) + f32::from(med[2]),
-                ];
+            if let Some(codes) = settled {
+                zero_offset = codes;
             }
             defmt::info!(
                 "zero_cal n={=u32} a={} b={} c={} fault={=u8}",
-                win.samples() as u32,
+                accepted_n,
                 zero_offset[0],
                 zero_offset[1],
                 zero_offset[2],

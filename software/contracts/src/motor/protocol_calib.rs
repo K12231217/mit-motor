@@ -289,6 +289,26 @@ impl OffsetWindow {
         self.n >= OFFSET_WINDOW_SAMPLES
     }
 
+    /// 窗内三相算术均值（相对 2048 的 LSB）；调用方必须先通过 [`Self::finish`] 的质量判定。
+    ///
+    /// 中位数用于判定（抗 2048 吸附），均值用于运行态零位（与 `zero_chk` 的统计口径一致）。
+    pub fn mean_lsb(&self) -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        if self.n == 0 {
+            return out;
+        }
+        for (phase, slot) in self.buf.iter().enumerate() {
+            let mut sum = 0u32;
+            for v in slot.iter().take(self.n) {
+                sum += u32::from(*v);
+            }
+            if let Some(cell) = out.get_mut(phase) {
+                *cell = (sum as f32) / (self.n as f32) - f32::from(OFFSET_MID_CODE);
+            }
+        }
+        out
+    }
+
     /// 计算零位（相对 2048 的 LSB），并按窗质量与物理包络判定。
     pub fn finish(self) -> Result<[i16; 3], OffsetFault> {
         if self.n < OFFSET_MIN_SAMPLES {
