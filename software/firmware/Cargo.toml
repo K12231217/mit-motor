@@ -42,6 +42,9 @@ default = []
 hil-boot-freeze = []
 # HIL-only: enable TIM1 with zero modulation (no motor, current-limited).
 hil-enable-zero = []
+# HIL-only: 25 Hz / 5 V open-loop rotating voltage vector for C2208 bench
+# validation; auto-coasts after 3 s.
+hil-open-loop = []
 # HIL-only: drive EncoderMonitor with live frames plus precomputed valid frames
 # (weak field / jump / zero-frame / latch paths). No magnet needed.
 hil-encoder-fsm = []

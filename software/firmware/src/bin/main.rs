@@ -15,6 +15,9 @@
 #![no_main]
 #![no_std]
 
+#[cfg(all(feature = "hil-enable-zero", feature = "hil-open-loop"))]
+compile_error!("hil-enable-zero and hil-open-loop cannot be enabled together");
+
 mod trace;
 
 use core::panic::PanicInfo;
@@ -22,7 +25,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use algorithms::motor::config_policy as policy;
 use algorithms::{TlsGainGate, TlsGateStatus, TlsSampleInput, WK4310H};
-use bsp::motor::bus_adc::{Adc, AdcPins, VALID_MASK_ALL};
+use bsp::motor::bus_adc::{vrefbuf_csr, Adc, AdcPins, VALID_MASK_ALL};
 use bsp::motor::bus_comp;
 use bsp::motor::bus_encoder::{Encoder, EncoderId, EncoderPins};
 use bsp::motor::bus_pwm::{emergency_moe_off, Pwm, PwmPins};
@@ -33,19 +36,27 @@ use bsp::motor::service_trace::{Trace, TracePins};
 use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
 use contracts::motor::config_hw;
 use contracts::motor::protocol_calib::{
-    window_settled, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
+    state_mismatch, DualWindowSettler, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
 };
 use contracts::motor::protocol_safety::{
     ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_FROZEN, FLAG_RAIL_CLIP,
     FLAG_TRIPPED, FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
-use contracts::motor::protocol_types::{DqTarget, Duty};
+#[cfg(not(feature = "hil-open-loop"))]
+use contracts::motor::protocol_types::DqTarget;
+use contracts::motor::protocol_types::Duty;
 use cortex_m_rt::{exception, ExceptionFrame};
 use defmt_rtt as _;
 use embassy_stm32::pac::{RCC, TIM1 as TIM1_REGS};
-use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
+#[cfg(not(feature = "hil-open-loop"))]
+use foc_fast_core::motor::chain_fast::FastInput;
+use foc_fast_core::motor::chain_fast::FastLoop;
+#[cfg(feature = "hil-open-loop")]
+use foc_fast_core::motor::chain_foc::inverse_park;
 use foc_fast_core::motor::chain_sampling::{SampleClass, WindowMask};
 use foc_fast_core::motor::chain_sense::SenseParams;
+#[cfg(feature = "hil-open-loop")]
+use foc_fast_core::motor::chain_svpwm::{normalize_volts_with_inv, space_vector_pwm};
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetyInterlock, SafetySupervisor};
 use rtic::app;
 use rtic_monotonics::systick::prelude::*;
@@ -54,6 +65,18 @@ systick_monotonic!(Mono, 1_000);
 
 /// ISR 周期预算，单位 CPU cycles（25 µs × 170 MHz = 4250 cycles）。
 const ISR_BUDGET_CYCLES: u32 = ISR_BUDGET_US * (SYS_CLK_HZ / 1_000_000);
+
+/// `hil-open-loop` 台架参数：78.125 Hz（256 拍 = 1 整电周期）、6.2 V 幅值、3 s 自动滑行。
+#[cfg(feature = "hil-open-loop")]
+const OL_V_TARGET_V: f32 = 6.2;
+#[cfg(feature = "hil-open-loop")]
+const OL_RAMP_TICKS: u32 = 4_000;
+#[cfg(feature = "hil-open-loop")]
+const OL_FREEZE_TICK: u32 = 30_000;
+#[cfg(feature = "hil-open-loop")]
+const OL_STOP_TICK: u32 = 60_000;
+#[cfg(feature = "hil-open-loop")]
+const OL_DTHETA_RAD: f32 = core::f32::consts::TAU * 78.125 / 20_000.0;
 
 static ADC_ERRORS: AtomicU32 = AtomicU32::new(0);
 static OVP_TRIPPED: AtomicU32 = AtomicU32::new(0);
@@ -75,6 +98,33 @@ static PROMOTIONS: AtomicU32 = AtomicU32::new(0);
 static CALIB_FAULT: AtomicU32 = AtomicU32::new(0);
 /// 诊断用毛刺计数：原始码越界（仅无电机台架使能）。
 static GLITCH_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// `hil-open-loop`：标定闸门最近结论与 pm 增益，供 RTT 观察。
+#[cfg(feature = "hil-open-loop")]
+static OL_TLS_STATUS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "hil-open-loop")]
+static OL_GAIN_PPM: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// `hil-open-loop`：0.2–3.0 s 内逐相原始码极值（ISR 单写者）。
+#[cfg(feature = "hil-open-loop")]
+static OL_MIN_A: AtomicU32 = AtomicU32::new(4_095);
+#[cfg(feature = "hil-open-loop")]
+static OL_MIN_B: AtomicU32 = AtomicU32::new(4_095);
+#[cfg(feature = "hil-open-loop")]
+static OL_MIN_C: AtomicU32 = AtomicU32::new(4_095);
+#[cfg(feature = "hil-open-loop")]
+static OL_MAX_A: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "hil-open-loop")]
+static OL_MAX_B: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "hil-open-loop")]
+static OL_MAX_C: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "hil-open-loop")]
+static OL_SPIKE_N: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "hil-open-loop")]
+static OL_SPIKE_CNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "hil-open-loop")]
+static OL_SPIKE_MAX_KCL: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "hil-open-loop")]
+static OL_STATUS_HIST: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
 
 /// 跨上下文权威跳闸联锁：`current` 与 `init` 跳闸时 `Release` 置位，
 /// `calib @2` 签发 `PromotionPermit` 前 `Acquire` 检查，消除双监督器 split-brain。
@@ -245,6 +295,7 @@ fn calibration_window_mask(duty: Duty) -> WindowMask {
     }
 }
 
+#[cfg(not(feature = "hil-open-loop"))]
 #[inline(never)]
 fn run_fast_step(fast: &mut FastLoop, code: [u16; 3], vbus_raw: u16) -> Duty {
     let vbus_v = (f32::from(vbus_raw) * config_hw::VBUS_MV_PER_LSB) * 0.001_f32;
@@ -286,6 +337,32 @@ fn milli(x: f32) -> i32 {
 fn store_active_offset(off: [f32; 3]) {
     for (i, v) in off.iter().enumerate() {
         ACTIVE_OFF_MILLI[i].store(milli(*v) as u32, Ordering::Relaxed);
+    }
+}
+
+/// `hil-open-loop`：把三相相对增益换算成 ppm 后发布给 RTT。
+#[cfg(feature = "hil-open-loop")]
+#[inline]
+fn store_gain_ppm(gain: [f32; 3]) {
+    for (slot, g) in OL_GAIN_PPM.iter().zip(gain) {
+        slot.store((g * 1_000_000.0) as u32, Ordering::Relaxed);
+    }
+}
+
+/// `hil-open-loop`：ISR 单写者更新逐相原始码极值。
+#[cfg(feature = "hil-open-loop")]
+#[inline]
+fn track_open_loop_extremes(code: [u16; 3]) {
+    let mins = [&OL_MIN_A, &OL_MIN_B, &OL_MIN_C];
+    let maxs = [&OL_MAX_A, &OL_MAX_B, &OL_MAX_C];
+    for (i, c) in code.iter().enumerate() {
+        let v = u32::from(*c);
+        if v < mins[i].load(Ordering::Relaxed) {
+            mins[i].store(v, Ordering::Relaxed);
+        }
+        if v > maxs[i].load(Ordering::Relaxed) {
+            maxs[i].store(v, Ordering::Relaxed);
+        }
     }
 }
 
@@ -348,6 +425,12 @@ mod app {
         window_mask: WindowMask,
         /// 活动标定快照的零拷贝落点；只有 `sync_calibration` 写。
         cal_snapshot: ActiveCalibration,
+        /// `hil-open-loop`：开环转动累加拍数。
+        #[cfg(feature = "hil-open-loop")]
+        ol_tick: u32,
+        /// `hil-open-loop`：当前开环电角度，单位 rad。
+        #[cfg(feature = "hil-open-loop")]
+        ol_theta_rad: f32,
     }
 
     #[shared]
@@ -362,11 +445,16 @@ mod app {
     /// 收敛后用于运行态零位的稳态样本数（4096 × 50 µs ≈ 205 ms）。
     const CALIB_FINAL_SAMPLES: u32 = 4096;
 
-    /// MT6701 原始 24 bit 帧 → 14 bit 角度（`[19:6]`）。
+    /// MT6701 原始 24 bit 帧 → 14 bit 角度（`D[13:0] = word[23:10]`）。
+    ///
+    /// 复用 `service_encoder::frame::parse`：CRC-6 失败或 `Mg[3]`（角度无效）都必须拒绝，
+    /// 绝不把打包位当角度。
     fn encoder_angle(raw: Option<[u8; 3]>) -> Option<u16> {
-        let r = raw?;
-        let v = (u32::from(r[0]) << 16) | (u32::from(r[1]) << 8) | u32::from(r[2]);
-        Some(((v >> 6) & 0x3FFF) as u16)
+        let frame = algorithms::parse(raw?).ok()?;
+        if frame.is_locked() {
+            return None;
+        }
+        Some(frame.angle_raw)
     }
 
     /// 两角度的环形差（0..8192）。
@@ -449,11 +537,15 @@ mod app {
             pb11: p.PB11,
         }) else {
             emergency_moe_off();
-            defmt::error!("adc init failed");
+            defmt::error!("adc init failed vrefbuf_csr=0x{=u32:x}", vrefbuf_csr());
             loop {
                 cortex_m::asm::wfi();
             }
         };
+        defmt::info!(
+            "vrefbuf_csr=0x{=u32:x} (expect 0x19: VRS=01 VRR=1 HIZ=0 ENVR=1)",
+            vrefbuf_csr()
+        );
 
         // 3. 启动 VBUS 合理性自检（实物 D2 已拆，防止分压悬空/过压带病上电）。
         let vbus_boot = adc.read_vbus_blocking().unwrap_or(4_095);
@@ -497,13 +589,51 @@ mod app {
         let e2_ok = encoder.read_raw(EncoderId::E2).is_some();
         defmt::info!("enc_init e1={} e2={}", e1_ok, e2_ok);
 
-        // 6. 唤醒驱动并采集 32 拍零偏（保持 MOE=0）。
+        // 6. 初始化示波器 DAC1（PA4/PA5）。必须早于任何零位采样：DAC1 打开会让三路
+        //    零流中点整体上移，只有让 nSLEEP=0 基线、唤醒后 boot 零偏与使能态零位
+        //    都经历同一 DAC 状态，`state_mismatch` 的比较才有物理意义。
+        let trace = Trace::init(
+            TracePins {
+                dac: p.DAC1,
+                dac_out1: p.PA4,
+                dac_out2: p.PA5,
+                sync_loop: p.PB6,
+                sync_freeze: p.PB7,
+            },
+            0.5_f32,
+        );
+
+        // 7. nSLEEP=0 / MOE=0（驱动休眠）真实安全关断基线：32 拍均值四舍五入到整数 LSB。
+        //    这是 `state_mismatch` 的唯一可信 safe_off；唤醒后的 boot_offset 已含驱动下拉，
+        //    拿来当 safe_off 会在健康板上误跳闸。
+        let mut sleep_sum = [0u32; 3];
+        let mut sleep_count = 0u32;
+        for _ in 0..32 {
+            if let Ok(s) = adc.take_sample_init() {
+                sleep_sum[0] += u32::from(s.raw.code[0]);
+                sleep_sum[1] += u32::from(s.raw.code[1]);
+                sleep_sum[2] += u32::from(s.raw.code[2]);
+                sleep_count += 1;
+            }
+        }
+        let sleep_offset_lsb: Option<[i16; 3]> = if sleep_count > 0 {
+            let half = sleep_count / 2;
+            Some([
+                ((sleep_sum[0] + half) / sleep_count) as i16 - OFFSET_MID_CODE,
+                ((sleep_sum[1] + half) / sleep_count) as i16 - OFFSET_MID_CODE,
+                ((sleep_sum[2] + half) / sleep_count) as i16 - OFFSET_MID_CODE,
+            ])
+        } else {
+            None
+        };
+
+        // 8. 唤醒驱动并采集 32 拍零偏（保持 MOE=0）。
         let wake_ok = pwm.wake().is_ok();
         let mut sum = [0u32; 3];
         let mut count = 0u32;
         if wake_ok {
             for _ in 0..32 {
-                if let Ok(s) = adc.take_sample() {
+                if let Ok(s) = adc.take_sample_init() {
                     sum[0] += u32::from(s.raw.code[0]);
                     sum[1] += u32::from(s.raw.code[1]);
                     sum[2] += u32::from(s.raw.code[2]);
@@ -532,7 +662,7 @@ mod app {
         );
 
         let mut bridge_enabled = false;
-        if cfg!(feature = "hil-enable-zero")
+        if cfg!(any(feature = "hil-enable-zero", feature = "hil-open-loop"))
             && wake_ok
             && vbus_plausible
             && !comp.bif
@@ -554,29 +684,19 @@ mod app {
             ps.n_sleep
         );
 
-        let trace = Trace::init(
-            TracePins {
-                dac: p.DAC1,
-                dac_out1: p.PA4,
-                dac_out2: p.PA5,
-                sync_loop: p.PB6,
-                sync_freeze: p.PB7,
-            },
-            0.5_f32,
-        );
-
-        // 使能态零位：`Trace::init` 打开 DAC1（PA4/PA5）后三路零流中点会整体上移，
-        // boot 零偏在 `Trace::init` 之前采，直接拿去做导通态采样会给控制环注入
-        // +10..+20 mA 假电流。这里在使能后按“六项门控 + 中位数 + 双窗收敛”重标：
+        // 使能态零位：DAC1 已在本函数前段打开，三次采样（sleep/boot/enable）处于同一
+        // 模拟状态。使能后按“六项门控 + 中位数 + 双窗收敛 + nSLEEP=0 基线一致性”重标：
         // 任意一项失败即关桥并锁存 `CalInvalid`（fail-closed），绝不带错误零位进闭环。
         let mut zero_offset = boot_offset;
         let mut calib_fault: Option<OffsetFault> = None;
         if bridge_enabled {
-            // 无磁铁台架（hil-enable-zero）没有可用的机械速度，静止判据由编译特性豁免；
-            // 生产构型必须在接入 MT6701 速度估计后才允许使能态标定。
-            let bench_no_magnet = cfg!(feature = "hil-enable-zero");
+            #[cfg(feature = "hil-open-loop")]
+            cortex_m::asm::delay(8_500_000);
+            // 无磁铁台架（hil-enable-zero / hil-open-loop）没有可用的机械速度，静止判据
+            // 由编译特性豁免；生产构型必须在接入 MT6701 速度估计后才允许使能态标定。
+            let bench_no_magnet = cfg!(any(feature = "hil-enable-zero", feature = "hil-open-loop"));
             let mut win = OffsetWindow::new();
-            let mut prev_med: Option<[i16; 3]> = None;
+            let mut settler = DualWindowSettler::new();
             let mut settled_med: Option<[i16; 3]> = None;
             // 判定用中位数；运行态零位用稳态窗口的均值（与 zero_chk 统计口径一致）。
             let mut acc = [0u64; 3];
@@ -595,7 +715,7 @@ mod app {
                     calib_fault = Some(OffsetFault::NotSettled);
                     break;
                 }
-                if let Ok(s) = adc.take_sample() {
+                if let Ok(s) = adc.take_sample_init() {
                     let input = OffsetInput {
                         code: s.raw.code,
                         adc_ok: s.valid_mask == VALID_MASK_ALL,
@@ -630,17 +750,27 @@ mod app {
                     }
                     match win.finish() {
                         Ok(med) => {
-                            if prev_med.is_none_or(|p| window_settled(p, med)) {
-                                settled_med = Some(med);
+                            if let Some(settled) = settler.step(med) {
+                                // 使能态中位数若仍贴着 nSLEEP=0 基线，说明 MOE=1 但没有
+                                // 预期驱动下拉（VM 未上电/驱动未真正唤醒）。立即 fail-closed，
+                                // 不浪费 4096 拍累加，也不覆盖 zero_offset。
+                                if sleep_offset_lsb
+                                    .is_none_or(|sleep| state_mismatch(settled, sleep))
+                                {
+                                    calib_fault = Some(OffsetFault::StateMismatch);
+                                    break;
+                                }
+                                settled_med = Some(settled);
                                 accepted_n = win.samples() as u32;
                                 acc_start_us = service_timebase::now_us();
                                 acc = [0u64; 3];
                                 acc_n = 0;
-                            } else {
-                                prev_med = Some(med);
                             }
                         }
-                        Err(f) => calib_fault = Some(f),
+                        Err(f) => {
+                            settler.reset();
+                            calib_fault = Some(f);
+                        }
                     }
                     win = OffsetWindow::new();
                 }
@@ -668,18 +798,20 @@ mod app {
                     ]);
                 }
             }
-            if let Some(mean) = final_mean {
-                zero_offset = [
-                    f32::from(OFFSET_MID_CODE) + mean[0],
-                    f32::from(OFFSET_MID_CODE) + mean[1],
-                    f32::from(OFFSET_MID_CODE) + mean[2],
-                ];
-            } else if let Some(med) = settled_med {
-                zero_offset = [
-                    f32::from(OFFSET_MID_CODE) + f32::from(med[0]),
-                    f32::from(OFFSET_MID_CODE) + f32::from(med[1]),
-                    f32::from(OFFSET_MID_CODE) + f32::from(med[2]),
-                ];
+            if calib_fault.is_none() {
+                if let Some(mean) = final_mean {
+                    zero_offset = [
+                        f32::from(OFFSET_MID_CODE) + mean[0],
+                        f32::from(OFFSET_MID_CODE) + mean[1],
+                        f32::from(OFFSET_MID_CODE) + mean[2],
+                    ];
+                } else if let Some(med) = settled_med {
+                    zero_offset = [
+                        f32::from(OFFSET_MID_CODE) + f32::from(med[0]),
+                        f32::from(OFFSET_MID_CODE) + f32::from(med[1]),
+                        f32::from(OFFSET_MID_CODE) + f32::from(med[2]),
+                    ];
+                }
             }
             defmt::info!(
                 "zero_cal n={=u32} a={} b={} c={} fault={=u8}",
@@ -748,6 +880,10 @@ mod app {
                     last_duty: Duty::Coast,
                     window_mask: WindowMask { valid: [false; 3] },
                     cal_snapshot: ActiveCalibration::default(),
+                    #[cfg(feature = "hil-open-loop")]
+                    ol_tick: 0,
+                    #[cfg(feature = "hil-open-loop")]
+                    ol_theta_rad: 0.0,
                 },
                 tls_gate: TlsGainGate::new_with_offset(zero_offset),
                 promo_gen: 0,
@@ -831,6 +967,8 @@ mod app {
                 });
 
                 let mut tripped = verdict.is_tripped();
+                #[cfg(feature = "hil-open-loop")]
+                let mut ol_freeze: Option<TripReason> = None;
                 if tripped {
                     current.pwm.coast();
                     current.bridge_enabled = false;
@@ -846,15 +984,84 @@ mod app {
                     // 3. 同步活动标定快照。
                     sync_calibration(current);
                     // 4. 控制面 F → validate_duty → CCR。
-                    //
-                    // `hil-enable-zero` 是无电机零矢量台架工况，必须保持 50% 共导矢量：
-                    // 空载下电流环只会对采样偏置积分（实测 CCR 漂到 0.20/0.52/0.80），
-                    // 把"零矢量"跑成大电压矢量，三相采样窗随之作废。
+                    // `hil-enable-zero` 必须保持 50% 共导零矢量：空载电流环只会对采样偏置
+                    // 积分，把零矢量跑成大电压矢量后三相采样窗作废。
+                    // `hil-open-loop` 不闭环：25 Hz / 5 V 电压矢量，3 s 后自动 Coast。
                     let duty = if current.bridge_enabled {
                         if cfg!(feature = "hil-enable-zero") {
                             Duty::zero_modulation()
                         } else {
-                            run_fast_step(&mut current.fast, sample.raw.code, sample.vbus_raw)
+                            #[cfg(feature = "hil-open-loop")]
+                            {
+                                if current.ol_tick >= OL_STOP_TICK {
+                                    current.pwm.coast();
+                                    current.bridge_enabled = false;
+                                    Duty::Coast
+                                } else {
+                                    let v_mag = if current.ol_tick >= OL_RAMP_TICKS {
+                                        OL_V_TARGET_V
+                                    } else {
+                                        OL_V_TARGET_V * (current.ol_tick as f32)
+                                            / (OL_RAMP_TICKS as f32)
+                                    };
+                                    current.ol_theta_rad += OL_DTHETA_RAD;
+                                    if current.ol_theta_rad >= core::f32::consts::TAU {
+                                        current.ol_theta_rad -= core::f32::consts::TAU;
+                                    }
+                                    let vbus_v = f32::from(sample.vbus_raw)
+                                        * config_hw::VBUS_MV_PER_LSB
+                                        * 0.001;
+                                    let vbus_v = if vbus_v < 1.0 { 1.0 } else { vbus_v };
+                                    let ab = inverse_park(v_mag, 0.0, current.ol_theta_rad);
+                                    let duty = match normalize_volts_with_inv(
+                                        ab.alpha_v,
+                                        ab.beta_v,
+                                        1.0 / vbus_v,
+                                    ) {
+                                        Some((alpha, beta)) => {
+                                            let [a, b, c] = space_vector_pwm(alpha, beta);
+                                            Duty::Pwm { a, b, c }
+                                        }
+                                        None => Duty::Coast,
+                                    };
+                                    current.ol_tick = current.ol_tick.wrapping_add(1);
+                                    if current.ol_tick >= OL_RAMP_TICKS
+                                        && current.ol_tick < OL_STOP_TICK
+                                    {
+                                        track_open_loop_extremes(sample.raw.code);
+                                    }
+                                    if current.ol_tick == OL_FREEZE_TICK {
+                                        ol_freeze = Some(TripReason::Glitch);
+                                    }
+                                    // 统计全 2.8 s（56 000 拍）内三相共模尖峰频次、最大幅值及当拍 TIM1_CNT/DIR。
+                                    let kcl_lsb = (i32::from(sample.raw.code[0]) - 2040)
+                                        + (i32::from(sample.raw.code[1]) - 2040)
+                                        + (i32::from(sample.raw.code[2]) - 2040);
+                                    if current.ol_tick >= OL_RAMP_TICKS
+                                        && current.ol_tick < OL_STOP_TICK
+                                        && kcl_lsb > 45
+                                    {
+                                        let prev_n = OL_SPIKE_N.fetch_add(1, Ordering::Relaxed);
+                                        if prev_n == 0 {
+                                            let dir = u32::from(TIM1_REGS.cr1().read().dir() as u8);
+                                            OL_SPIKE_CNT.store(
+                                                (dir << 16) | u32::from(sample.tim1_cnt),
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        let cur_kcl = kcl_lsb as u32;
+                                        if cur_kcl > OL_SPIKE_MAX_KCL.load(Ordering::Relaxed) {
+                                            OL_SPIKE_MAX_KCL.store(cur_kcl, Ordering::Relaxed);
+                                        }
+                                        current.trace.freeze();
+                                    }
+                                    duty
+                                }
+                            }
+                            #[cfg(not(feature = "hil-open-loop"))]
+                            {
+                                run_fast_step(&mut current.fast, sample.raw.code, sample.vbus_raw)
+                            }
                         }
                     } else {
                         Duty::Coast
@@ -892,7 +1099,14 @@ mod app {
                 } else if glitch {
                     Some(TripReason::Glitch)
                 } else {
-                    None
+                    #[cfg(feature = "hil-open-loop")]
+                    {
+                        ol_freeze
+                    }
+                    #[cfg(not(feature = "hil-open-loop"))]
+                    {
+                        None
+                    }
                 };
                 push_trace_and_queue(sample.raw.tick, sample.raw.code, status, freeze_reason);
             }
@@ -952,6 +1166,17 @@ mod app {
             while let Some(input) = CALIB_QUEUE.pop() {
                 let status = gate.step(input);
                 CALIB_STEPS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "hil-open-loop")]
+                {
+                    let idx = status as usize;
+                    OL_TLS_STATUS.store(idx as u32, Ordering::Relaxed);
+                    if let Some(slot) = OL_STATUS_HIST.get(idx) {
+                        slot.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(est) = gate.last_estimate() {
+                        store_gain_ppm(est);
+                    }
+                }
                 if status == TlsGateStatus::Ready {
                     if let Some(candidate) = gate.candidate() {
                         let next_gen = generation.wrapping_add(1);
@@ -968,6 +1193,8 @@ mod app {
                         if published {
                             *generation = next_gen;
                             PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "hil-open-loop")]
+                            store_gain_ppm(active.gain);
                         }
                     }
                 }
@@ -979,6 +1206,28 @@ mod app {
     /// 最低优先级 RTT 摘要导出任务（与 `cargo xtask bench` 解析格式兼容）。
     #[task(priority = 1)]
     async fn monitor(_cx: monitor::Context) {
+        #[cfg(feature = "hil-open-loop")]
+        for sec in 1..=3u32 {
+            Mono::delay(1_000.millis()).await;
+            trace::BLACKBOX.seal_if_pending();
+            let _bb = trace::BLACKBOX.summary();
+            defmt::info!(
+                "open_loop sec={=u32} promo={=u32} g_ppm={=u32},{=u32},{=u32} spk_n={=u32} hist=PE:{=u32},FLT:{=u32},RL:{=u32},HO:{=u32},CP:{=u32},RDY:{=u32}",
+                sec,
+                PROMOTIONS.load(Ordering::Relaxed),
+                OL_GAIN_PPM[0].load(Ordering::Relaxed),
+                OL_GAIN_PPM[1].load(Ordering::Relaxed),
+                OL_GAIN_PPM[2].load(Ordering::Relaxed),
+                OL_SPIKE_N.load(Ordering::Relaxed),
+                OL_STATUS_HIST[1].load(Ordering::Relaxed),
+                OL_STATUS_HIST[2].load(Ordering::Relaxed),
+                OL_STATUS_HIST[3].load(Ordering::Relaxed),
+                OL_STATUS_HIST[4].load(Ordering::Relaxed),
+                OL_STATUS_HIST[5].load(Ordering::Relaxed),
+                OL_STATUS_HIST[6].load(Ordering::Relaxed)
+            );
+        }
+        #[cfg(not(feature = "hil-open-loop"))]
         Mono::delay(1_000.millis()).await;
         trace::BLACKBOX.seal_if_pending();
         let bb = trace::BLACKBOX.summary();

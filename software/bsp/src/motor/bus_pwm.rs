@@ -113,7 +113,7 @@ pub struct Pwm {
 }
 
 impl Pwm {
-    /// 配置 TIM1：20 kHz 中心对齐、PWM1、500 ns 死区、`AOE = 0`、输出关闭。
+    /// 配置 TIM1：20 kHz 中心对齐、PWM2、[`PWM_DEADTIME_NS`] 死区、`AOE = 0`、输出关闭。
     ///
     /// 结束后 `nSLEEP` 低、`MOE = 0`，六路按 `CR2.OISx` 为低（`OSSI/OSSR = idle`）。
     pub fn init(tim: TIM1, pins: PwmPins) -> Self {

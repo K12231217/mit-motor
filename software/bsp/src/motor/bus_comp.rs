@@ -133,7 +133,12 @@ pub fn clear_break_if_safe() -> bool {
     if comp6_output_high() {
         return false;
     }
-    TIM1.sr().modify(|w| w.set_bif(false));
+    // `TIM1_SR` 全为 rc_w0：写 1 保持，写 0 清除。整字写 `!BIF` 而不是读改写，
+    // 避免把读回瞬间硬件置起的 `UIF`/`CCxIF` 一并写 0（RM0440 §29.4.5）。
+    TIM1.sr().write(|w| {
+        w.0 = u32::MAX;
+        w.set_bif(false);
+    });
     !break_flag()
 }
 
