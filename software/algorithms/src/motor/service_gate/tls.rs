@@ -79,6 +79,10 @@ pub struct TlsGainGate {
     ring_len: u8,
     // 连续“不适合标定”的单拍（2-of-3 重建/替身帧）计数。
     skip_run: u16,
+    // 连续单拍共模冲激计数（>= 2 拍立刻按持续故障判 FaultSeparated）。
+    impulse_run: u8,
+    // 当前 256 拍窗口内已跳过的孤立冲激总数（超预算按异常噪声判 FaultSeparated）。
+    window_impulses: u8,
     // 上一次已发布的加权增益，用于限速跟踪。
     tracked: Option<[f32; 3]>,
     // 首次冷启动 `Ready` 时锁定的锚点；跟踪更新绝不滑动它，只有 `reset()` 清空。
@@ -119,6 +123,8 @@ impl TlsGainGate {
             ring: [[0.0; 3]; 5],
             ring_len: 0,
             skip_run: 0,
+            impulse_run: 0,
+            window_impulses: 0,
             tracked: None,
             anchor: None,
             boot_offset,
@@ -197,6 +203,17 @@ impl TlsGainGate {
             return self.fault_sample();
         }
 
+        // 进 256 拍散度矩阵累加前的单拍共模 / KCL 离群点过滤：
+        // 1) 首拍无前值时，拦截明显单拍 KCL 尖峰（|r| > 40 LSB 且占比 > 20%）；
+        // 2) 有前值时，拦截三相同号共模齐跳（> ±6 LSB）或单拍 KCL 突跳（|Δr| > 24 LSB）。
+        // 孤立 1 拍跳过并冻结 prev_code，不污染 sxx、不清 5 窗环；
+        // 连续 >= 2 拍则按真实阶跃/故障放行给累加器与后续闸门（三相同号持续共模或单窗超 6 拍直接判 FaultSeparated）。
+        let [o0, o1, o2] = self.boot_offset_code;
+        let d0 = i64::from(ca) - o0;
+        let d1 = i64::from(cb) - o1;
+        let d2 = i64::from(cc) - o2;
+        let r_abs = (d0 + d1 + d2).abs();
+        let d_sum = d0.abs() + d1.abs() + d2.abs();
         if self.have_prev {
             let jumped = code.iter().zip(self.prev_code.iter()).any(|(cur, prev)| {
                 let delta = i32::from(*cur) - i32::from(*prev);
@@ -205,10 +222,29 @@ impl TlsGainGate {
             if jumped {
                 return self.fault_sample();
             }
+            let da = i32::from(ca) - i32::from(self.prev_code[0]);
+            let db = i32::from(cb) - i32::from(self.prev_code[1]);
+            let dc = i32::from(cc) - i32::from(self.prev_code[2]);
+            let dr = da + db + dc;
+            let pos_hi = u8::from(da > 6) + u8::from(db > 6) + u8::from(dc > 6);
+            let neg_hi = u8::from(da < -6) + u8::from(db < -6) + u8::from(dc < -6);
+            let same_sign_cm = pos_hi == 3 || neg_hi == 3;
+            let kcl_outlier = (dr > 24 && pos_hi >= 2 && da > -8 && db > -8 && dc > -8)
+                || (dr < -24 && neg_hi >= 2 && da < 8 && db < 8 && dc < 8);
+            if same_sign_cm || kcl_outlier {
+                if let Some(status) = self.handle_outlier(same_sign_cm || kcl_outlier) {
+                    return status;
+                }
+            }
+        } else if r_abs > 40 && r_abs * 5 > d_sum {
+            if let Some(status) = self.handle_outlier(false) {
+                return status;
+            }
         }
         self.prev_code = code;
         self.have_prev = true;
         self.skip_run = 0;
+        self.impulse_run = 0;
 
         self.accumulate(code);
         if self.n < policy::TLS_WINDOW_SAMPLES {
@@ -229,11 +265,30 @@ impl TlsGainGate {
         self.status
     }
 
+    // 单拍离群点处理：
+    // - 孤立 1 拍且本窗累计 <= 6 拍：返回 Some(Warmup) 跳过当拍并保持 prev_code；
+    // - 连续 >= 2 拍的三相同号共模或单窗超 6 拍：立刻清环报 FaultSeparated；
+    // - 连续 >= 2 拍的非同号 KCL 跳变（如单相增益阶跃）：返回 None 放行进窗口，由窗口级
+    //   KCL/限速闸门精确判别 FaultSeparated vs RateLimited。
+    fn handle_outlier(&mut self, same_sign_cm: bool) -> Option<TlsGateStatus> {
+        self.impulse_run = self.impulse_run.saturating_add(1);
+        self.window_impulses = self.window_impulses.saturating_add(1);
+        if self.window_impulses > 6 || (same_sign_cm && self.impulse_run >= 2) {
+            return Some(self.fault_sample());
+        }
+        if self.impulse_run >= 2 {
+            return None;
+        }
+        self.status = TlsGateStatus::Warmup;
+        Some(self.status)
+    }
+
     // 物理故障/异动：严格清零当前窗、5 窗一致环与候选。
     fn fault_sample(&mut self) -> TlsGateStatus {
         self.reset_window();
         self.have_prev = false;
         self.skip_run = 0;
+        self.impulse_run = 0;
         self.ring_len = 0;
         self.candidate = None;
         self.status = TlsGateStatus::FaultSeparated;
@@ -249,6 +304,8 @@ impl TlsGainGate {
         self.d_abs = 0;
         self.fault_seen = false;
         self.skip_run = 0;
+        self.impulse_run = 0;
+        self.window_impulses = 0;
     }
 
     fn accumulate(&mut self, code: [u16; 3]) {
@@ -1533,5 +1590,102 @@ mod tests {
                 "candidate {value} escaped anchor {a} budget"
             );
         }
+    }
+
+    // 孤立单拍三相共模冲激（模拟 MP6540HA 异步电荷泵耦合）应被跳过而不阻断晋升。
+    #[test]
+    fn isolated_common_mode_impulses_do_not_block_promotion() {
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new([0.99, 0.97, 1.04], [0.0; 3], 1.2, 0.002);
+        let mut ready_count = 0_u32;
+        for tick in 0..(policy::TLS_WINDOW_SAMPLES * 8) {
+            let mut s = rig.sample();
+            if tick > 10 && tick % 100 == 0 {
+                s.code[0] = s.code[0].saturating_add(60);
+                s.code[1] = s.code[1].saturating_add(70);
+                s.code[2] = s.code[2].saturating_add(85);
+            }
+            if gate.step(s) == TlsGateStatus::Ready {
+                ready_count += 1;
+            }
+        }
+        assert!(
+            ready_count >= 1,
+            "isolated 1-tick impulses must not block Ready"
+        );
+        let Some(cand) = gate.candidate() else {
+            panic!("candidate must be published despite isolated 1-tick impulses");
+        };
+        let expected = [1.0 / 0.99, 1.0 / 0.97, 1.0 / 1.04];
+        let norm = 3.0 / (expected[0] + expected[1] + expected[2]);
+        for (got, exp) in cand.gain.iter().zip(expected.iter()) {
+            assert!(
+                (got - exp * norm).abs() < 0.005,
+                "gain bias too large: got={got}, exp={}",
+                exp * norm
+            );
+        }
+    }
+
+    // 连续两拍共模跳变必须按持续故障立刻隔离，绝不误当孤立冲激放过。
+    #[test]
+    fn consecutive_common_mode_fault_is_still_separated() {
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new([0.99, 0.97, 1.04], [0.0; 3], 1.2, 0.002);
+        for _ in 0..20 {
+            let _ = gate.step(rig.sample());
+        }
+        let mut s1 = rig.sample();
+        s1.code = [s1.code[0] + 60, s1.code[1] + 70, s1.code[2] + 85];
+        assert_eq!(gate.step(s1), TlsGateStatus::Warmup);
+        let mut s2 = rig.sample();
+        s2.code = [s2.code[0] + 60, s2.code[1] + 70, s2.code[2] + 85];
+        assert_eq!(gate.step(s2), TlsGateStatus::FaultSeparated);
+        assert!(gate.candidate().is_none());
+    }
+
+    // 首拍 KCL 尖峰与非对称单拍 KCL 离群点应被剔除且不偏置增益；单窗超过 6 拍则按噪声风暴判 FaultSeparated。
+    #[test]
+    fn tick0_and_asymmetric_kcl_outliers_filtered_but_storm_rejected() {
+        let mut gate = TlsGainGate::new();
+        let mut rig = Rig::new([0.99, 0.97, 1.04], [0.0; 3], 1.2, 0.002);
+        let mut ready = 0_u32;
+        for tick in 0..(policy::TLS_WINDOW_SAMPLES * 8) {
+            let mut s = rig.sample();
+            if tick == 0 || tick % 120 == 50 {
+                // 模拟非对称共模冲激（B/C 强正跳、A 弱跟随，非严格三相同号 >6，但 |Δr|>24）+ 首拍尖峰。
+                s.code[0] = s.code[0].saturating_add(4);
+                s.code[1] = s.code[1].saturating_add(25);
+                s.code[2] = s.code[2].saturating_add(45);
+            }
+            if gate.step(s) == TlsGateStatus::Ready {
+                ready += 1;
+            }
+        }
+        assert!(
+            ready >= 1,
+            "isolated tick-0 / asymmetric KCL outliers must not block Ready"
+        );
+
+        // 单窗注入 7 拍孤立冲激（超过单窗 6 拍上限）必须触发 FaultSeparated。
+        let mut storm = TlsGainGate::new();
+        let mut storm_rig = Rig::new([0.99, 0.97, 1.04], [0.0; 3], 1.2, 0.002);
+        let mut hit_fault = false;
+        for tick in 0..80 {
+            let mut s = storm_rig.sample();
+            if tick > 2 && tick % 10 == 0 {
+                s.code[0] = s.code[0].saturating_add(4);
+                s.code[1] = s.code[1].saturating_add(25);
+                s.code[2] = s.code[2].saturating_add(45);
+            }
+            if storm.step(s) == TlsGateStatus::FaultSeparated {
+                hit_fault = true;
+                break;
+            }
+        }
+        assert!(
+            hit_fault,
+            ">6 impulses per window must fail closed with FaultSeparated"
+        );
     }
 }

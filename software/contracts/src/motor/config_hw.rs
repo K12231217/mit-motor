@@ -12,8 +12,9 @@ pub const HSE_HZ: u32 = 16_000_000;
 
 /// TIM1 互补输出死区，单位 ns。
 ///
-/// HR-302 建议 200–500 ns，按 MP6540HA 手册 `t_d` 定；取上限 500 ns，待 LA 实测（E6）。
-pub const PWM_DEADTIME_NS: u32 = 500;
+/// HR-302 建议 200–500 ns，按 MP6540HA 手册（`t_rise≈73 ns`、`t_fall≈75 ns` 且内置 `H/H→Hi-Z`
+/// 互锁）取 200 ns（`DTG = 34`，2.7× 开关边沿余量），将低速死区压降从 240 mV 压至 96 mV。
+pub const PWM_DEADTIME_NS: u32 = 200;
 
 /// 采样窗口下限，单位 ns。
 ///

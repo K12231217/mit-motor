@@ -358,6 +358,48 @@ pub fn window_settled(prev: [i16; 3], cur: [i16; 3]) -> bool {
         .all(|(a, b)| (i32::from(*a) - i32::from(*b)).abs() <= i32::from(OFFSET_MAX_STEP_LSB))
 }
 
+/// 双窗零位收敛器：第一窗只建立基线，绝不当场判定收敛。
+///
+/// 旧调用方用 `prev.is_none_or(|p| window_settled(p, med))`，在首窗直接返回
+/// `true`，使“记基线”分支成为死代码。本类型把“首窗返回 `None`”写进类型状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DualWindowSettler {
+    prev: Option<[i16; 3]>,
+}
+
+impl DualWindowSettler {
+    /// 无基线状态。
+    pub const fn new() -> Self {
+        Self { prev: None }
+    }
+
+    /// 推入一窗中位数（相对 2048 的 LSB）。
+    ///
+    /// 首窗只记录基线并返回 `None`；后续窗与基线跳变不超过
+    /// [`OFFSET_MAX_STEP_LSB`] 时返回 `Some(med)`，否则用新窗替换基线并返回 `None`。
+    pub fn step(&mut self, med: [i16; 3]) -> Option<[i16; 3]> {
+        match self.prev {
+            None => {
+                self.prev = Some(med);
+                None
+            }
+            Some(prev) => {
+                if window_settled(prev, med) {
+                    Some(med)
+                } else {
+                    self.prev = Some(med);
+                    None
+                }
+            }
+        }
+    }
+
+    /// 丢弃基线（窗质量失败或重新开始标定时调用）。
+    pub fn reset(&mut self) {
+        self.prev = None;
+    }
+}
+
 /// 工作态零位是否仍落在 safe-off 附近（三相同时落入才算）。
 ///
 /// 用于抓“MOE=1 但 VM 未上电 / 驱动未唤醒”：此时读数不会出现预期的驱动下拉。
@@ -559,6 +601,32 @@ mod tests {
         assert!(!window_settled([-12, -8, -6], [-15, -8, -6]));
         assert!(state_mismatch([-5, 0, 0], [-5, 0, 1]));
         assert!(!state_mismatch([-12, -8, -6], [-5, 0, 1]));
+    }
+
+    #[test]
+    fn dual_window_never_settles_on_first_window() {
+        let mut settler = DualWindowSettler::new();
+        assert_eq!(settler.step([-12, -8, -6]), None);
+    }
+
+    #[test]
+    fn dual_window_settles_on_second_matching_window() {
+        let mut settler = DualWindowSettler::new();
+        let w1 = [-12, -8, -6];
+        let w2 = [-13, -8, -5];
+        assert_eq!(settler.step(w1), None);
+        assert_eq!(settler.step(w2), Some(w2));
+    }
+
+    #[test]
+    fn dual_window_replaces_diverging_baseline_and_settles_later() {
+        let mut settler = DualWindowSettler::new();
+        let w1 = [-12, -8, -6];
+        let w2 = [-20, -8, -6];
+        let w3 = [-20, -7, -6];
+        assert_eq!(settler.step(w1), None);
+        assert_eq!(settler.step(w2), None);
+        assert_eq!(settler.step(w3), Some(w3));
     }
 
     #[test]

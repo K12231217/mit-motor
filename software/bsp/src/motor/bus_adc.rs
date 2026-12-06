@@ -7,9 +7,15 @@
 //!
 //! `VBUS_ADC`（`PB11 / ADC2_IN14`）已从 ADC2 注入组移出到 ADC2 规则组慢扫（每 16 拍非阻塞
 //! 触发一次，1.25 kHz），消除原先双 rank 串行 `4.94 µs` 逼近 `5.0 µs` 低边窗极限的风险。
+//!
+//! `VREF+` 由片内 `VREFBUF` 2.5 V 缓冲驱动：`Adc::init` 最先使能它并等 `VRR`，
+//! 超时直接返回 `None`（安全关桥）。`stm32-metapac 15.0.0` 无 `vrefbuf` 模块，
+//! 故按 RM0440 Rev 9 §23.4 在此裸 MMIO 封口。
 
+use contracts::joint::config_budget::{ISR_BUDGET_US, ISR_PERIOD_US, SYS_CLK_HZ};
 use contracts::motor::config_hw::SOX_AMPS_PER_LSB;
 use contracts::RawSample3;
+use cortex_m::peripheral::DWT;
 use embassy_stm32::pac;
 use embassy_stm32::pac::adc::vals::{Adcaldif, Difsel, Exten, Jexten, SampleTime};
 use embassy_stm32::pac::gpio::vals::Moder;
@@ -23,6 +29,46 @@ pub const AMPS_PER_LSB: f32 = SOX_AMPS_PER_LSB;
 
 /// `valid_mask` 位定义：A / B / C 三相注入组均完成。
 pub const VALID_MASK_ALL: u8 = 0b111;
+
+/// 每微秒 CPU 周期数（170 MHz / 1 MHz）。
+const CYCLES_PER_US: u32 = SYS_CLK_HZ / 1_000_000;
+/// ISR 时间预算（CPU 周期）：25 µs × 170 = 4250。
+const ISR_BUDGET_CYCLES: u32 = ISR_BUDGET_US * CYCLES_PER_US;
+/// ISR 内三路 ADC 共享的等待预算：6 µs（1020 cycles），覆盖 2.47 µs 转换 + 裕量。
+const ISR_ADC_WAIT_MAX_CYCLES: u32 = 6 * CYCLES_PER_US;
+/// ISR 内每路 ADC 的兜底迭代上限：`CYCCNT` 冻结为 0 时仍必须退出。
+const ISR_ADC_WAIT_MAX_ITERS: u32 = 256;
+/// 初始化轮询预算：1.5 个 PWM 周期（75 µs / 12 750 cycles），覆盖一整拍等待 + 转换。
+const INIT_ADC_WAIT_MAX_CYCLES: u32 = (ISR_PERIOD_US * 3 / 2) * CYCLES_PER_US;
+/// 初始化轮询的兜底迭代上限（与旧 `4_000` 一致）。
+const INIT_ADC_WAIT_MAX_ITERS: u32 = 4_000;
+
+const _: () = assert!(ISR_ADC_WAIT_MAX_CYCLES < ISR_BUDGET_CYCLES / 2);
+
+/// `VREFBUF_CSR` 地址（RM0440 Rev 9 §2.2：`VREFBUF` 基址 `0x4001_0030`）。
+const VREFBUF_CSR_ADDR: usize = 0x4001_0030;
+/// `CSR.ENVR`：`1` = 使能 `VREFBUF`。
+const VREFBUF_CSR_ENVR: u32 = 1 << 0;
+/// `CSR.HIZ`：`1` = `VREF+` 高阻，`0` = 接内部缓冲输出。
+const VREFBUF_CSR_HIZ: u32 = 1 << 1;
+/// `CSR.VRR`：只读就绪标志，`1` = 输出达到目标电压。
+const VREFBUF_CSR_VRR: u32 = 1 << 3;
+/// `CSR.VRS[1:0]` 掩码。
+const VREFBUF_CSR_VRS_MASK: u32 = 0b11 << 4;
+/// `VRS[1:0] = 0b01`：2.5 V 档位。
+const VREFBUF_CSR_VRS_2V5: u32 = 0b01 << 4;
+/// `VRR` 轮询上限：20 000 次 ≈ 20 ms（每次 170 cycles ≈ 1 µs @ 170 MHz）。
+const VREFBUF_READY_POLL_ITERS: u32 = 20_000;
+/// `VRR` 轮询间隔：170 cycles。
+const VREFBUF_READY_POLL_DELAY_CYCLES: u32 = 170;
+/// `ADC12_CCR` 地址（RM0440 Rev 9 §2.2 / §21.8.2：`0x5000_0000 + 0x308`）。
+const ADC12_CCR_ADDR: usize = 0x5000_0308;
+/// `ADC345_CCR` 地址（RM0440 Rev 9 §2.2 / §21.8.2：`0x5000_0400 + 0x308`）。
+const ADC345_CCR_ADDR: usize = 0x5000_0708;
+/// `ADCx_CCR` 时钟字段掩码：`PRESC[21:18] | CKMODE[17:16]`。
+const ADC_CCR_CLK_MASK: u32 = (0b1111 << 18) | (0b11 << 16);
+/// `PRESC = 0b0010`（`/4`，`PLL1_P 42.5 MHz / 4 = 10.625 MHz`），`CKMODE = 00`。
+const ADC_CCR_PRESC_DIV4: u32 = 0b0010 << 18;
 
 /// 采样失败原因。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,12 +137,24 @@ pub struct AdcPins {
 impl Adc {
     /// 配置三路 OPAMP follower、三路单 rank 注入组与 ADC2 规则组慢扫 `VBUS`。
     ///
-    /// 返回 `None` 表示 ADC 校准/使能超时，调用方必须立刻关桥并进 fault dump。
+    /// 最先使能片内 `VREFBUF` 2.5 V 基准并等 `VRR`；返回 `None` 表示基准就绪超时或
+    /// ADC 校准/使能超时，调用方必须立刻关桥并进 fault dump。
     pub fn init(pins: AdcPins) -> Option<Self> {
+        if !init_vrefbuf_2v5() {
+            return None;
+        }
+
         pac::RCC.ahb2enr().modify(|w| {
             w.set_adc12en(true);
             w.set_adc345en(true);
         });
+        cortex_m::asm::dsb();
+
+        // 必须在 ADC 仍处于禁用态（ADEN=0/ADCAL=0）时配置 ADC12/ADC345 公共预分频：
+        // `PLL1_P 42.5 MHz / 4 = 10.625 MHz`（SAR 每位 94.1 ns，较 42.5 MHz 放宽 4 倍）。
+        configure_adc_common_presc(ADC12_CCR_ADDR);
+        configure_adc_common_presc(ADC345_CCR_ADDR);
+        cortex_m::asm::dsb();
 
         pac::GPIOA.moder().modify(|w| w.set_moder(3, Moder::ANALOG));
         pac::GPIOA.moder().modify(|w| w.set_moder(7, Moder::ANALOG));
@@ -158,26 +216,48 @@ impl Adc {
     ///
     /// 三路按 A/B/C 顺序打包：ADC3=SOA、ADC2=SOB、ADC1=SOC。
     /// `VBUS` 仅非阻塞收割/启动规则组慢扫（每 16 拍一次），绝不拖慢 20 kHz 注入采样。
+    ///
+    /// 等待受**共享 DWT 周期预算**约束：三路 ADC 从入口起合计不超过
+    /// `ISR_ADC_WAIT_MAX_CYCLES`；`CYCCNT` 冻结时由 `ISR_ADC_WAIT_MAX_ITERS`
+    /// 兜底退出，绝不依赖单一循环计数。
     pub fn take_sample(&mut self) -> Result<Sample, AdcError> {
+        self.take_sample_bounded(ISR_ADC_WAIT_MAX_CYCLES, ISR_ADC_WAIT_MAX_ITERS)
+    }
+
+    /// 上电/零位标定轮询用采样：预算覆盖一整拍 PWM 等待 + 转换。
+    ///
+    /// 只允许在 `TIM1_UP` 中断使能前调用（boot/sleep/zero-cal）；连续轮询可能
+    /// 恰好在上一拍转换之后开始，必须允许再等一个完整 50 µs 周期。
+    pub fn take_sample_init(&mut self) -> Result<Sample, AdcError> {
+        self.take_sample_bounded(INIT_ADC_WAIT_MAX_CYCLES, INIT_ADC_WAIT_MAX_ITERS)
+    }
+
+    #[inline(never)]
+    fn take_sample_bounded(
+        &mut self,
+        wait_cycles: u32,
+        wait_iters: u32,
+    ) -> Result<Sample, AdcError> {
+        let start = DWT::cycle_count();
         let tim1_cnt = pac::TIM1.cnt().read().cnt();
         let window_ok = low_side_window();
         let mut valid_mask = 0u8;
 
-        let c = match wait_result(&pac::ADC1) {
+        let c = match wait_result(&pac::ADC1, start, wait_cycles, wait_iters) {
             Some(v) => {
                 valid_mask |= 1 << 2;
                 v
             }
             None => return Err(AdcError::Timeout { valid_mask }),
         };
-        let b = match wait_result(&pac::ADC2) {
+        let b = match wait_result(&pac::ADC2, start, wait_cycles, wait_iters) {
             Some(v) => {
                 valid_mask |= 1 << 1;
                 v
             }
             None => return Err(AdcError::Timeout { valid_mask }),
         };
-        let a = match wait_result(&pac::ADC3) {
+        let a = match wait_result(&pac::ADC3, start, wait_cycles, wait_iters) {
             Some(v) => {
                 valid_mask |= 1 << 0;
                 v
@@ -207,6 +287,68 @@ impl Adc {
             valid_mask,
             tim1_cnt,
         })
+    }
+}
+
+/// 读回 `VREFBUF_CSR`（`0x4001_0030`），供启动日志与故障现场核验基准状态。
+pub fn vrefbuf_csr() -> u32 {
+    // SAFETY: RM0440 §23.4 VREFBUF_CSR 为固定地址只读状态寄存器，单字 volatile 读无副作用。
+    unsafe { core::ptr::read_volatile(VREFBUF_CSR_ADDR as *const u32) }
+}
+
+/// 使能片内 `VREFBUF` 2.5 V 基准并等待 `VRR` 就绪。
+///
+/// 严格按 RM0440 Rev 9 §23.4 / Table 197 两步写入，绝不出现 `ENVR=0 && HIZ=0`
+/// （该组合把 `VREF+` 拉到 `VSSA`）：先在 `ENVR=0, HIZ=1` 下写 `VRS=0b01`
+/// 触发加载出厂 2.5 V `TRIM`，再一次写原子切到 `ENVR=1, HIZ=0`。
+fn init_vrefbuf_2v5() -> bool {
+    pac::RCC.apb2enr().modify(|w| w.set_syscfgen(true));
+    cortex_m::asm::dsb();
+
+    let csr = vrefbuf_csr();
+    // SAFETY: 仅 boot 初始化路径单写者；保持 ENVR=0、HIZ=1，只改 VRS 到 0b01 以载入 TRIM。
+    unsafe {
+        core::ptr::write_volatile(
+            VREFBUF_CSR_ADDR as *mut u32,
+            (csr & !(VREFBUF_CSR_VRS_MASK | VREFBUF_CSR_ENVR))
+                | VREFBUF_CSR_VRS_2V5
+                | VREFBUF_CSR_HIZ,
+        );
+    }
+    cortex_m::asm::dsb();
+
+    let csr = vrefbuf_csr();
+    // SAFETY: 同上；单次写入同时置 ENVR=1 与清 HIZ，跳过非法的 ENVR=0/HIZ=0 中间态。
+    unsafe {
+        core::ptr::write_volatile(
+            VREFBUF_CSR_ADDR as *mut u32,
+            (csr & !(VREFBUF_CSR_VRS_MASK | VREFBUF_CSR_HIZ))
+                | VREFBUF_CSR_VRS_2V5
+                | VREFBUF_CSR_ENVR,
+        );
+    }
+    cortex_m::asm::dsb();
+
+    for _ in 0..VREFBUF_READY_POLL_ITERS {
+        if vrefbuf_csr() & VREFBUF_CSR_VRR != 0 {
+            // VRR 仅表示越过门限，冷上电给 1 µF VREF+ 电容留 10 ms 彻底稳定后再跑 ADCAL。
+            cortex_m::asm::delay(1_700_000);
+            return true;
+        }
+        cortex_m::asm::delay(VREFBUF_READY_POLL_DELAY_CYCLES);
+    }
+    false
+}
+
+fn configure_adc_common_presc(ccr_addr: usize) {
+    // SAFETY: RM0440 §21.8.2 ADC12_CCR/ADC345_CCR 位于 0x5000_0308 / 0x5000_0708；
+    // AHB2 时钟已开且三路 ADC 尚未使能，单写者初始化路径。
+    unsafe {
+        let cur = core::ptr::read_volatile(ccr_addr as *const u32);
+        core::ptr::write_volatile(
+            ccr_addr as *mut u32,
+            (cur & !ADC_CCR_CLK_MASK) | ADC_CCR_PRESC_DIV4,
+        );
     }
 }
 
@@ -242,6 +384,9 @@ fn configure_adc(adc: &pac::adc::Adc, inj_channel: u8, reg_channel: Option<u8>) 
     if !wait_until(|| !adc.cr().read().adcal(), 100_000) {
         return false;
     }
+    // RM0440 §21.4.9 (p.607)：ADCAL 清零后至少等待 4 个 ADC 时钟周期才允许置位 ADEN；
+    // 10.625 MHz 下 4 cyc = 64 CPU cyc，留 170 cyc (1 µs) 余量。
+    cortex_m::asm::delay(170);
 
     adc.cr().modify(|w| w.set_aden(false));
     if !wait_until(|| !adc.cr().read().aden(), 100_000) {
@@ -254,10 +399,12 @@ fn configure_adc(adc: &pac::adc::Adc, inj_channel: u8, reg_channel: Option<u8>) 
         w.set_exten(Exten::DISABLED);
     });
 
-    // `SampleTime::CYCLES64_5` (`0b101`) 在 STM32G474 硅片上实为 `92.5 cycles`（2.176 µs @ 42.5 MHz）。
-    set_sample_time(adc, inj_channel, SampleTime::CYCLES64_5);
+    // RM0440 §21.7.6：`SMP = 0b011` 在 STM32G474 上实为 `24.5 cycles`（2.31 µs @ 10.625 MHz，
+    // 含 12.5 cyc SAR 总计 37 cyc = 3.48 µs < 5 µs 窗口）。
+    let smp_24_5 = SampleTime::from_bits(0b011);
+    set_sample_time(adc, inj_channel, smp_24_5);
     if let Some(ch) = reg_channel {
-        set_sample_time(adc, ch, SampleTime::CYCLES64_5);
+        set_sample_time(adc, ch, smp_24_5);
         adc.sqr1().modify(|w| {
             w.set_l(0);
             w.set_sq(0, ch);
@@ -308,8 +455,8 @@ fn low_side_window() -> bool {
     bdtr.moe() && !bdtr.aoe() && ccer.ccne(0) && ccer.ccne(1) && ccer.ccne(2)
 }
 
-fn wait_result(adc: &pac::adc::Adc) -> Option<u16> {
-    if !wait_until(|| adc.isr().read().jeos(), 4_000) {
+fn wait_result(adc: &pac::adc::Adc, start: u32, budget: u32, iters: u32) -> Option<u16> {
+    if !wait_until_bounded(|| adc.isr().read().jeos(), start, budget, iters) {
         return None;
     }
     let value = adc.jdr(0).read().jdata() as u16;
@@ -317,10 +464,27 @@ fn wait_result(adc: &pac::adc::Adc) -> Option<u16> {
     Some(value)
 }
 
+/// 固定迭代上限的轮询（初始化/校准寄存器握手用，不参与 20 kHz 截止期）。
 fn wait_until(mut done: impl FnMut() -> bool, limit: u32) -> bool {
     for _ in 0..limit {
         if done() {
             return true;
+        }
+    }
+    false
+}
+
+/// RC_w0/状态位轮询：DWT 周期预算与迭代上限双重限制。
+///
+/// `start` 由调用链共享，因此三路 ADC 的等待合计受同一预算约束；若 `CYCCNT`
+/// 被关闭或冻结为常数，周期差恒为 0，`iters` 仍保证有界退出。
+fn wait_until_bounded(mut done: impl FnMut() -> bool, start: u32, budget: u32, iters: u32) -> bool {
+    for _ in 0..iters {
+        if done() {
+            return true;
+        }
+        if DWT::cycle_count().wrapping_sub(start) >= budget {
+            return false;
         }
     }
     false
