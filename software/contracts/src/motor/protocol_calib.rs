@@ -379,17 +379,10 @@ impl DualWindowSettler {
     /// [`OFFSET_MAX_STEP_LSB`] 时返回 `Some(med)`，否则用新窗替换基线并返回 `None`。
     pub fn step(&mut self, med: [i16; 3]) -> Option<[i16; 3]> {
         match self.prev {
-            None => {
+            Some(prev) if window_settled(prev, med) => Some(med),
+            _ => {
                 self.prev = Some(med);
                 None
-            }
-            Some(prev) => {
-                if window_settled(prev, med) {
-                    Some(med)
-                } else {
-                    self.prev = Some(med);
-                    None
-                }
             }
         }
     }
