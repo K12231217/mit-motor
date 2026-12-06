@@ -32,9 +32,12 @@ use bsp::motor::service_timebase::{self, Timebase as ServiceTimebase};
 use bsp::motor::service_trace::{Trace, TracePins};
 use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
 use contracts::motor::config_hw;
+use contracts::motor::protocol_calib::{
+    window_settled, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
+};
 use contracts::motor::protocol_safety::{
-    ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_RAIL_CLIP, FLAG_TRIPPED,
-    FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
+    ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_FROZEN, FLAG_RAIL_CLIP,
+    FLAG_TRIPPED, FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 use contracts::motor::protocol_types::{DqTarget, Duty};
 use cortex_m_rt::{exception, ExceptionFrame};
@@ -61,8 +64,17 @@ static ISR_COUNT: AtomicU32 = AtomicU32::new(0);
 static CALIB_STEPS: AtomicU32 = AtomicU32::new(0);
 static LAST_VBUS_RAW: AtomicU32 = AtomicU32::new(0);
 static LAST_TIM1_CNT: AtomicU32 = AtomicU32::new(0);
+/// 使能态零位自检：ISR 累加 `bridge_enabled && window_ok && all_valid` 的原始码。
+static ZERO_SUM: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static ZERO_N: AtomicU32 = AtomicU32::new(0);
+/// 当前实际使用的零位码 ×1000（全 `f32` 无法原子化；monitor 读回做差）。
+static ACTIVE_OFF_MILLI: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static SAFETY_TRIPS: AtomicU32 = AtomicU32::new(0);
 static PROMOTIONS: AtomicU32 = AtomicU32::new(0);
+/// 零位标定失败码（`OffsetFault as u8`）；0 = 成功或未执行。
+static CALIB_FAULT: AtomicU32 = AtomicU32::new(0);
+/// 诊断用毛刺计数：原始码越界（仅无电机台架使能）。
+static GLITCH_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// 跨上下文权威跳闸联锁：`current` 与 `init` 跳闸时 `Release` 置位，
 /// `calib @2` 签发 `PromotionPermit` 前 `Acquire` 检查，消除双监督器 split-brain。
@@ -194,8 +206,13 @@ fn push_trace_and_queue(tick: u32, code: [u16; 3], status: u8, freeze_reason: Op
     if rail_clip {
         flags |= FLAG_RAIL_CLIP;
     }
-    if freeze_reason.is_some() {
-        flags |= FLAG_TRIPPED;
+    if let Some(reason) = freeze_reason {
+        // 诊断毛刺只标 FROZEN，不能伪装成安全跳闸。
+        flags |= if reason == TripReason::Glitch {
+            FLAG_FROZEN
+        } else {
+            FLAG_TRIPPED
+        };
     }
     trace::BLACKBOX.push(RawTraceFrame { tick, code, flags }, freeze_reason);
     // `WindowMask` 只缩窄标定准入；`safety.evaluate_raw` 的硬件窗口仍是 `window_ok`。
@@ -250,6 +267,25 @@ fn run_fast_step(fast: &mut FastLoop, code: [u16; 3], vbus_raw: u16) -> Duty {
             c: out.duty[2],
         },
         None => Duty::Coast,
+    }
+}
+
+/// LSB → 毫 LSB 的整数化，避免 `f32` 直接进 RTT 解析。
+#[inline]
+fn milli(x: f32) -> i32 {
+    let scaled = x * 1_000.0;
+    if scaled >= 0.0 {
+        (scaled + 0.5) as i32
+    } else {
+        (scaled - 0.5) as i32
+    }
+}
+
+/// 记录当前实际使用的零位码（供 `zero_chk` 自检做差）。
+#[inline]
+fn store_active_offset(off: [f32; 3]) {
+    for (i, v) in off.iter().enumerate() {
+        ACTIVE_OFF_MILLI[i].store(milli(*v) as u32, Ordering::Relaxed);
     }
 }
 
@@ -316,6 +352,28 @@ mod app {
 
     #[shared]
     struct Shared {}
+
+    /// 零位标定等待上限：驱动唤醒 + 两窗中位数收敛的硬上限。
+    const CALIB_TIMEOUT_US: u32 = 1_500_000;
+    /// 一个 128 拍窗口（6.4 ms）允许的最大机械转角（14 bit 计数，对应约 0.5 rpm × 20 ms）。
+    const CALIB_STILL_COUNTS: u16 = 4;
+    /// 0.5 rpm 对应的 14 bit 计数率（16384 × 0.5 / 60 ≈ 136.5 counts/s）。
+    const CALIB_STILL_COUNTS_PER_SEC: u16 = 136;
+    /// 收敛后用于运行态零位的稳态样本数（4096 × 50 µs ≈ 205 ms）。
+    const CALIB_FINAL_SAMPLES: u32 = 4096;
+
+    /// MT6701 原始 24 bit 帧 → 14 bit 角度（`[19:6]`）。
+    fn encoder_angle(raw: Option<[u8; 3]>) -> Option<u16> {
+        let r = raw?;
+        let v = (u32::from(r[0]) << 16) | (u32::from(r[1]) << 8) | u32::from(r[2]);
+        Some(((v >> 6) & 0x3FFF) as u16)
+    }
+
+    /// 两角度的环形差（0..8192）。
+    fn angle_delta(a: u16, b: u16) -> u16 {
+        let d = (i32::from(a) - i32::from(b)).rem_euclid(16_384) as u16;
+        d.min(16_384 - d)
+    }
 
     #[local]
     struct Local {
@@ -507,8 +565,143 @@ mod app {
             0.5_f32,
         );
 
+        // 使能态零位：`Trace::init` 打开 DAC1（PA4/PA5）后三路零流中点会整体上移，
+        // boot 零偏在 `Trace::init` 之前采，直接拿去做导通态采样会给控制环注入
+        // +10..+20 mA 假电流。这里在使能后按“六项门控 + 中位数 + 双窗收敛”重标：
+        // 任意一项失败即关桥并锁存 `CalInvalid`（fail-closed），绝不带错误零位进闭环。
+        let mut zero_offset = boot_offset;
+        let mut calib_fault: Option<OffsetFault> = None;
+        if bridge_enabled {
+            // 无磁铁台架（hil-enable-zero）没有可用的机械速度，静止判据由编译特性豁免；
+            // 生产构型必须在接入 MT6701 速度估计后才允许使能态标定。
+            let bench_no_magnet = cfg!(feature = "hil-enable-zero");
+            let mut win = OffsetWindow::new();
+            let mut prev_med: Option<[i16; 3]> = None;
+            let mut settled_med: Option<[i16; 3]> = None;
+            // 判定用中位数；运行态零位用稳态窗口的均值（与 zero_chk 统计口径一致）。
+            let mut acc = [0u64; 3];
+            let mut acc_n = 0u32;
+            let mut final_mean: Option<[f32; 3]> = None;
+            let mut acc_start_us = 0u32;
+            let t0 = service_timebase::now_us();
+            let mut accepted_n = 0u32;
+            let mut enc_start = encoder_angle(encoder.read_raw(EncoderId::E1));
+            let mut iterations = 0u32;
+            while final_mean.is_none() && calib_fault.is_none() {
+                iterations = iterations.wrapping_add(1);
+                if iterations > 100_000
+                    || service_timebase::now_us().wrapping_sub(t0) > CALIB_TIMEOUT_US
+                {
+                    calib_fault = Some(OffsetFault::NotSettled);
+                    break;
+                }
+                if let Ok(s) = adc.take_sample() {
+                    let input = OffsetInput {
+                        code: s.raw.code,
+                        adc_ok: s.valid_mask == VALID_MASK_ALL,
+                        window_ok: s.window_ok,
+                        nfault_high: !pwm.nfault_low(),
+                        n_sleep_high: pwm.state().n_sleep,
+                        vbus_ok: s.vbus_raw > 0
+                            && u32::from(s.vbus_raw) < u32::from(policy::VBUS_OVP_RAW),
+                        // 逐拍用窗首角度占位；真正的静止判据在窗末统一核验。
+                        encoder_still: true,
+                    };
+                    if settled_med.is_none() {
+                        win.push(input);
+                    } else if input.gates_ok() {
+                        acc[0] += u64::from(input.code[0]);
+                        acc[1] += u64::from(input.code[1]);
+                        acc[2] += u64::from(input.code[2]);
+                        acc_n += 1;
+                    }
+                }
+                if settled_med.is_none() && win.is_full() {
+                    let enc_end = encoder_angle(encoder.read_raw(EncoderId::E1));
+                    let still = bench_no_magnet
+                        || match (enc_start, enc_end) {
+                            (Some(a), Some(b)) => angle_delta(a, b) <= CALIB_STILL_COUNTS,
+                            _ => false,
+                        };
+                    enc_start = enc_end;
+                    if !still {
+                        calib_fault = Some(OffsetFault::BadWindow);
+                        break;
+                    }
+                    match win.finish() {
+                        Ok(med) => {
+                            if prev_med.is_none_or(|p| window_settled(p, med)) {
+                                settled_med = Some(med);
+                                accepted_n = win.samples() as u32;
+                                acc_start_us = service_timebase::now_us();
+                                acc = [0u64; 3];
+                                acc_n = 0;
+                            } else {
+                                prev_med = Some(med);
+                            }
+                        }
+                        Err(f) => calib_fault = Some(f),
+                    }
+                    win = OffsetWindow::new();
+                }
+                if settled_med.is_some() && acc_n >= CALIB_FINAL_SAMPLES {
+                    let enc_end = encoder_angle(encoder.read_raw(EncoderId::E1));
+                    let elapsed_us = service_timebase::now_us().wrapping_sub(acc_start_us);
+                    // 0.5 rpm 对应的 14 bit 计数上限，按窗口实际时长缩放；+2 抵消量化。
+                    let limit = ((u64::from(elapsed_us) * u64::from(CALIB_STILL_COUNTS_PER_SEC))
+                        / 1_000_000) as u16
+                        + 2;
+                    let still = bench_no_magnet
+                        || match (enc_start, enc_end) {
+                            (Some(a), Some(b)) => angle_delta(a, b) <= limit,
+                            _ => false,
+                        };
+                    if !still {
+                        calib_fault = Some(OffsetFault::BadWindow);
+                        break;
+                    }
+                    let inv = 1.0 / (acc_n as f32);
+                    final_mean = Some([
+                        (acc[0] as f32) * inv - f32::from(OFFSET_MID_CODE),
+                        (acc[1] as f32) * inv - f32::from(OFFSET_MID_CODE),
+                        (acc[2] as f32) * inv - f32::from(OFFSET_MID_CODE),
+                    ]);
+                }
+            }
+            if let Some(mean) = final_mean {
+                zero_offset = [
+                    f32::from(OFFSET_MID_CODE) + mean[0],
+                    f32::from(OFFSET_MID_CODE) + mean[1],
+                    f32::from(OFFSET_MID_CODE) + mean[2],
+                ];
+            } else if let Some(med) = settled_med {
+                zero_offset = [
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[0]),
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[1]),
+                    f32::from(OFFSET_MID_CODE) + f32::from(med[2]),
+                ];
+            }
+            defmt::info!(
+                "zero_cal n={=u32} a={} b={} c={} fault={=u8}",
+                if final_mean.is_some() {
+                    acc_n
+                } else {
+                    accepted_n
+                },
+                zero_offset[0],
+                zero_offset[1],
+                zero_offset[2],
+                calib_fault.map_or(0u8, |f| f as u8)
+            );
+            if calib_fault.is_some() {
+                pwm.coast();
+                bridge_enabled = false;
+            }
+        }
+
         let mut sense = SenseParams::nominal();
-        sense.offset_code = boot_offset;
+        sense.offset_code = zero_offset;
+        store_active_offset(zero_offset);
         let Some(fast) = FastLoop::new(sense, WK4310H, policy::CURRENT_BW_RAD_S) else {
             emergency_moe_off();
             defmt::error!("fast loop init failed");
@@ -518,12 +711,16 @@ mod app {
         };
 
         // 唯一权威监督器：上电自检失败与硬件 Break 都必须在这里锁存并联锁发布。
-        let mut safety = SafetySupervisor::with_boot_offset(boot_offset);
+        let mut safety = SafetySupervisor::with_boot_offset(zero_offset);
         if !vbus_plausible {
             latch_trip(&mut safety, TripReason::OverVoltage);
         }
         if comp.bif {
             latch_trip(&mut safety, TripReason::Comp6Break);
+        }
+        if let Some(fault) = calib_fault {
+            CALIB_FAULT.store(u32::from(fault as u8), Ordering::Relaxed);
+            latch_trip(&mut safety, TripReason::CalInvalid);
         }
 
         let _ = calib::spawn();
@@ -552,7 +749,7 @@ mod app {
                     window_mask: WindowMask { valid: [false; 3] },
                     cal_snapshot: ActiveCalibration::default(),
                 },
-                tls_gate: TlsGainGate::new_with_offset(boot_offset),
+                tls_gate: TlsGainGate::new_with_offset(zero_offset),
                 promo_gen: 0,
                 _timebase: timebase,
                 _encoder: encoder,
@@ -619,6 +816,12 @@ mod app {
                 }
 
                 let all_valid = sample.valid_mask == VALID_MASK_ALL;
+                if current.bridge_enabled && sample.window_ok && all_valid {
+                    ZERO_SUM[0].fetch_add(u32::from(sample.raw.code[0]), Ordering::Relaxed);
+                    ZERO_SUM[1].fetch_add(u32::from(sample.raw.code[1]), Ordering::Relaxed);
+                    ZERO_SUM[2].fetch_add(u32::from(sample.raw.code[2]), Ordering::Relaxed);
+                    ZERO_N.fetch_add(1, Ordering::Relaxed);
+                }
                 let was_armed = current.safety.state() == SafetyState::Armed;
                 let verdict = current.safety.evaluate_raw(RawSafetyInput {
                     code: sample.raw.code,
@@ -633,6 +836,9 @@ mod app {
                     current.bridge_enabled = false;
                     let _ = current.safety.latch();
                     SAFETY_INTERLOCK.latch();
+                    // 示波器触发标记：跳闸当拍拉高 PB7（TP_SYNC_FREEZE）并把 DAC1_OUT2
+                    // 推到满码。毛刺到跳闸只隔几 µs，预触发窗口能把模拟波形一起抓下来。
+                    current.trace.freeze();
                     if was_armed {
                         SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
                     }
@@ -640,12 +846,38 @@ mod app {
                     // 3. 同步活动标定快照。
                     sync_calibration(current);
                     // 4. 控制面 F → validate_duty → CCR。
+                    //
+                    // `hil-enable-zero` 是无电机零矢量台架工况，必须保持 50% 共导矢量：
+                    // 空载下电流环只会对采样偏置积分（实测 CCR 漂到 0.20/0.52/0.80），
+                    // 把"零矢量"跑成大电压矢量，三相采样窗随之作废。
                     let duty = if current.bridge_enabled {
-                        run_fast_step(&mut current.fast, sample.raw.code, sample.vbus_raw)
+                        if cfg!(feature = "hil-enable-zero") {
+                            Duty::zero_modulation()
+                        } else {
+                            run_fast_step(&mut current.fast, sample.raw.code, sample.vbus_raw)
+                        }
                     } else {
                         Duty::Coast
                     };
                     tripped = apply_duty(current, duty);
+                }
+
+                // 4b. 诊断毛刺锁存：无电机台架下原始码越过 ±140 LSB 时冻结黑匣子留证，
+                //     不改变安全状态、不关桥。真实电机工况会常态越界，故仅在台架特性下启用。
+                let mut glitch = false;
+                if !tripped && cfg!(feature = "hil-enable-zero") {
+                    const GLITCH_LO: u16 = 1_908;
+                    const GLITCH_HI: u16 = 2_188;
+                    if sample
+                        .raw
+                        .code
+                        .iter()
+                        .any(|c| *c < GLITCH_LO || *c > GLITCH_HI)
+                    {
+                        glitch = true;
+                        GLITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+                        current.trace.freeze();
+                    }
                 }
 
                 // 5. 写入 SRAM2 12 B 黑匣子与低优先级 TLS 标定队列。
@@ -657,6 +889,8 @@ mod app {
                     | (u8::from(all_valid) << 4);
                 let freeze_reason = if tripped {
                     current.safety.reason()
+                } else if glitch {
+                    Some(TripReason::Glitch)
                 } else {
                     None
                 };
@@ -682,6 +916,7 @@ mod app {
         if CALIB_BANK.snapshot_if_newer_into(current.active_gen, &mut current.cal_snapshot) {
             current.active_gen = current.cal_snapshot.generation;
             current.fast.set_calibration(&current.cal_snapshot);
+            store_active_offset(current.cal_snapshot.offset_lsb);
         }
     }
 
@@ -748,8 +983,43 @@ mod app {
         trace::BLACKBOX.seal_if_pending();
         let bb = trace::BLACKBOX.summary();
         let comp = bus_comp::state();
+        let zero_n = ZERO_N.swap(0, Ordering::Relaxed);
+        let zero_sum = [
+            ZERO_SUM[0].swap(0, Ordering::Relaxed),
+            ZERO_SUM[1].swap(0, Ordering::Relaxed),
+            ZERO_SUM[2].swap(0, Ordering::Relaxed),
+        ];
+        if zero_n > 0 {
+            let inv = 1.0 / (zero_n as f32);
+            let d = [
+                milli(
+                    zero_sum[0] as f32 * inv
+                        - ACTIVE_OFF_MILLI[0].load(Ordering::Relaxed) as f32 * 0.001,
+                ),
+                milli(
+                    zero_sum[1] as f32 * inv
+                        - ACTIVE_OFF_MILLI[1].load(Ordering::Relaxed) as f32 * 0.001,
+                ),
+                milli(
+                    zero_sum[2] as f32 * inv
+                        - ACTIVE_OFF_MILLI[2].load(Ordering::Relaxed) as f32 * 0.001,
+                ),
+            ];
+            defmt::info!(
+                "zero_chk n={=u32} d_a_milli={=i32} d_b_milli={=i32} d_c_milli={=i32}",
+                zero_n,
+                d[0],
+                d[1],
+                d[2]
+            );
+        }
+        // CCR 回读：`hil-enable-zero` 的“零矢量”必须是三相共导 50%，闭环积分会让它变成
+        // 一个大电压矢量（实测占空比 0.20/0.52/0.80）。这一行让 bench 能机械断言，而不是靠人看。
+        let ccr1 = TIM1_REGS.ccr(0).read().ccr();
+        let ccr2 = TIM1_REGS.ccr(1).read().ccr();
+        let ccr3 = TIM1_REGS.ccr(2).read().ccr();
         defmt::info!(
-            "current errors={=u32} isr_last={=u32} isr_max={=u32} isr_overruns={=u32} isr_budget={=u32} isr_count={=u32} ovp={=u32} calib_steps={=u32} calib_dropped={=u32} trips={=u32} promo={=u32} vbus_raw={=u32} tim1_cnt={=u32} bb_total={=u32} bb_frozen={} comp6_en={} bke={} bif={}",
+            "current errors={=u32} isr_last={=u32} isr_max={=u32} isr_overruns={=u32} isr_budget={=u32} isr_count={=u32} ovp={=u32} calib_steps={=u32} calib_dropped={=u32} trips={=u32} promo={=u32} vbus_raw={=u32} tim1_cnt={=u32} bb_total={=u32} bb_frozen={} ccr={=u16},{=u16},{=u16} comp6_en={} bke={} bif={}",
             ADC_ERRORS.load(Ordering::Relaxed),
             ISR_CYCLES_LAST.load(Ordering::Relaxed),
             ISR_CYCLES_MAX.load(Ordering::Relaxed),
@@ -765,6 +1035,9 @@ mod app {
             LAST_TIM1_CNT.load(Ordering::Relaxed),
             bb.total,
             bb.frozen,
+            ccr1,
+            ccr2,
+            ccr3,
             comp.comp6_en,
             comp.bdtr_bke,
             comp.bif

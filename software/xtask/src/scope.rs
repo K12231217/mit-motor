@@ -20,6 +20,22 @@ use crate::{TaskError, EXIT_CIRCUIT_SCOPE};
 /// Marker written by `explore` mode so exploratory worktrees can never be merged cleanly.
 pub const EXPLORATION_MARKER: &str = ".scratch/EXPLORATION_ONLY";
 
+/// Iron Plate read-only anchors: physics ground truth that execution agents may never rewrite.
+///
+/// Built into `xtask` so the lock survives a lost/edited `governance/policy.json`; the
+/// Tier-1 mirror is a separate human-approved change.
+pub const IRON_PLATE_PATHS: [&str; 3] = [
+    "anchors/hardware_golden/",
+    "governance/provenance.json",
+    "software/sim-replay/tests/physics_anchors.rs",
+];
+
+fn is_iron_plate(path: &str) -> bool {
+    IRON_PLATE_PATHS
+        .iter()
+        .any(|entry| crate::policy::matches_path(path, entry))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Prod,
@@ -154,6 +170,31 @@ pub fn evaluate_scope(
     let is_agent_role = role.starts_with("sandbox") || role == "adjudicator";
     let constitutional_ok = mode == Mode::Merge && allow_constitutional && !is_agent_role;
 
+    // Iron Plate lock applies in every mode: `prod`/`explore` unconditionally, and
+    // adjudicator too, so only a human constitutional `merge` can rewrite ground truth.
+    // Checked before generic Tier-1 so callers always see the specific IRON_PLATE_LOCK reason.
+    let mut iron_hits = Vec::new();
+    for path in changed {
+        if is_iron_plate(path) && !constitutional_ok {
+            iron_hits.push(format!(
+                "IRON_PLATE_LOCK: {path} is a read-only physics/hardware anchor"
+            ));
+        }
+    }
+    if !iron_hits.is_empty() {
+        println!("FAIL  scope-check (Iron Plate read-only lock)");
+        for h in &iron_hits {
+            println!("          {h}");
+        }
+        return Err(TaskError::with_code(
+            EXIT_CIRCUIT_SCOPE,
+            format!(
+                "CIRCUIT_BREAK: IRON_PLATE_LOCK ({} file(s))",
+                iron_hits.len()
+            ),
+        ));
+    }
+
     let mut tier1_hits = Vec::new();
     for path in changed {
         if policy.is_tier1(path) && !constitutional_ok {
@@ -172,6 +213,7 @@ pub fn evaluate_scope(
     }
 
     let mut violations = Vec::new();
+
     match mode {
         Mode::Prod => {
             if allow.is_empty() {
@@ -455,7 +497,7 @@ pub(crate) fn forbidden_added_code_line(line: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_scope, scan_diff_text_for_forbidden, Mode};
+    use super::{evaluate_scope, scan_diff_text_for_forbidden, Mode, IRON_PLATE_PATHS};
     use crate::policy::load_repo_policy;
     use crate::EXIT_CIRCUIT_SCOPE;
 
@@ -566,6 +608,91 @@ mod tests {
         )
         .expect("violations");
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn iron_plates_are_frozen_in_prod_and_explore_even_with_allowlist() {
+        let policy = load_repo_policy();
+        let changed = IRON_PLATE_PATHS.map(|p| {
+            if p.ends_with('/') {
+                format!("{p}MANIFEST.json")
+            } else {
+                p.to_string()
+            }
+        });
+        let allow = vec![
+            "software/sim-replay/".to_string(),
+            "anchors/".to_string(),
+            "governance/".to_string(),
+            "software/".to_string(),
+        ];
+
+        for mode in [Mode::Prod, Mode::Explore] {
+            for path in &changed {
+                let err = evaluate_scope(
+                    &policy,
+                    mode,
+                    std::slice::from_ref(path),
+                    &allow,
+                    false,
+                    "sandbox-prod",
+                )
+                .expect_err("iron plate must stay read-only");
+                assert_eq!(err.code, EXIT_CIRCUIT_SCOPE, "path={path}");
+                assert!(
+                    err.message.contains("IRON_PLATE_LOCK"),
+                    "path={path}: {}",
+                    err.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn iron_plates_need_human_constitutional_merge_not_agent_flag() {
+        let policy = load_repo_policy();
+        let changed = IRON_PLATE_PATHS.map(|p| {
+            if p.ends_with('/') {
+                format!("{p}MANIFEST.json")
+            } else {
+                p.to_string()
+            }
+        });
+
+        for path in &changed {
+            let err = evaluate_scope(
+                &policy,
+                Mode::Adjudicator,
+                std::slice::from_ref(path),
+                &[],
+                true,
+                "adjudicator",
+            )
+            .expect_err("adjudicator cannot rewrite ground truth");
+            assert!(err.message.contains("IRON_PLATE_LOCK"), "{path}");
+
+            let err = evaluate_scope(
+                &policy,
+                Mode::Merge,
+                std::slice::from_ref(path),
+                &[],
+                false,
+                "",
+            )
+            .expect_err("merge without approval must fail");
+            assert!(err.message.contains("IRON_PLATE_LOCK"), "{path}");
+
+            let ok = evaluate_scope(
+                &policy,
+                Mode::Merge,
+                std::slice::from_ref(path),
+                &[],
+                true,
+                "",
+            )
+            .expect("human constitutional merge");
+            assert!(ok.is_empty(), "{path}");
+        }
     }
 
     #[test]
