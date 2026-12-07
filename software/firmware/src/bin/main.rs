@@ -21,7 +21,7 @@ compile_error!("hil-enable-zero and hil-open-loop cannot be enabled together");
 mod trace;
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use algorithms::joint::service_supervisor::{Supervisor, SupervisorEvent, TaskId};
 use algorithms::motor::config_motor;
@@ -68,6 +68,8 @@ use foc_fast_core::motor::chain_fast::FastInput;
 use foc_fast_core::motor::chain_fast::FastLoop;
 #[cfg(feature = "hil-open-loop")]
 use foc_fast_core::motor::chain_foc::inverse_park;
+#[cfg(not(feature = "hil-open-loop"))]
+use foc_fast_core::motor::chain_foc::{sin_cos, SinCos};
 use foc_fast_core::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits};
 use foc_fast_core::motor::chain_sampling::{SampleClass, WindowMask};
 #[cfg(not(feature = "hil-open-loop"))]
@@ -232,16 +234,22 @@ static GLITCH_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// 20 kHz ISR 最后心跳（TIM5 微秒，`current @8` 单写）。
 static CURRENT_BEAT_US: AtomicU32 = AtomicU32::new(0);
+/// 1 kHz 控制任务最后心跳（TIM5 微秒，`ctrl @4` 单写，`calib @2` 只读喂 `TaskId::Can`）。
+static CTRL_BEAT_US: AtomicU32 = AtomicU32::new(0);
+/// `calib @2` 发布的当前有效模式（含联锁 Fault），`ctrl @4` 只读。
+///
+/// `FsmRuntime`/`MotorState` 仍是 `calib @2` 的严格单写者（I7）；`ctrl` 不直接读状态机。
+static MODE_ATOMIC: AtomicU8 = AtomicU8::new(Mode::SelfTest as u8);
 /// 监督器锁存故障后置位；`current @8` 读到即走 fail-closed 关桥。
 static SUPERVISOR_FAULT: AtomicU32 = AtomicU32::new(0);
 
-/// 上行快照：`calib @2` 单写，`current @8` 只 `read_once`。
+/// 上行快照：`ctrl @4` 单写，`current @8` 只 `read_once`。
 static CMD_SNAPSHOT: CmdSnapshot = CmdSnapshot::empty();
-/// 编码器快照：`calib @2` 单写，`current @8` 只 `read_once`。
+/// 编码器快照：`ctrl @4` 单写，`current @8` 只 `read_once`。
 static ENC_SNAPSHOT: EncSnapshot = EncSnapshot::new();
-/// 编码器 SPI 成功读帧计数（`calib @2` 单写，`monitor` 只读）。
+/// 编码器 SPI 成功读帧计数（`ctrl @4` 单写，`monitor` 只读）。
 static ENC_READ_OK: AtomicU32 = AtomicU32::new(0);
-/// 编码器 CRC 错帧计数（`calib @2` 单写，`monitor` 只读）。
+/// 编码器 CRC 错帧计数（`ctrl @4` 单写，`monitor` 只读）。
 static ENC_CRC_ERR: AtomicU32 = AtomicU32::new(0);
 /// 下行快照：`current @8` 单写，`monitor @1` 只 `read_retry`。
 #[cfg(not(feature = "hil-open-loop"))]
@@ -379,6 +387,7 @@ impl CalibQueue {
 
 static CALIB_QUEUE: CalibQueue = CalibQueue::new();
 
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline(never)]
 fn push_trace_and_queue(tick: u32, code: [u16; 3], status: u8, freeze_reason: Option<TripReason>) {
     // `status` 位：0..2 = 逐相窗口 A/B/C，3 = 硬件 `window_ok`，4 = `all_valid`。
@@ -555,7 +564,7 @@ unsafe fn HardFault(_ef: &ExceptionFrame) -> ! {
     }
 }
 
-#[app(device = embassy_stm32::pac, peripherals = false, dispatchers = [SPI2, SPI3])]
+#[app(device = embassy_stm32::pac, peripherals = false, dispatchers = [SPI2, SPI3, SPI4])]
 mod app {
     use super::*;
 
@@ -716,9 +725,10 @@ mod app {
     /// `current @8` 只读编码器快照并做线性外推：无 SPI、无速度计算、无 MIT。
     ///
     /// 读不到快照沿用上一拍；外推时长限幅到 [`ENC_EXTRAP_MAX_US`]。闭环硬失败
-    /// 只认快照的 `ENC_FLAG_LATCHED`，单帧拒绝/弱场由 `calib @2` 的
+    /// 只认快照的 `ENC_FLAG_LATCHED`，单帧拒绝/弱场由 `ctrl @4` 的
     /// `EncoderMonitor` 窗口自行升级。
     #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn update_encoder_view(current: &mut CurrentState, now_us: u32) {
         if let Some(frame) = ENC_SNAPSHOT.read_once() {
@@ -763,9 +773,10 @@ mod app {
 
     /// 读上行命令快照并判定命令窗口：TTL 内且模式为 `Run`。
     ///
-    /// 读者是 prio 8，写者 prio 2 被冻结，`read_once` 一次判定即可；`seq` 为奇
+    /// 读者是 prio 8，写者 `ctrl @4` 被冻结，`read_once` 一次判定即可；`seq` 为奇
     /// （写者冻在发布中途）时沿用上一拍命令，TTL 继续消耗。
     #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn update_command(current: &mut CurrentState, now_us: u32) {
         if let Some(cmd) = CMD_SNAPSHOT.read_once() {
@@ -818,22 +829,40 @@ mod app {
     }
 
     /// 20 kHz 电流环一拍：编码器角度/速度 + 快照目标 → `FastLoop`。
+    ///
+    /// `frame` 是 ISR 在 ADC 注入转换窗里预算好的同拍 `sin_cos(theta_e)`；
+    /// 缺失时（非 Armed）退回 `sin_cos` 现算，数学结果逐位一致。
     #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[cfg(not(feature = "hil-open-loop"))]
     #[inline(never)]
-    fn run_fast_step(current: &mut CurrentState, code: [u16; 3], vbus_raw: u16) -> Duty {
+    fn run_fast_step(
+        current: &mut CurrentState,
+        code: [u16; 3],
+        vbus_raw: u16,
+        frame: Option<SinCos>,
+    ) -> Duty {
         let vbus_v = (f32::from(vbus_raw) * config_hw::VBUS_MV_PER_LSB) * 0.001_f32;
         let safe_vbus = if vbus_v > 6.0 { vbus_v } else { 24.0 };
         let target = closed_loop_target(current);
-        match current.fast.step(FastInput {
-            code,
-            theta_e_rad: current.enc_theta_e,
-            omega_e_rad_s: current.enc_omega_e,
-            target,
-            vbus_v: safe_vbus,
-            inv_vbus: 1.0 / safe_vbus,
-            dt_s: (ISR_PERIOD_US as f32) * 1e-6,
-        }) {
+        let frame = match frame {
+            Some(frame) => frame,
+            None => {
+                let (sin, cos) = sin_cos(current.enc_theta_e);
+                SinCos { sin, cos }
+            }
+        };
+        match current.fast.step_with_frame(
+            FastInput {
+                code,
+                theta_e_rad: current.enc_theta_e,
+                omega_e_rad_s: current.enc_omega_e,
+                target,
+                vbus_v: safe_vbus,
+                inv_vbus: 1.0 / safe_vbus,
+                dt_s: (ISR_PERIOD_US as f32) * 1e-6,
+            },
+            frame,
+        ) {
             Some(out) => {
                 current.fast_i_dq = [out.i_dq.d_amps, out.i_dq.q_amps];
                 Duty::Pwm {
@@ -851,6 +880,7 @@ mod app {
 
     /// 1 kHz 抽帧发布下行快照；返回后 ISR 再测最终 DWT，发布成本计入 `elapsed`。
     #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn maybe_publish_fast(current: &mut CurrentState, now_us: u32) {
         if current.fast_pub_ticks == 0 {
@@ -867,6 +897,7 @@ mod app {
     /// 视图不放栈：64 B 结构若在中断帧里，会和 `FastSnapshot::write` 的 56 B
     /// 帧叠加，把最坏累计栈深顶到 256 B。
     #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn fill_fast_view(current: &mut CurrentState, now_us: u32, cycles: u32) {
         let phase = currents(&current.fast.sense(), current.last_code);
@@ -891,6 +922,21 @@ mod app {
         view.seq_hint = current.last_tick;
     }
 
+    /// `ctrl @4` 的私有状态：SPI1 唯一所有者、帧判据、速度与 MIT 外环。
+    ///
+    /// 从 `calib @2` 拆出后，256 点 TLS SVD 再阻塞也不会让编码器停读；
+    /// `ENC_SNAPSHOT`/`CMD_SNAPSHOT` 仍是本任务单写。
+    struct CtrlState {
+        encoder: Encoder,
+        enc_monitor: EncoderMonitor,
+        enc_prev_theta: Option<f32>,
+        enc_omega_mech: f32,
+        enc_ok_frames: u8,
+        enc_reset_holdoff: u16,
+        enc_armed: bool,
+        cmd_seq: u8,
+    }
+
     #[local]
     struct Local {
         current: CurrentState,
@@ -902,8 +948,8 @@ mod app {
         supervisor: Supervisor,
         /// 上电自检结论；`None` = 全部通过。只在上电后消费一次。
         boot_fault: Option<FaultCode>,
-        /// SPI1 总线唯一所有者；`calib @2` 在 1 kHz 读取。
-        encoder: Encoder,
+        /// SPI1 总线唯一所有者；`ctrl @4` 在 1 kHz 读取。
+        ctrl: CtrlState,
         _timebase: ServiceTimebase,
     }
 
@@ -1295,7 +1341,15 @@ mod app {
             latch_trip(&mut safety, TripReason::CalInvalid);
         }
 
+        // 心跳必须在 `calib`/`ctrl` 首次运行前播种：否则冷启动首拍读到 0，
+        // 260 ms 零位标定后的 now 会立刻判成 TaskStalled(Current/Can)。spawn 只把
+        // 任务置 pending，init 返回后才真正运行，因此这里取 TIM5 即可。
+        let boot_beat = service_timebase::now_us();
+        CURRENT_BEAT_US.store(boot_beat, Ordering::Release);
+        CTRL_BEAT_US.store(boot_beat, Ordering::Release);
+
         let _ = calib::spawn();
+        let _ = ctrl::spawn();
         let _ = monitor::spawn();
         defmt::info!("current=go (20 kHz TIM1_UP, Wave 2 S->F->validate_duty->CCR)");
 
@@ -1311,10 +1365,6 @@ mod app {
         };
 
         // 最后一个硬件步骤：所有上电 ADC 零位标定完成后才打开 20 kHz 更新中断。
-        // 心跳初值取开关中断前的 TIM5：否则 `calib @2` 首拍读到 0，260 ms 零位
-        // 标定后的 now 会立刻判成 TaskStalled(Current)。
-        let boot_beat = service_timebase::now_us();
-        CURRENT_BEAT_US.store(boot_beat, Ordering::Release);
         pwm.enable_update_irq();
 
         (
@@ -1377,13 +1427,23 @@ mod app {
                 fsm: FsmRuntime::new(false),
                 supervisor: Supervisor::new(boot_beat),
                 boot_fault,
-                encoder,
+                ctrl: CtrlState {
+                    encoder,
+                    enc_monitor: EncoderMonitor::new(EncoderParams::default()),
+                    enc_prev_theta: None,
+                    enc_omega_mech: 0.0,
+                    enc_ok_frames: 0,
+                    enc_reset_holdoff: 0,
+                    enc_armed: false,
+                    cmd_seq: 0,
+                },
                 _timebase: timebase,
             },
         )
     }
 
     /// 20 kHz 硬实时电流任务：严格按 `nFAULT/BIF → ADC → S → F → validate_duty → CCR` 执行。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[task(binds = TIM1_UP_TIM16, priority = 8, local = [current])]
     fn current(cx: current::Context) {
         // rc_w0 直写只清 UIF；读改写会与硬件 COMP6 Break 置 BIF 竞争，可能把 BIF 的
@@ -1422,6 +1482,16 @@ mod app {
             update_command(current, now_us);
             update_encoder_view(current, now_us);
         }
+
+        // 2a. 把 `sin_cos(theta_e)` 藏进 ADC 硬件转换窗（3.48 µs = 592 cycles）：
+        //     必须在下面 `take_sample()` 串行等 JEOS 之前算完，Park/逆 Park 复用。
+        #[cfg(not(feature = "hil-open-loop"))]
+        let fast_frame = if current.safety.state() == SafetyState::Armed {
+            let (sin, cos) = sin_cos(current.enc_theta_e);
+            Some(SinCos { sin, cos })
+        } else {
+            None
+        };
 
         // 2b. 本拍采样窗分类取自上一拍实际输出；它只缩窄标定准入与 trace 位图，
         //     不参与 `safety.evaluate_raw` 的硬件窗口判据。
@@ -1574,7 +1644,7 @@ mod app {
                             }
                             #[cfg(not(feature = "hil-open-loop"))]
                             {
-                                run_fast_step(current, sample.raw.code, sample.vbus_raw)
+                                run_fast_step(current, sample.raw.code, sample.vbus_raw, fast_frame)
                             }
                         }
                     } else {
@@ -1646,6 +1716,7 @@ mod app {
     }
 
     /// 把新发布的活动标定快照写入快环；仅 generation 变化时读 32 B 双缓冲。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn sync_calibration(current: &mut CurrentState) {
         if CALIB_BANK.snapshot_if_newer_into(current.active_gen, &mut current.cal_snapshot) {
@@ -1656,6 +1727,7 @@ mod app {
     }
 
     /// `validate_duty → CCR`；返回本拍是否跳闸。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn apply_duty(current: &mut CurrentState, duty: Duty) -> bool {
         let was_armed = current.safety.state() == SafetyState::Armed;
@@ -1679,35 +1751,30 @@ mod app {
 
     /// 低优先级标定任务：`TlsGainGate` 唯一写者，经权威联锁签发许可后发布到 `CALIB_BANK`。
     ///
-    /// 同时是状态机与监督器的唯一写者：上电自检结论、监督器停摆故障与每秒命令快照
-    /// 都只在本任务推进。心跳来源是 `current @8` 发布的 `CURRENT_BEAT_US`。
-    #[task(priority = 2, local = [tls_gate, promo_gen, fsm, supervisor, boot_fault, encoder])]
+    /// 同时是状态机与监督器的唯一写者：上电自检结论、监督器停摆故障与模式广播
+    /// 都只在本任务推进。心跳来源是 `current @8` 的 `CURRENT_BEAT_US` 与
+    /// `ctrl @4` 的 `CTRL_BEAT_US`；SPI/速度/MIT 已拆到 `ctrl @4`，本任务里
+    /// 256 点 TLS SVD 再阻塞也不会拖慢编码器读帧。
+    #[task(priority = 2, local = [tls_gate, promo_gen, fsm, supervisor, boot_fault])]
     async fn calib(cx: calib::Context) {
         let gate = cx.local.tls_gate;
         let generation = cx.local.promo_gen;
         let fsm = cx.local.fsm;
         let supervisor = cx.local.supervisor;
-        let encoder = cx.local.encoder;
         let boot_fault = *cx.local.boot_fault;
         let _ = match boot_fault {
             Some(code) => fsm.apply(SysEvent::SelfTestFailed(code)),
             None => fsm.apply(SysEvent::SelfTestPassed),
         };
-        let mut enc_monitor = EncoderMonitor::new(EncoderParams::default());
-        let mut enc_prev_theta: Option<f32> = None;
-        let mut enc_omega_mech = 0.0f32;
-        let mut enc_ok_frames = 0u8;
-        let mut enc_reset_holdoff = 0u16;
-        let mut enc_armed = false;
-        let mut cmd_seq = 0u8;
         loop {
             // 先读心跳再读 now：20 kHz ISR 若在两步之间抢占，只会让 beat 更新，
             // now 仍在 beat 之后，`wrapping_sub` 不会下溢成 4G。
             let beat = CURRENT_BEAT_US.load(Ordering::Acquire);
+            let ctrl_beat = CTRL_BEAT_US.load(Ordering::Acquire);
             let now = service_timebase::now_us();
             supervisor.beat(TaskId::Current, beat);
-            // 本固件没有 FDCAN 任务，命令由本任务发布，因此本任务心跳即 Can 心跳。
-            supervisor.beat(TaskId::Can, now);
+            // 命令由 `ctrl @4` 发布，`TaskId::Can` 的心跳就是 ctrl 的 1 kHz 节拍。
+            supervisor.beat(TaskId::Can, ctrl_beat);
             match supervisor.poll(now, false) {
                 SupervisorEvent::TaskStalled(TaskId::Current) => {
                     // ISR 已停摆，标志位无法在本拍生效；直接硬件关桥，再让状态机进 Fault。
@@ -1715,127 +1782,30 @@ mod app {
                     SUPERVISOR_FAULT.store(1, Ordering::Relaxed);
                     let _ = fsm.apply(SysEvent::HwFault(FaultCode::AdcTimeout));
                 }
+                SupervisorEvent::TaskStalled(TaskId::Can) => {
+                    // `ctrl` 也是 1 kHz，与 1 ms 停摆窗口同量级：单拍相位沿不是死亡。
+                    // 只在 ISR 心跳仍新鲜时重播种；若两者都越过窗口，说明整机调度停摆，
+                    // 走 fail-closed（也保证 Can 事件永远不会遮蔽 Current 停摆）。
+                    if now.wrapping_sub(beat) <= policy::SUPERVISOR_TASK_STALL_US {
+                        supervisor.clear(now);
+                    } else {
+                        emergency_moe_off();
+                        SUPERVISOR_FAULT.store(1, Ordering::Relaxed);
+                        let _ = fsm.apply(SysEvent::HwFault(FaultCode::AdcTimeout));
+                    }
+                }
                 SupervisorEvent::CommTimeout => {
                     let _ = fsm.apply(SysEvent::HwFault(FaultCode::CommTimeout));
                 }
-                SupervisorEvent::TaskStalled(TaskId::Can)
-                | SupervisorEvent::Healthy
-                | SupervisorEvent::Latched(_) => {}
+                SupervisorEvent::Healthy | SupervisorEvent::Latched(_) => {}
             }
             let mode = if SAFETY_INTERLOCK.is_latched() {
                 Mode::Fault
             } else {
                 fsm.mode()
             };
-
-            // 1 kHz 编码器：读帧、判据、速度、电角度、MIT 外环全部在本任务。
-            let outcome = match encoder.read_raw_bounded(EncoderId::E1) {
-                Some(raw) => {
-                    ENC_READ_OK.fetch_add(1, Ordering::Relaxed);
-                    enc_monitor.update(raw)
-                }
-                None => enc_monitor.transport_miss(),
-            };
-            let sample_us = service_timebase::now_us();
-            if matches!(
-                outcome.health,
-                Health::Rejected(Fault::Crc) | Health::Latched(Fault::Crc)
-            ) {
-                ENC_CRC_ERR.fetch_add(1, Ordering::Relaxed);
-            }
-            let theta_mech = outcome.theta_rad;
-            if let Some(prev) = enc_prev_theta {
-                let mut delta = theta_mech - prev;
-                if delta > core::f32::consts::PI {
-                    delta -= core::f32::consts::TAU;
-                } else if delta < -core::f32::consts::PI {
-                    delta += core::f32::consts::TAU;
-                }
-                let omega_raw = delta * ENC_OMEGA_DT_INV_S;
-                enc_omega_mech += ENC_OMEGA_ALPHA * (omega_raw - enc_omega_mech);
-            }
-            enc_prev_theta = Some(theta_mech);
-            let mut mech = theta_mech - ENC_MECH_ZERO_RAD;
-            while mech < 0.0 {
-                mech += core::f32::consts::TAU;
-            }
-            while mech >= core::f32::consts::TAU {
-                mech -= core::f32::consts::TAU;
-            }
-            let mut theta_e = mech * config_motor::POLE_PAIRS as f32;
-            while theta_e >= core::f32::consts::TAU {
-                theta_e -= core::f32::consts::TAU;
-            }
-            let omega_e = enc_omega_mech * config_motor::POLE_PAIRS as f32;
-
-            let cmd_run = mode == Mode::Run && !SAFETY_INTERLOCK.is_latched();
-            if cmd_run {
-                if enc_monitor.is_latched() {
-                    enc_ok_frames = 0;
-                    if enc_reset_holdoff == 0 {
-                        enc_monitor.reset();
-                        enc_reset_holdoff = ENC_RESET_HOLDOFF_FRAMES;
-                    }
-                } else if matches!(outcome.health, Health::Ok) {
-                    enc_ok_frames = enc_ok_frames.saturating_add(1);
-                    if enc_ok_frames >= ENC_ARM_OK_FRAMES {
-                        enc_armed = true;
-                    }
-                } else {
-                    enc_ok_frames = 0;
-                }
-            } else {
-                enc_ok_frames = 0;
-                enc_armed = false;
-                if enc_monitor.is_latched() && enc_reset_holdoff == 0 {
-                    enc_monitor.reset();
-                    enc_reset_holdoff = ENC_RESET_HOLDOFF_FRAMES;
-                }
-            }
-            if enc_monitor.is_latched() {
-                enc_armed = false;
-            }
-            enc_reset_holdoff = enc_reset_holdoff.saturating_sub(1);
-
-            let mut flags = enc_health_flag(outcome.health);
-            if enc_armed {
-                flags |= ENC_FLAG_ARMED;
-            }
-            ENC_SNAPSHOT.write(&EncFrame {
-                t_us: sample_us,
-                theta_e_rad: theta_e,
-                omega_e_rad_s: omega_e,
-                health_flags: flags,
-            });
-
-            let mit_iq = mit_impedance(
-                MitCommand {
-                    theta_des_rad: MIT_THETA_DES_RAD,
-                    omega_des_rad_s: 0.0,
-                    kp_nm_per_rad: MIT_KP_NM_PER_RAD,
-                    kd_nm_s_per_rad: MIT_KD_NM_S_PER_RAD,
-                    tau_ff_nm: 0.0,
-                },
-                MitFeedback {
-                    theta_rad: theta_mech,
-                    omega_rad_s: enc_omega_mech,
-                },
-                MIT_LIMITS,
-            )
-            .map_or(0.0, |out| out.iq_ref_amps);
-
-            CMD_SNAPSHOT.write(&CmdView {
-                t_us: u64::from(now),
-                i_dq_amps: [0.0, mit_iq],
-                mode: mode.as_u8(),
-                seq: cmd_seq,
-                flags: 0,
-                rsvd0: 0,
-                ttl_ms: CAN_TIMEOUT_MS,
-                bench_phase: 0xFF,
-                bench_amps_10ma: 0,
-            });
-            cmd_seq = cmd_seq.wrapping_add(1);
+            // 模式经原子广播给 `ctrl @4`；`FsmRuntime` 仍只在本任务写（I7）。
+            MODE_ATOMIC.store(mode.as_u8(), Ordering::Release);
 
             trace::BLACKBOX.seal_if_pending();
             while let Some(input) = CALIB_QUEUE.pop() {
@@ -1874,6 +1844,146 @@ mod app {
                     }
                 }
             }
+            Mono::delay(1.millis()).await;
+        }
+    }
+
+    /// 1 kHz 控制任务：SPI1 唯一所有者，编码器判据、速度、电角度、MIT 外环与命令发布。
+    ///
+    /// 独立于 `calib @2`：后者跑 256 点 TLS SVD 时，本任务以 @4 抢占并保持
+    /// ~1 kHz 读帧；`ENC_SNAPSHOT`/`CMD_SNAPSHOT` 仍是本任务单写。模式只从
+    /// `calib @2` 的 `MODE_ATOMIC` 读，`FsmRuntime`/`MotorState` 不在本任务写（I7）。
+    #[task(priority = 4, local = [ctrl])]
+    async fn ctrl(cx: ctrl::Context) {
+        let state = cx.local.ctrl;
+        loop {
+            let now = service_timebase::now_us();
+            CTRL_BEAT_US.store(now, Ordering::Release);
+            let raw_mode = MODE_ATOMIC.load(Ordering::Acquire);
+            let mode = if SAFETY_INTERLOCK.is_latched() {
+                Mode::Fault
+            } else {
+                match Mode::from_u8(raw_mode) {
+                    Some(mode) => mode,
+                    None => Mode::Standby,
+                }
+            };
+
+            // 1 kHz 编码器：读帧、判据、速度、电角度、MIT 外环全部在本任务。
+            let outcome = match state.encoder.read_raw_bounded(EncoderId::E1) {
+                Some(raw) => {
+                    ENC_READ_OK.fetch_add(1, Ordering::Relaxed);
+                    state.enc_monitor.update(raw)
+                }
+                None => state.enc_monitor.transport_miss(),
+            };
+            let sample_us = service_timebase::now_us();
+            if matches!(
+                outcome.health,
+                Health::Rejected(Fault::Crc) | Health::Latched(Fault::Crc)
+            ) {
+                ENC_CRC_ERR.fetch_add(1, Ordering::Relaxed);
+            }
+            let theta_mech = outcome.theta_rad;
+            if let Some(prev) = state.enc_prev_theta {
+                let mut delta = theta_mech - prev;
+                if delta > core::f32::consts::PI {
+                    delta -= core::f32::consts::TAU;
+                } else if delta < -core::f32::consts::PI {
+                    delta += core::f32::consts::TAU;
+                }
+                let omega_raw = delta * ENC_OMEGA_DT_INV_S;
+                state.enc_omega_mech += ENC_OMEGA_ALPHA * (omega_raw - state.enc_omega_mech);
+            }
+            state.enc_prev_theta = Some(theta_mech);
+            let mut mech = theta_mech - ENC_MECH_ZERO_RAD;
+            while mech < 0.0 {
+                mech += core::f32::consts::TAU;
+            }
+            while mech >= core::f32::consts::TAU {
+                mech -= core::f32::consts::TAU;
+            }
+            let mut theta_e = mech * config_motor::POLE_PAIRS as f32;
+            while theta_e >= core::f32::consts::TAU {
+                theta_e -= core::f32::consts::TAU;
+            }
+            let omega_e = state.enc_omega_mech * config_motor::POLE_PAIRS as f32;
+
+            let cmd_run = mode == Mode::Run && !SAFETY_INTERLOCK.is_latched();
+            if cmd_run {
+                if state.enc_monitor.is_latched() {
+                    state.enc_ok_frames = 0;
+                    if state.enc_reset_holdoff == 0 {
+                        state.enc_monitor.reset();
+                        state.enc_reset_holdoff = ENC_RESET_HOLDOFF_FRAMES;
+                    }
+                } else if matches!(outcome.health, Health::Ok) {
+                    state.enc_ok_frames = state.enc_ok_frames.saturating_add(1);
+                    if state.enc_ok_frames >= ENC_ARM_OK_FRAMES {
+                        state.enc_armed = true;
+                    }
+                } else {
+                    state.enc_ok_frames = 0;
+                }
+            } else {
+                state.enc_ok_frames = 0;
+                state.enc_armed = false;
+                if state.enc_monitor.is_latched() && state.enc_reset_holdoff == 0 {
+                    state.enc_monitor.reset();
+                    state.enc_reset_holdoff = ENC_RESET_HOLDOFF_FRAMES;
+                }
+            }
+            if state.enc_monitor.is_latched() {
+                state.enc_armed = false;
+            }
+            state.enc_reset_holdoff = state.enc_reset_holdoff.saturating_sub(1);
+
+            let mut flags = enc_health_flag(outcome.health);
+            if state.enc_armed {
+                flags |= ENC_FLAG_ARMED;
+            }
+            ENC_SNAPSHOT.write(&EncFrame {
+                t_us: sample_us,
+                theta_e_rad: theta_e,
+                omega_e_rad_s: omega_e,
+                health_flags: flags,
+            });
+
+            let mit_iq = mit_impedance(
+                MitCommand {
+                    theta_des_rad: MIT_THETA_DES_RAD,
+                    omega_des_rad_s: 0.0,
+                    kp_nm_per_rad: MIT_KP_NM_PER_RAD,
+                    kd_nm_s_per_rad: MIT_KD_NM_S_PER_RAD,
+                    tau_ff_nm: 0.0,
+                },
+                MitFeedback {
+                    theta_rad: theta_mech,
+                    omega_rad_s: state.enc_omega_mech,
+                },
+                MIT_LIMITS,
+            )
+            .map_or(0.0, |out| out.iq_ref_amps);
+
+            // 授权/发布之间联锁可能被 ISR 置位：命令模式以本拍第二次读为准。
+            let mode_now = if SAFETY_INTERLOCK.is_latched() {
+                Mode::Fault
+            } else {
+                mode
+            };
+            CMD_SNAPSHOT.write(&CmdView {
+                t_us: u64::from(now),
+                i_dq_amps: [0.0, mit_iq],
+                mode: mode_now.as_u8(),
+                seq: state.cmd_seq,
+                flags: 0,
+                rsvd0: 0,
+                ttl_ms: CAN_TIMEOUT_MS,
+                bench_phase: 0xFF,
+                bench_amps_10ma: 0,
+            });
+            state.cmd_seq = state.cmd_seq.wrapping_add(1);
+
             Mono::delay(1.millis()).await;
         }
     }
