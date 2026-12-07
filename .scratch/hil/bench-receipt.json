@@ -1,21 +1,21 @@
 {
-  "git_head": "66fcf286cb05e144b88773c6639be136aa1df983",
+  "git_head": "dccd6fd8de91c6aa9574077755726ad8a3f47804",
   "mode": "enable-zero",
   "elf_sha256": "9ca93e43f938e98a",
   "pass": true,
-  "timestamp_utc": 1796665091,
+  "timestamp_utc": 1796687592,
   "max_cycles_cap": null,
   "zero_vector_ccr": [2125, 2125, 2125],
-  "zero_chk": {"n": 20021, "d_milli": [285, 324, 673]},
+  "zero_chk": {"n": 20020, "d_milli": [198, 503, 582]},
   "dwt": {
-    "isr_last": 1573,
-    "isr_max": 1781,
+    "isr_last": 1355,
+    "isr_max": 1776,
     "isr_overruns": 0,
     "isr_budget": 4250,
-    "isr_count": 20021,
+    "isr_count": 20020,
     "adc_errors": 0,
     "ovp": 0,
-    "calib_steps": 20005,
+    "calib_steps": 20004,
     "calib_dropped": 0
   },
   "log": "D:/AI/ocra/mit-motor/wave2-prften-ccm-adc/.scratch/hil/bench.log"

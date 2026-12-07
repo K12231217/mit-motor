@@ -164,8 +164,8 @@ DATA,k,ia_raw,ib_raw,ic_raw,r_lsb,flags
 ```sh
 cargo xtask hil
 
-# 探头抓不到 76.8 ms 瞬态时：复位后先保持 TP2/PB7 高约 1 s
-cargo xtask hil --boot-freeze
+# 静态核对 TP2 2.49 V 直流电平（无须冻结瞬态）
+cargo xtask dac 2 4095
 ```
 
 零矢量使能（不接电机、限流；已验证 MOE/20 kHz，不证明低边窗口）：

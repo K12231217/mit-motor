@@ -286,7 +286,8 @@ usage: cargo xtask <command> [args]
               manual KA3005P power) -> writes .scratch/hil/bench-receipt.json
   flash       guarded release flash via probe-rs (--no-catch-reset + board mutex)
   rtt         guarded probe-rs attach (--no-catch-reset + board mutex)
-  hil [...]   guarded interactive bench bring-up capture (+ board mutex)
+  hil [--enable-zero] [--secs <N>]
+              guarded interactive bench bring-up capture (+ board mutex)
   recover [--no-reset]
               guarded DEMCR.VC_CORERESET clear (+ board mutex)
   dac <1|2> <code>
@@ -806,25 +807,17 @@ fn dac(args: &[String]) -> Result<(), TaskError> {
 
 fn hil(args: &[String]) -> Result<(), TaskError> {
     let _guard = BenchGuard::acquire(0)?;
-    let mut boot_freeze = false;
     let mut enable_zero = false;
-    let mut encoder_fsm = false;
-    let mut safety = false;
-    let mut dac_ramp = false;
-    let mut calib = false;
     let mut secs = 2u64;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--boot-freeze" => boot_freeze = true,
             "--enable-zero" => enable_zero = true,
-            "--encoder-fsm" => encoder_fsm = true,
-            "--safety" => safety = true,
-            "--dac-ramp" => dac_ramp = true,
-            "--calib-test" => calib = true,
             "--secs" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err(TaskError::generic("--secs needs a value (1..60)".to_string()));
+                    return Err(TaskError::generic(
+                        "--secs needs a value (1..60)".to_string(),
+                    ));
                 };
                 secs = val
                     .parse::<u64>()
@@ -834,7 +827,7 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
             }
             other => {
                 return Err(TaskError::generic(format!(
-                    "usage: cargo xtask hil [--boot-freeze] [--enable-zero] [--encoder-fsm] [--safety] [--dac-ramp] [--calib-test] [--secs <N>] (got `{other}`)"
+                    "usage: cargo xtask hil [--enable-zero] [--secs <N>] (got `{other}`)"
                 )))
             }
         }
@@ -851,36 +844,17 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
     );
     println!();
 
-    let mut features = Vec::new();
-    if boot_freeze {
-        features.push("hil-boot-freeze");
-    }
     if enable_zero {
-        features.push("hil-enable-zero");
-    }
-    if encoder_fsm {
-        features.push("hil-encoder-fsm");
-    }
-    if safety {
-        features.push("hil-safety");
-    }
-    if dac_ramp {
-        features.push("hil-dac-ramp");
-    }
-    if calib {
-        features.push("hil-calib-test");
-    }
-    if features.is_empty() {
-        cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
-    } else {
         cargo(&[
             "build",
             "--release",
             "--locked",
             "--features",
-            &features.join(","),
+            "hil-enable-zero",
         ])
         .map_err(TaskError::from)?;
+    } else {
+        cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
     }
     let chip = chip_name().map_err(TaskError::from)?;
     let elf = elf_path().map_err(TaskError::from)?;
