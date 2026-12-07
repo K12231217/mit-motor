@@ -49,6 +49,7 @@ impl Pi {
     /// 直接预置积分项，单位伏特（带速接管用）。
     ///
     /// 非有限值按 0 处理；这是积分器的唯一写入原语，`reset()` 与反算都走它。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline]
     pub fn preload_v(&mut self, integral_v: f32) {
         self.integral_v = if integral_v.is_finite() {
@@ -66,18 +67,21 @@ impl Pi {
     }
 
     /// 已持有比例项时的反算入口：`integral = output − proportional`。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline]
     pub fn back_calculate_integral_from_p(&mut self, output_v: f32, proportional_v: f32) {
         self.preload_v(output_v - proportional_v);
     }
 
     /// 一拍更新：`u = kp·(r − y) + ∫ki·(r − y)·dt`，输出夹在 `±limit_v`。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     pub fn update(&mut self, setpoint_a: f32, measurement_a: f32, dt_s: f32) -> f32 {
         self.update_with_p(setpoint_a, measurement_a, dt_s)
             .voltage_v
     }
 
     /// 与 [`Self::update`] 相同，但同时返回比例项，供外层反算积分器复用。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline]
     pub fn update_with_p(&mut self, setpoint_a: f32, measurement_a: f32, dt_s: f32) -> PiOutput {
         let error_amps = setpoint_a - measurement_a;

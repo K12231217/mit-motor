@@ -78,6 +78,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
 | `bsp.motor.service_trace` | `software/bsp/src/motor/service_trace.rs` | `current @8` | impl | PB6/PB7 TP_SYNC、DAC1 残差/冻结；无锁无日志 |
 | `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `init` | impl | bank 2 标定槽读/擦/写与 UID（`BKER=1` + bank 内页号，`CALIB_WRITE_ENABLED=true`） |
+| `bsp.motor.service_ccm` | `software/bsp/src/motor/service_ccm.rs` | `init` | impl | `.ccmram` LMA→VMA 搬运；启动期一次性、字对齐、dsb+isb |
 | `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | scaffold | Board 单实例；构造后 move 移交 |
 | `lib.motor.service_gate` | `software/algorithms/src/motor/service_gate` | `calib @2` | impl | GainGate 唯一写者；组窗不写主窗 |
 | `lib.motor.service_encoder` | `software/algorithms/src/motor/service_encoder` | `calib @2` | impl | MT6701 帧判据纯函数；1 kHz 驱动，不持有 SPI1 总线 |
@@ -146,6 +147,7 @@ software/bsp/                  # 唯一 unsafe 层（包名 bsp）[clock/pwm/adc
   src/motor/service_timebase.rs#   TIM5 @1 MHz；defmt 时间戳
   src/motor/service_trace.rs  #   PB6/PB7 TP_SYNC + DAC1_OUT1/2 遥测
   src/motor/service_calib.rs  #   bank 2 标定槽读取/UID；写路径暂关（页号映射待确认）
+  src/motor/service_ccm.rs    #   .ccmram LMA→VMA 搬运（启动期一次性；dsb+isb）
   src/motor/bus_dma.rs         #   [计划] 3 通道搬运与完成序
   src/motor/bus_can.rs         #   FDCAN1→SIT3051TK：PA11/PA12 AF9、Classic CAN 1 Mbit/s、8 B
   src/joint/bus_uart.rs        #   [计划] 调试串口：最简阻塞写，fault dump 专用

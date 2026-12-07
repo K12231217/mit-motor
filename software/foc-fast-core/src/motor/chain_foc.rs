@@ -47,6 +47,7 @@ pub struct AlphaBetaVolts {
 ///
 /// 依赖 `i_a + i_b + i_c = 0`。三相和不为零时 β 会带上共模，那属于采样异常，
 /// 由 `gate` 判定，本函数不做补偿。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn clarke(currents: PhaseCurrent) -> AlphaBeta {
     AlphaBeta {
@@ -65,12 +66,14 @@ pub struct SinCos {
 }
 
 /// Park 变换（源实现 Eq 8/9）：`d = α·cos + β·sin`，`q = β·cos − α·sin`。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 pub fn park(currents: AlphaBeta, theta_rad: f32) -> Dq {
     let (sin, cos) = sin_cos(theta_rad);
     park_with(SinCos { sin, cos }, currents)
 }
 
 /// 用已算好的 [`SinCos`] 做 Park；同一拍先算一次，Park/逆 Park 复用。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn park_with(frame: SinCos, currents: AlphaBeta) -> Dq {
     Dq {
@@ -80,12 +83,14 @@ pub fn park_with(frame: SinCos, currents: AlphaBeta) -> Dq {
 }
 
 /// 逆 Park 变换（源实现 Eq 10/11）：`α = d·cos − q·sin`，`β = d·sin + q·cos`。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 pub fn inverse_park(d_v: f32, q_v: f32, theta_rad: f32) -> AlphaBetaVolts {
     let (sin, cos) = sin_cos(theta_rad);
     inverse_park_with(SinCos { sin, cos }, d_v, q_v)
 }
 
 /// 用已算好的 [`SinCos`] 做逆 Park；与 [`park_with`] 共用同一拍缓存。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn inverse_park_with(frame: SinCos, d_v: f32, q_v: f32) -> AlphaBetaVolts {
     AlphaBetaVolts {
@@ -99,6 +104,7 @@ pub fn inverse_park_with(frame: SinCos, d_v: f32, q_v: f32) -> AlphaBetaVolts {
 /// 只做一次 `theta / 2π` 缩放，并且只做一次 `floor`：
 /// `cos` 的归约是 `v − 0.25 − floor(v + 0.25)`，`sin` 是 `v − 0.5 − floor(v)`；
 /// `floor(v + 0.25)` 由 `floor(v)` 与小数部分 `≥ 0.75` 直接得到。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn sin_cos(theta_rad: f32) -> (f32, f32) {
     let v = theta_rad * (FRAC_1_PI / 2.0);
