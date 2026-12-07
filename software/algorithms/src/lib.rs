@@ -35,7 +35,7 @@
 pub mod joint;
 pub mod motor;
 
-pub use crate::joint::service_fsm::step;
+pub use crate::joint::service_fsm::{step, FsmRuntime};
 pub use crate::motor::chain_current::{CurrentLoop, MotorParams};
 pub use crate::motor::chain_foc::{AlphaBeta, AlphaBetaVolts, Dq, SinCos};
 pub use crate::motor::chain_pid::{Pi, PiOutput};

@@ -29,7 +29,7 @@ description: >
 ### C. Adjudicator（`MIT_MOTOR_ROLE=adjudicator`）
 - 权限：可写 `software/contracts/**`、`governance/quotas.json`、`**/tests.rs` 回归测试与架构文档；**严禁直接修改业务 `.rs` 实现代码**（`scope-check --mode adjudicator` 机械拦截）。
 - 前端：用 host 非理想仿真 + `cargo xtask audit --crate <c> --json` / `stack --crate <c> --json` 横向基准多路探索结论 → 冻结内部契约与 `governance/quotas.json` → 派发洁净 `prod` 沙盒。
-- 后端：跑 `cargo xtask verify` → 确认人类 Owner 已手动设定安全 KA3005P 电源后跑受控 `cargo xtask bench [--enable-zero]`（产出 `.scratch/hil/bench-receipt.json`）。
+- 后端：跑 `cargo xtask verify` → 由硬件验证 Agent 经 `ka3005p` 设定限流并开启 OVP/OCP 上电，跑受控 `cargo xtask bench [--enable-zero]`（产出 `.scratch/hil/bench-receipt.json`），结束后强制 `OUT0` 断电并复核 0 V/0 A。
 - 失败分流（全局只读根因定位，永不跨模块打补丁）：
   1. 单模块实现缺口 → 必要时在对应 `tests.rs` 增补回归用例 → 打回该单沙盒重做；
   2. 跨模块契约缺陷 → 熔断集成，重开 Exploration Lane，或命中 4 条宪法红线时向人类 Owner `ESCALATE`。
@@ -55,4 +55,4 @@ description: >
 - `green --slice "<allow_csv>::<crate|none>::<spec>"`：Fast Green Lane；也可 `--slices-file`。
 - 所有沙盒写 `.scratch/sandbox-role.json`；env 未设时 `xtask` 与 `guardrails_hook.py` 以它为准，退出码不变：`42` 越界/业务补丁，`43` 重复失败，`44` 宪法升级。
 - 失败后只读 Adjudicator 写 `.scratch/triage.json`：`REDISPATCH_SLICE` 重派单模块，`ESCALATE`/`CONTRACT_FLAW` 写 `ESCALATION.md`。
-- 结果真源：`.scratch/orchestrate/<run>/REPORT.md`、`summary.json`；契约不变时可跑 `--with-bench`（人工电源）后再合入。
+- 结果真源：`.scratch/orchestrate/<run>/REPORT.md`、`summary.json`；契约不变时可跑 `--with-bench`（Agent 受控 KA3005P 限流供电，测完断电）后再合入。

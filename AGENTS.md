@@ -15,7 +15,7 @@
    - **Exploration Lane**（缺契约 / 跨模块改签名 / 台架耦合失败）→ 2–3 路盲探沙盒交付结论 → Adjudicator 对比冻结契约与配额 → 删探索代码 → 洁净 `prod` 沙盒实现。
    - **机械熔断**：`sandbox-check` 遇 **1 次**越界/红区改动即以退出码 `42` 锁死；连续 **2–3 次**相同断言或配额失败即以退出码 `43` 锁死 `.scratch/circuit-state.json`，立即停机交回 Adjudicator。
 4. **两级机械红区锁（由 `xtask` 与 Hook 强制，非口头劝导）**：
-   - **Tier-1 物理生存锁（全模式永久冻结）**：`software/bsp/**`（时钟、PWM 死区、ADC-TIM 触发链、安全关断）、`memory.x`、`build.rs`、工具链、CI、`hardware/**`、`governance/policy.json`。全部硬件访问命令（`bench`/`hil`/`flash`/`rtt`/`recover`/`dac`）受单板 OS 互斥锁保护且拒绝 `sandbox-*` 角色；KA3005P 电源由人类 Owner 手工操控，不由 Agent 自动控制。
+   - **Tier-1 物理生存锁（全模式永久冻结）**：`software/bsp/**`（时钟、PWM 死区、ADC-TIM 触发链、安全关断）、`memory.x`、`build.rs`、工具链、CI、`hardware/**`、`governance/policy.json`。全部硬件访问命令（`bench`/`hil`/`flash`/`rtt`/`recover`/`dac`）受单板 OS 互斥锁保护且拒绝 `sandbox-*` 角色；KA3005P 电源由非沙盒硬件验证 Agent 经 `ka3005p` 受控接手（强制开启 OVP/OCP 限流并在每次实测后 `finally` 执行 `OUT0` 断电复核 0 V/0 A）。
    - **Tier-2 架构与真值锁（探索开放、生产锁死）**：`software/contracts/**`、Oracle `**/tests.rs`、`software/xtask/**`、`.agents/**`、`AGENTS.md`、`docs/FOC_CONTRACT.md`、`governance/quotas.json`。热路径零堆、零未授权 `#[allow]`、零 `static mut`/`dyn`、零软浮点 `__aeabi_*`、零 panic（含 `do_panic`）与间接调用，受 `arch`/`audit`/`stack` 强制拦截。
 5. **四条宪法红线（仅以下情形向人类 Owner `ESCALATE`）**：① 触碰 Tier-1 冻结区；② 修改物理脊梁不变量（20 kHz 周期预算、故障关断原则、外部 CAN 协议语义、根 `xtask` 门禁规则）；③ 安全余量与峰值性能的价值权衡；④ 连续 2 轮台架分流重派仍无法闭环。
 

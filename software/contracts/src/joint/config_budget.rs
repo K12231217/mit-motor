@@ -21,9 +21,6 @@ pub const ISR_BUDGET_US: u32 = 25;
 /// 通信看门狗超时，单位 ms；也作为 CMD 帧 `ttl_ms = 0` 的默认值。
 pub const CAN_TIMEOUT_MS: u16 = 20;
 
-/// CAN FD 数据段波特率，单位 bit/s。
-pub const CAN_DATA_BITRATE_BPS: u32 = 2_000_000;
-
 /// 反馈帧速率，单位 Hz（1 kHz，E7 要求无丢帧）。
 pub const TELEMETRY_HZ: u32 = 1_000;
 
@@ -55,6 +52,5 @@ const _: () = assert!(TRC_Q.is_power_of_two());
 const _: () = assert!(LOG_Q > 0);
 const _: () = assert!(SNAPSHOT_RETRY_MAX > 0);
 const _: () = assert!(CAN_TIMEOUT_MS > 0);
-const _: () = assert!(CAN_DATA_BITRATE_BPS > 0);
 const _: () = assert!(TELEMETRY_HZ > 0 && TELEMETRY_HZ <= CURRENT_LOOP_HZ);
 const _: () = assert!(SLOW_FRAME_HZ > 0 && SLOW_FRAME_HZ < TELEMETRY_HZ);

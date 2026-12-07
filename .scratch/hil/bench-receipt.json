@@ -1,22 +1,22 @@
 {
-  "git_head": "bf0a03e02175ba12fcf43cef3675aa656e3078d8",
+  "git_head": "b4257dda3740b0551dc2a69b7dfaea40a86002f3",
   "mode": "enable-zero",
-  "elf_sha256": "fe232d3671a5fb70",
+  "elf_sha256": "a2cfa5ebef38f7d3",
   "pass": true,
-  "timestamp_utc": 1796574111,
+  "timestamp_utc": 1796650839,
   "max_cycles_cap": null,
   "zero_vector_ccr": [2125, 2125, 2125],
-  "zero_chk": {"n": 20006, "d_milli": [357, 368, 638]},
+  "zero_chk": {"n": 20007, "d_milli": [571, 718, 848]},
   "dwt": {
-    "isr_last": 2124,
-    "isr_max": 2417,
+    "isr_last": 2374,
+    "isr_max": 3098,
     "isr_overruns": 0,
     "isr_budget": 4250,
-    "isr_count": 20006,
+    "isr_count": 20008,
     "adc_errors": 0,
     "ovp": 0,
     "calib_steps": 19992,
     "calib_dropped": 0
   },
-  "log": "D:/AI/ocra/mit-motor/hil-open-loop/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/isr-enc-fsm/.scratch/hil/bench.log"
 }

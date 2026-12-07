@@ -140,11 +140,12 @@ pub const INVALID_SAMPLE_LIMIT: u16 = 8;
 /// 标定 dispatcher 周期，单位 ms（与组窗 `G` 对齐）。
 pub const CALIB_TICK_MS: u32 = 10;
 
-/// 编码器 SPI 时钟，单位 Hz（PCLK/16 = 10.625 MHz）。
+/// 编码器 SPI 时钟，单位 Hz（170 MHz / 32 = 5.3125 MHz）。
 ///
-/// 策略值：器件上限是 `hw::ENC_SPI_MAX_HZ`（15.625 MHz），这里取分频选择。10.625 MHz
-/// 下 24 bit 帧约 2.26 µs，留出 ISR 预算。
-pub const ENC_SPI_HZ: u32 = 10_625_000;
+/// 策略值：MT6701 手册标称 SPI/SSI 稳健上限 8 MHz；10.625 MHz 在 3.3 V 走线下
+/// 实测出现 0.15%–0.26% 偶发 CRC 错。取 5.3125 MHz 留出线缆与温漂余量，24 bit
+/// 帧约 4.52 µs；读取已移到 `calib @2` 的 1 kHz 周期任务，不再占 20 kHz ISR。
+pub const ENC_SPI_HZ: u32 = 5_312_500;
 
 /// 电机机械转速上限，单位 rpm（WK4310H 铭牌 max speed = 1028 rpm）。
 ///

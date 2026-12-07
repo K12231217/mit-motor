@@ -198,3 +198,52 @@ const fn bench_cmd(cmd: Cmd, record_valid: bool) -> Result<(MotorState, LoopActi
         Cmd::ClearFault => Err(Reject::UnroutedClearFault),
     }
 }
+
+/// 单写者运行时包装：把当前 [`MotorState`] 与标定档案有效性包成一个对象，
+/// 调用方每拍只调用 [`FsmRuntime::apply`]，不自己保存或比较状态。
+///
+/// `record_valid` 在构造时固定；当前固件尚未加载 bank 2 档案，因此恒为 `false`，
+/// `Cmd::SetMode(Mode::Run)` 一律 [`Reject::NotCalibrated`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsmRuntime {
+    state: MotorState,
+    record_valid: bool,
+}
+
+impl FsmRuntime {
+    /// 冷启动：停在 [`MotorState::BootCheck`]，等待自检结果。
+    pub const fn new(record_valid: bool) -> Self {
+        Self {
+            state: MotorState::BootCheck,
+            record_valid,
+        }
+    }
+
+    /// 当前状态；只读投影，不提供直接写入口。
+    pub const fn state(self) -> MotorState {
+        self.state
+    }
+
+    /// 推进一个事件。成功时更新状态并返回本拍快环动作；被拒绝时状态不变。
+    pub fn apply(&mut self, evt: SysEvent) -> Result<LoopAction, Reject> {
+        match step(self.state, evt, self.record_valid) {
+            Ok((next, action)) => {
+                self.state = next;
+                Ok(action)
+            }
+            Err(reject) => Err(reject),
+        }
+    }
+
+    /// 状态 → 线上模式编号（[`MotorState`] 与状态字之间的唯一投影）。
+    pub const fn mode(self) -> Mode {
+        match self.state {
+            MotorState::BootCheck => Mode::SelfTest,
+            MotorState::Idle => Mode::Standby,
+            MotorState::Calibrating(_) => Mode::Calibrate,
+            MotorState::ClosedLoop => Mode::Run,
+            MotorState::Bench => Mode::Bench,
+            MotorState::Fault(_) => Mode::Fault,
+        }
+    }
+}

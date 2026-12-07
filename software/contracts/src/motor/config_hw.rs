@@ -5,7 +5,7 @@
 //! 矛盾钉成编译错误。门限、降额与容量预算不在这里：预算见
 //! [`crate::joint::config_budget`]，策略见 `algorithms::motor::config_policy`。
 
-use crate::joint::config_budget::ISR_PERIOD_US;
+use crate::joint::config_budget::{ISR_PERIOD_US, SYS_CLK_HZ};
 
 /// 板载 HSE 频率，单位 Hz（HR-301）。
 pub const HSE_HZ: u32 = 16_000_000;
@@ -196,3 +196,61 @@ const _: () = assert!(FLASH_BANK2_BYTES.is_multiple_of(FLASH_PAGE_BYTES));
 const _: () = assert!(CALIB_SLOT_BYTES.is_multiple_of(FLASH_PAGE_BYTES));
 const _: () = assert!(2 * CALIB_SLOT_BYTES <= FLASH_BANK2_BYTES);
 const _: () = assert!(CALIB_SLOT_B_BASE == CALIB_SLOT_A_BASE + CALIB_SLOT_BYTES);
+
+// Classic CAN 1 Mbit/s 位定时：寄存器值由下列字段唯一推出，`bsp::motor::bus_can` 只搬运。
+
+/// CAN 内核时钟，单位 Hz（`FDCANSEL = PCLK1`，APB1 不分频）。
+pub const CAN_KERNEL_HZ: u32 = SYS_CLK_HZ;
+
+/// 经典 CAN 波特率，单位 bit/s。
+pub const CAN_BITRATE_BPS: u32 = 1_000_000;
+
+/// `NBTP.NBRP` 字段；实际分频 = 17。
+pub const CAN_NBRP: u16 = 16;
+/// `NBTP.NTSEG1` 字段；实际 TSEG1 = 7 tq。
+pub const CAN_NTSEG1: u8 = 6;
+/// `NBTP.NTSEG2` 字段；实际 TSEG2 = 2 tq。
+pub const CAN_NTSEG2: u8 = 1;
+/// `NBTP.NSJW` 字段；实际 SJW = 2 tq。
+pub const CAN_NSJW: u8 = 1;
+
+/// 每 bit 的 tq 数：1 同步 + 7 TSEG1 + 2 TSEG2 = 10。
+pub const fn can_tq() -> u32 {
+    1 + (CAN_NTSEG1 as u32 + 1) + (CAN_NTSEG2 as u32 + 1)
+}
+
+/// 采样点，千分比：8/10 = 800。
+pub const fn can_sample_point_permille() -> u32 {
+    (1 + CAN_NTSEG1 as u32 + 1) * 1_000 / can_tq()
+}
+
+/// `NBTP` 寄存器值：`NSJW<<25 | NBRP<<16 | NTSEG1<<8 | NTSEG2`。
+pub const CAN_NBTP: u32 = (CAN_NSJW as u32) << 25
+    | (CAN_NBRP as u32) << 16
+    | (CAN_NTSEG1 as u32) << 8
+    | CAN_NTSEG2 as u32;
+
+// 位定时必须精确命中 1 Mbit/s，且采样点与 SJW 落在物理边界内。
+const _: () = assert!(CAN_KERNEL_HZ == 170_000_000);
+const _: () = assert!(CAN_KERNEL_HZ.is_multiple_of((CAN_NBRP as u32 + 1) * can_tq()));
+const _: () = assert!(CAN_KERNEL_HZ / ((CAN_NBRP as u32 + 1) * can_tq()) == CAN_BITRATE_BPS);
+const _: () = assert!(CAN_NTSEG1 > 0 && CAN_NTSEG2 > 0);
+const _: () = assert!(CAN_NSJW <= CAN_NTSEG2);
+const _: () = assert!(can_sample_point_permille() == 800);
+const _: () = assert!(CAN_NBTP == 0x0210_0601);
+
+#[cfg(test)]
+mod can_timing_tests {
+    use super::*;
+
+    #[test]
+    fn timing_hits_declared_rate_and_sample() {
+        assert_eq!(can_tq(), 10);
+        assert_eq!(
+            CAN_KERNEL_HZ / ((CAN_NBRP as u32 + 1) * can_tq()),
+            CAN_BITRATE_BPS
+        );
+        assert_eq!(can_sample_point_permille(), 800);
+        assert_eq!(CAN_NBTP, 0x0210_0601);
+    }
+}

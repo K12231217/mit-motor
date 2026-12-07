@@ -242,6 +242,15 @@ impl EncoderMonitor {
         }
     }
 
+    /// 记一次总线读失败（SPI 超时/外设报错），没有可判的帧字节。
+    ///
+    /// 与 [`Self::update`] 的 CRC 错同一路径：只累加丢失拍数，不推进语义故障
+    /// 连续数；连续丢失超过 [`EncoderParams::max_miss`] 后锁存为
+    /// [`Fault::Crc`]，角度冻结在最后一次接受的样本。
+    pub fn transport_miss(&mut self) -> AngleOutcome {
+        self.miss(Fault::Crc)
+    }
+
     /// 硬失败是否已锁存（锁存后 [`Self::update`] 恒定返回 [`Health::Latched`]）。
     pub fn is_latched(&self) -> bool {
         self.latched.is_some()
