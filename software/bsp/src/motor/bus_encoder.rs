@@ -123,8 +123,8 @@ fn read_with(
     cs: &mut Output<'static, impl embassy_stm32::gpio::Pin>,
 ) -> Option<[u8; 3]> {
     cs.set_low();
-    // TH ≥ 100 ns：`asm::delay` 每圈约 3 周期，20 圈约 350 ns @170 MHz（3.5× 余量）。
-    cortex_m::asm::delay(20);
+    // TH ≥ 100 ns（17 cyc @ 170 MHz）；开启 PRFTEN 后 `asm::delay(60)` ≥ 350 ns（3.5× 余量）。
+    cortex_m::asm::delay(60);
     let mut raw = [0u8; 3];
     let ok = spi.blocking_read(&mut raw).is_ok();
     cs.set_high();
@@ -144,8 +144,8 @@ const SPI_READ_SPIN_BUDGET: u32 = 1024;
 /// 与 [`read_with`] 共用同一套 CS 建立时间，因此帧边沿行为不变。
 fn read_with_bounded(cs: &mut Output<'static, impl embassy_stm32::gpio::Pin>) -> Option<[u8; 3]> {
     cs.set_low();
-    // TH ≥ 100 ns：`asm::delay` 每圈约 3 周期，20 圈约 350 ns @170 MHz（3.5× 余量）。
-    cortex_m::asm::delay(20);
+    // TH ≥ 100 ns（17 cyc @ 170 MHz）；开启 PRFTEN 后 `asm::delay(60)` ≥ 350 ns（3.5× 余量）。
+    cortex_m::asm::delay(60);
     let regs = SPI1_REGS;
     regs.cr1().modify(|w| w.set_spe(true));
     // RM0440 §40.5.9 Data Packing：DS=8 bit 时 16/32-bit 访问 DR 会一次搬 2/4 字节。
