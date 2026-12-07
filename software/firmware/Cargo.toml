@@ -95,3 +95,11 @@ embedded-hal = "0.2.6"
 
 [profile.release]
 debug = 2
+# 20 kHz ISR 的跨 crate 调用消除：`contracts`/`motor-safety`/`foc-fast-core`/`bsp`
+# 里的小函数（快照读、联锁锁存、`validate_duty`、`set_duty`）要被内联进
+# `.ccmram.text` 的 ISR 调用者，否则 CCM(0x1000_xxxx) 到 FLASH(0x0800_xxxx)
+# 的 128 MB 距离会生成一条长跳 veneer。单 codegen unit + thin LTO 让 LLVM
+# 在最终模块里做跨 crate 内联；`#[inline(never)]` 的 ISR 辅助函数边界保持不变，
+# 防止互斥的栈帧被合并后顶穿 `cargo xtask stack` 的 256 B 上限。
+lto = "thin"
+codegen-units = 1

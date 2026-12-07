@@ -14,7 +14,7 @@
 | I2 | `unsafe` 只出现在 `software/bsp/src/**` 与 `software/app/src/{fault,sections}.rs` | `cargo xtask arch`：扫 `contracts`/`algorithms`；其余 crate 根写 `#![forbid(unsafe_code)]` |
 | I3 | 无堆：链接产物无 `__rust_alloc` | `cargo xtask arch`：`llvm-nm` 扫 release ELF |
 | I4 | 20 kHz 路径只由硬件事件驱动，**不含 `await`/`defmt`/锁/解包** | `cargo xtask arch`：扫 `firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体 |
-| I5 | 跨优先级数据只用无锁快照/有界队列，满即丢并计数 | 已落地：`FastSnapshot` 由 `current @8` 单写、`monitor @1` `read_retry`；`CmdSnapshot` 由 `calib @2` 单写、`current @8` `read_once`；`CALIB_QUEUE` 满即丢，计数进 `FastView::dropped` |
+| I5 | 跨优先级数据只用无锁快照/有界队列，满即丢并计数 | 已落地：`FastSnapshot` 由 `current @8` 单写、`monitor @1` `read_retry`；`CmdSnapshot`/`EncSnapshot` 由 `ctrl @4` 单写、`current @8` `read_once`；`CALIB_QUEUE` 满即丢，计数进 `FastView::dropped` |
 | I6 | 每个 ISR 有周期上界，实测值进遥测 | **未落地**：DWT 打点与 `isr_cycles` 已有，无自动预算检查 |
 | I7 | 状态迁移只有一处：`MotorState` 只在 `protocol_fsm.rs`、`service_fsm*` 与 crate 根 | `cargo xtask arch`：命名扫描，命中未登记文件即失败 |
 
@@ -72,7 +72,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 20 kHz/500 ns；emergency_moe_off；enable 检查 nFAULT 与 BIF |
 | `bsp.motor.bus_comp` | `software/bsp/src/motor/bus_comp.rs` | `init` | impl | COMP6(PB11)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE=1+SYSCFG_CFGR2 与 BIF 清除门 |
 | `bsp.motor.bus_adc` | `software/bsp/src/motor/bus_adc.rs` | `current @8` | impl | ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫；超时返 Err |
-| `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `calib @2` | impl | SPI1 总线唯一所有者；1 kHz 软件片选读 3 字节，只搬字节，不判帧 |
+| `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `ctrl @4` | impl | SPI1 总线唯一所有者；1 kHz 软件片选读 3 字节，只搬字节，不判帧 |
 | `bsp.motor.bus_can` | `software/bsp/src/motor/bus_can.rs` | `can @5` | impl | FDCAN1→SIT3051TK：Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；精确 ID 过滤 |
 | `bsp.motor.service_dwt` | `software/bsp/src/motor/service_dwt.rs` | `current @8` | impl | DWT CYCCNT；先开 DCB.TRCENA，再使能计数器 |
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
@@ -81,7 +81,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `bsp.motor.service_ccm` | `software/bsp/src/motor/service_ccm.rs` | `init` | impl | `.ccmram` LMA→VMA 搬运；启动期一次性、字对齐、dsb+isb |
 | `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | scaffold | Board 单实例；构造后 move 移交 |
 | `lib.motor.service_gate` | `software/algorithms/src/motor/service_gate` | `calib @2` | impl | GainGate 唯一写者；组窗不写主窗 |
-| `lib.motor.service_encoder` | `software/algorithms/src/motor/service_encoder` | `calib @2` | impl | MT6701 帧判据纯函数；1 kHz 驱动，不持有 SPI1 总线 |
+| `lib.motor.service_encoder` | `software/algorithms/src/motor/service_encoder` | `ctrl @4` | impl | MT6701 帧判据纯函数；1 kHz 驱动，不持有 SPI1 总线 |
 | `lib.joint.service_fsm` | `software/algorithms/src/joint/service_fsm` | `calib @2` | impl | 迁移矩阵唯一实现；`FsmRuntime` 单写者包装 |
 | `lib.motor.config_motor` | `software/algorithms/src/motor/config_motor.rs` | `lib` | impl | WK4310H 铭牌参数；每相/磁链换算 |
 | `lib.motor.config_policy` | `software/algorithms/src/motor/config_policy.rs` | `lib` | impl | 策略阈值唯一来源；不复制 contracts |
@@ -92,7 +92,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.motor.chain_current` | `software/foc-fast-core/src/motor/chain_current` | `current @8` | impl | dq 电流环；电压圆唯一限幅 |
 | `lib.motor.chain_fast` | `software/foc-fast-core/src/motor/chain_fast` | `current @8` | impl | 20 kHz 快环纯状态转移入口（零 HAL/标定依赖） |
 | `lib.motor.chain_sampling` | `software/foc-fast-core/src/motor/chain_sampling.rs` | `current @8` | impl | 控制面 `G_ctl` 窗口分类与 3-of-3/2-of-3 投影；与标定面 `G_cal` 物理分离 |
-| `lib.motor.chain_mit` | `software/foc-fast-core/src/motor/chain_mit.rs` | `current @8` | impl | SI 单位 MIT 阻抗控制律；零 pu、显式力矩限幅 |
+| `lib.motor.chain_mit` | `software/foc-fast-core/src/motor/chain_mit.rs` | `ctrl @4` | impl | SI 单位 MIT 阻抗控制律；零 pu、显式力矩限幅 |
 | `lib.joint.service_supervisor` | `software/algorithms/src/joint/service_supervisor` | `calib @2` | impl | 心跳与超时锁存；clear 显式 |
 | `lib.motor.service_math` | `software/foc-fast-core/src/motor/service_math.rs` | `lib` | impl | 无 libm 数值；纯函数 |
 | `lib.motor.service_safety` | `software/motor-safety/src/motor/service_safety.rs` | `safety @8` | impl | S-Plane 私有令牌/锁存/双缓冲标定库；只依赖 contracts |
@@ -401,16 +401,21 @@ impl Board {
 | 8 | `current` | TIM1_UP（现）/ ADC 完成（DMA 为规划） | 50 µs | ≤25 µs（含快照发布 <0.5 µs）|
 | 7 | `nfault` | EXTI（nFAULT PC8；**本板无 TIM1_BRK**） | 异步 | ≤2 µs（只锁存）|
 | 5 | `can` | FDCAN1_IT0 | 帧驱动 | ≤10 µs |
-| 2 | `calib` | 软件 dispatcher | 10 ms | 剩余预算 |
+| 4 | `ctrl` | 软件 dispatcher | 1 ms | SPI1 读帧 + 帧判据 + 速度 + MIT；单写 `ENC`/`CMD` 快照 |
+| 2 | `calib` | 软件 dispatcher | 1 ms 轮询 | TLS SVD/状态机/监督器；剩余预算 |
 | 1 | `io` | executor，常驻 | 事件驱动 | 仅冷路径 |
 | idle | **不可达** | — | — | WFE 在 executor 内部完成 |
 
-当前固件把 `Supervisor::poll` 放在 `calib @2` 的 1 ms 节拍里：心跳取自 `current @8`
-发布的 TIM5 时间戳，`TaskId::Can` 由同一任务的命令发布节拍代表（FDCAN 任务尚未实现）。
-停摆窗口 `SUPERVISOR_TASK_STALL_US = 20 × 50 µs`，与 1 ms 轮询周期同量级。
+当前固件把 `Supervisor::poll` 放在 `calib @2` 的 1 ms 节拍里：`TaskId::Current`
+心跳取自 `current @8` 发布的 TIM5 时间戳，`TaskId::Can` 心跳取自 `ctrl @4` 的
+`CTRL_BEAT_US`（命令发布节拍；FDCAN 任务尚未实现）。停摆窗口
+`SUPERVISOR_TASK_STALL_US = 20 × 50 µs`，与 1 ms 轮询周期同量级；`ctrl` 自己也是
+1 kHz，单拍相位沿由 `calib` 侧新鲜度判据重播种，不当作任务死亡。
 
-编码器同样在 `calib @2`：每 1 ms 读一帧 E1、跑 `EncoderMonitor`、1 kHz 差分速度与 MIT
-外环，把 `(t_us, theta_e, omega_e, health_flags)` 经 4 word seqlock 发布给 `current @8`。
+编码器在 `ctrl @4`：每 1 ms 读一帧 E1、跑 `EncoderMonitor`、1 kHz 差分速度与 MIT
+外环，把 `(t_us, theta_e, omega_e, health_flags)` 经 4 word seqlock 发布给
+`current @8`，并发布 `CmdSnapshot`。模式由 `calib @2` 经 `MODE_ATOMIC` 广播，
+`FsmRuntime`/`MotorState` 仍是 `calib @2` 单写。
 20 kHz ISR 只 `read_once` 并做 ≤5 ms 的线性外推，不做 SPI、速度或 MIT；`FastSnapshot`
 按 1 kHz 抽帧发布，发布成本计入最终的 DWT `elapsed`。
 

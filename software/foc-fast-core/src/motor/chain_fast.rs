@@ -96,13 +96,26 @@ impl FastLoop {
     }
 
     /// 执行一拍纯 FOC 状态转移；输入非法或母线归一化失败时清积分并返回 `None`。
+    ///
+    /// 保持旧入口语义：自己算一次 `sin_cos`，再转调 [`Self::step_with_frame`]。
+    /// 20 kHz ISR 走 `step_with_frame`，把这一步的 `sin_cos` 提前到 ADC 转换窗里。
     #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline]
     pub fn step(&mut self, input: FastInput) -> Option<FastOutput> {
+        let (sin, cos) = sin_cos(input.theta_e_rad);
+        self.step_with_frame(input, SinCos { sin, cos })
+    }
+
+    /// 同 [`Self::step`]，但复用调用方预算好的同拍 `SinCos`。
+    ///
+    /// TIM1 TRGO 触发 ADC 注入转换后要等 ~592 cycles 才拿到样本；ISR 在这段
+    /// ADC 硬件转换窗里先算 `sin_cos(theta_e)`，把多项式从串行等待里挪走。
+    /// 本函数是真正的状态转移，数学序列与 [`Self::step`] 逐位一致。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
+    #[inline]
+    pub fn step_with_frame(&mut self, input: FastInput, frame: SinCos) -> Option<FastOutput> {
         let phase_i = currents(&self.sense, input.code);
         let i_ab = clarke(phase_i);
-        let (sin, cos) = sin_cos(input.theta_e_rad);
-        let frame = SinCos { sin, cos };
         let i_dq = park_with(frame, i_ab);
         let v_dq = self.current.current_loop(
             i_dq,
@@ -224,6 +237,80 @@ mod calibration_tests {
         let compensated_out = compensated.step_with_deadtime(input(), CFG);
         let plain_out = plain.step(input());
         assert_ne!(compensated_out, plain_out);
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{FastInput, FastLoop, FastOutput};
+    use crate::motor::chain_current::MotorParams;
+    use crate::motor::chain_foc::{sin_cos, SinCos};
+    use crate::motor::chain_sense::SenseParams;
+    use contracts::motor::protocol_types::DqTarget;
+
+    const MOTOR: MotorParams = MotorParams {
+        r_ohm: 0.1,
+        ld_h: 1e-4,
+        lq_h: 1e-4,
+        flux_wb: 0.01,
+    };
+
+    fn new_loop() -> FastLoop {
+        let Some(loop_) = FastLoop::new(SenseParams::nominal(), MOTOR, 1000.0) else {
+            panic!("valid motor params rejected");
+        };
+        loop_
+    }
+
+    /// 逐位比较一拍输出：`f32` 用 `to_bits`，调制量用 `Q15` 原始码。
+    fn assert_bit_exact(plain: Option<FastOutput>, framed: Option<FastOutput>) {
+        match (plain, framed) {
+            (None, None) => {}
+            (Some(p), Some(f)) => {
+                for (pd, fd) in p.duty.iter().zip(f.duty.iter()) {
+                    assert_eq!(pd.get().raw(), fd.get().raw());
+                }
+                assert_eq!(p.i_dq.d_amps.to_bits(), f.i_dq.d_amps.to_bits());
+                assert_eq!(p.i_dq.q_amps.to_bits(), f.i_dq.q_amps.to_bits());
+                assert_eq!(p.v_dq.d_v.to_bits(), f.v_dq.d_v.to_bits());
+                assert_eq!(p.v_dq.q_v.to_bits(), f.v_dq.q_v.to_bits());
+            }
+            _ => panic!("step / step_with_frame returned different Some-ness"),
+        }
+    }
+
+    /// 同一 `SinCos` 直传必须与 `step` 内部自算的逐位一致，覆盖多角度与连续多拍。
+    #[test]
+    fn step_with_frame_is_bit_exact_with_step() {
+        let thetas = [0.0f32, 0.3, -0.7, 1.9, 6.0, 12.5, -31.0];
+        for &theta in &thetas {
+            let mut plain = new_loop();
+            let mut framed = new_loop();
+            for tick in 0u16..8 {
+                let code = [
+                    2_048u16.wrapping_add(tick.wrapping_mul(37)),
+                    2_048u16.wrapping_sub(tick.wrapping_mul(53)),
+                    2_048u16.wrapping_add(tick.wrapping_mul(11)),
+                ];
+                let input = FastInput {
+                    code,
+                    theta_e_rad: theta,
+                    omega_e_rad_s: 1.0,
+                    target: DqTarget {
+                        d_amps: 0.0,
+                        q_amps: 1.0,
+                    },
+                    vbus_v: 24.0,
+                    inv_vbus: 1.0 / 24.0,
+                    dt_s: 50e-6,
+                };
+                let (sin, cos) = sin_cos(theta);
+                assert_bit_exact(
+                    plain.step(input),
+                    framed.step_with_frame(input, SinCos { sin, cos }),
+                );
+            }
+        }
     }
 }
 
