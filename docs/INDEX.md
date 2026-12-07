@@ -34,7 +34,7 @@
 | [`motor-wk4310h.md`](motor-wk4310h.md) | WK4310H 铭牌、极对、每相/磁链换算 |
 | [`kb/adc-2048-code-pileup.md`](kb/adc-2048-code-pileup.md) | 三路 ADC 并行采样 `2048` 堆码实证：单路/三路隔离、移相与降速 2×2 对照；现行 `10.625 MHz + SMP 24.5 cyc` 依据；**冷数据** |
 | [`kb/mp6540ha-charge-pump-cm-spike.md`](kb/mp6540ha-charge-pump-cm-spike.md) | MP6540HA `196 kHz` 电荷泵共模尖峰实证：`MOE`/`nSLEEP` 四阶阶梯、TLS 单拍离群阈值、`200 ns` 死区在线晋升；**冷数据** |
-| [`kb/isr-20khz-cycle-optimization.md`](kb/isr-20khz-cycle-optimization.md) | 20 kHz ISR 周期优化实证（PR #10–#13）：多速率解耦、0-WS CCM-SRAM、Thin-LTO、ADC 窗掩盖 `sin_cos`、`PRFTEN=1` 与 4 处潜伏硅片时序修复；**冷数据** |
+| [`kb/isr-20khz-cycle-optimization.md`](kb/isr-20khz-cycle-optimization.md) | 20 kHz ISR 周期优化五阶段复盘（PR #10–#15）：多速率解耦、0-WS CCM-SRAM、Thin-LTO、ADC 窗掩盖 `sin_cos`、`PRFTEN=1` 与 4 处硅片时序排雷及 `xtask` 防回归固化；**冷数据** |
 | [`architecture/governance.md`](architecture/governance.md) | 架构降熵治理：六张清单、12 域体检、轮次日志与待确认；**冷数据，不冷启动** |
 | [`architecture/governance-audit-2026-12-01.md`](architecture/governance-audit-2026-12-01.md) | 门禁有效性审计、实时性/反汇编结论分级、Agent 协议与改造验收；**冷数据，不冷启动** |
 | [`archive/`](archive/) | 历史 ADR 全文、研究/任务书、旧 HIL 表；**不冷启动** |
