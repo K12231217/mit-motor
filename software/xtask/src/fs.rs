@@ -5,6 +5,16 @@
 
 use std::path::{Path, PathBuf};
 
+/// 固件/算法源码树（I2/I7/I8/I9 与 hygiene H2/H4/H5/H6 共用的唯一清单）。
+pub const FIRMWARE_SRC_ROOTS: [&str; 6] = [
+    "software/contracts/src",
+    "software/foc-fast-core/src",
+    "software/algorithms/src",
+    "software/motor-safety/src",
+    "software/bsp/src",
+    "software/firmware/src",
+];
+
 /// 递归收集 `dir` 下的 `.rs` 文件；顺序由文件系统决定，调用方负责排序。
 pub fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {

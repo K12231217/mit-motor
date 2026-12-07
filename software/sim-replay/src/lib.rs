@@ -41,8 +41,7 @@ pub use closed_loop::{
 pub use csv_bridge::{frames_from_csv, frames_to_csv, RAW_TRACE_CSV_HEADER};
 pub use params::{render_sim_params_json, verify_sim_params_json, GEAR_RATIO};
 pub use units::{
-    assert_rc_resolution, Amps, AmpsPerLsb, BridgeState, FirstOrderGuard, Henries, Lsb, Ohms,
-    RadPerSec, Seconds, Volts,
+    assert_rc_resolution, Amps, AmpsPerLsb, BridgeState, FirstOrderGuard, Lsb, Ohms, Seconds, Volts,
 };
 
 /// 12 B 原始帧的字节数。
@@ -58,7 +57,7 @@ pub const MOTOR_PHASE_L_H: f64 = 2.38e-3;
 pub const VBUS_V: f64 = 24.0;
 
 /// PWM 载波频率，单位 Hz。
-pub const PWM_FREQ_HZ: f64 = 20_000.0;
+pub(crate) const PWM_FREQ_HZ: f64 = 20_000.0;
 
 /// PWM 周期，单位 s。
 pub const T_PWM_S: f64 = 1.0 / PWM_FREQ_HZ;
@@ -70,16 +69,16 @@ pub const DEADTIME_S: f64 = 500.0e-9;
 pub const FRONTEND_TAU_S: f64 = 260.0e-9;
 
 /// A 相（ADC3）相对 B/C 相（ADC1/2）的采样偏斜，单位 s。
-pub const ADC_SKEW_S: f64 = 50.0e-9;
+const ADC_SKEW_S: f64 = 50.0e-9;
 
 /// 默认高斯噪声标准差，单位 A。
 pub const DEFAULT_SIGMA_AMPS: f64 = 0.003;
 
 /// 标称旋转工况的帧数（1 s @ 20 kHz）。
-pub const NOMINAL_FRAMES: u32 = 20_000;
+const NOMINAL_FRAMES: u32 = 20_000;
 
 /// 慢漂移工况的帧数（2 s @ 20 kHz）。
-pub const DRIFT_FRAMES: u32 = 40_000;
+const DRIFT_FRAMES: u32 = 40_000;
 
 /// 断相故障注入起始拍。
 pub const OPEN_PHASE_ONSET_TICK: u32 = 512;
@@ -94,10 +93,58 @@ pub const RECONSTRUCT_END_TICK: u32 = 4_500;
 const TRACE_ELECTRICAL_HZ: f64 = 70.0;
 
 /// 死区补偿电流滞环，单位 A。
-const DEADTIME_HYST_A: f32 = 0.02;
+pub(crate) const DEADTIME_HYST_A: f32 = 0.02;
 
-/// 12 bit ADC 最大码。
-const ADC_MAX_CODE: f64 = 4_095.0;
+/// 12 bit ADC 最大码（`ADC_FULL_SCALE_CODE - 1`）。
+const ADC_MAX_CODE_U16: u16 = 4_095;
+
+/// 12 bit ADC 最大码的浮点形式。
+pub(crate) const ADC_MAX_CODE: f64 = ADC_MAX_CODE_U16 as f64;
+
+/// Hann 窗单频幅值：`2·|Σ w·x·e^{-jθ}| / Σw`，`term_at` 给出第 n 个样本与其相位。
+fn hann_amplitude(count: usize, mut term_at: impl FnMut(usize) -> (f64, f64)) -> f64 {
+    if count < 4 {
+        return 0.0;
+    }
+    let span = (count - 1) as f64;
+    let mut real = 0.0;
+    let mut imag = 0.0;
+    let mut weight = 0.0;
+    for index in 0..count {
+        let window = 0.5 - 0.5 * (TAU * index as f64 / span).cos();
+        let (sample, angle) = term_at(index);
+        real += window * sample * angle.cos();
+        imag -= window * sample * angle.sin();
+        weight += window;
+    }
+    if weight <= 0.0 {
+        return 0.0;
+    }
+    2.0 * (real * real + imag * imag).sqrt() / weight
+}
+
+/// 生产 FOC 控制链的逐拍输入；母线电压与周期只在此处换算。
+pub(crate) fn fast_input(
+    code: [u16; 3],
+    theta_e_rad: f64,
+    omega_e_rad_s: f64,
+    target: DqTarget,
+) -> FastInput {
+    FastInput {
+        code,
+        theta_e_rad: theta_e_rad as f32,
+        omega_e_rad_s: omega_e_rad_s as f32,
+        target,
+        vbus_v: VBUS_V as f32,
+        inv_vbus: (1.0 / VBUS_V) as f32,
+        dt_s: T_PWM_S as f32,
+    }
+}
+
+/// 生产死区补偿配置：周期与滞环固定，只有被控对象死区时间由场景给出。
+pub(crate) fn deadtime_config(deadtime_s: f32) -> DeadtimeCompConfig {
+    DeadtimeCompConfig::from_timing(deadtime_s, T_PWM_S as f32, DEADTIME_HYST_A)
+}
 
 /// 确定性线性同余 PRNG（数值来自 Numerical Recipes 的 64 bit 常数）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,7 +335,7 @@ impl Scenario {
 }
 
 /// 对称归一化到 `Σ = 3`；非有限、非正或和为零时返回 `None`。
-pub fn normalize_gains(gains: [f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn normalize_gains(gains: [f64; 3]) -> Option<[f64; 3]> {
     let [gain_a, gain_b, gain_c] = gains;
     if !gain_a.is_finite()
         || !gain_b.is_finite()
@@ -313,7 +360,7 @@ pub fn amps_per_lsb() -> f64 {
 }
 
 /// 12 bit ADC 电气满量程对应的相电流，单位 A。
-pub fn electrical_rail_amps() -> f64 {
+fn electrical_rail_amps() -> f64 {
     f64::from(hw::ADC_MIDSCALE_CODE) * amps_per_lsb()
 }
 
@@ -324,85 +371,81 @@ pub fn generate_trace(scenario: Scenario) -> Vec<RawTraceFrame> {
         Scenario::OpenPhase => generate_open_phase(&config),
         Scenario::SlowSolderDrift => generate_drift(&config),
         Scenario::Stall => generate_static(&config),
-        Scenario::RailClip => generate_rotating(&config),
+        Scenario::RailClip | Scenario::NominalRotating | Scenario::LowSnr => {
+            generate_rotating_trace(&config)
+        }
         Scenario::ReconstructedMix => generate_reconstructed(&config),
-        Scenario::NominalRotating | Scenario::LowSnr => generate_rotating(&config),
     }
 }
 
 /// 用显式配置生成一条纯旋转 trace（无故障注入）。
 pub fn generate_rotating_trace(config: &TwinConfig) -> Vec<RawTraceFrame> {
-    generate_rotating(config)
-}
-
-fn generate_rotating(config: &TwinConfig) -> Vec<RawTraceFrame> {
-    let mut twin = TwinState::new(config.seed);
-    let omega = TAU * config.frequency_hz;
-    let mut frames = Vec::with_capacity(config.frames as usize);
-    for tick in 0..config.frames {
-        let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
-        let current = balanced_currents(theta, config.amplitude_amps);
-        frames.push(twin.synthesize(tick, config, config.gains, current, false));
-    }
-    frames
+    generate_frames(config, |tick| {
+        (
+            balanced_currents(theta_at(config, tick), config.amplitude_amps),
+            config.gains,
+            false,
+        )
+    })
 }
 
 fn generate_static(config: &TwinConfig) -> Vec<RawTraceFrame> {
-    let mut twin = TwinState::new(config.seed);
-    let theta = config.theta0_rad;
-    let current = balanced_currents(theta, config.amplitude_amps);
-    let mut frames = Vec::with_capacity(config.frames as usize);
-    for tick in 0..config.frames {
-        frames.push(twin.synthesize(tick, config, config.gains, current, false));
-    }
-    frames
+    let current = balanced_currents(config.theta0_rad, config.amplitude_amps);
+    generate_frames(config, |_| (current, config.gains, false))
 }
 
 fn generate_open_phase(config: &TwinConfig) -> Vec<RawTraceFrame> {
-    let mut twin = TwinState::new(config.seed);
-    let omega = TAU * config.frequency_hz;
-    let mut frames = Vec::with_capacity(config.frames as usize);
-    for tick in 0..config.frames {
-        let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
-        let [current_a, current_b, current_c] = balanced_currents(theta, config.amplitude_amps);
+    generate_frames(config, |tick| {
+        let [current_a, current_b, current_c] =
+            balanced_currents(theta_at(config, tick), config.amplitude_amps);
         let current = if tick >= OPEN_PHASE_ONSET_TICK {
             [current_a, current_b, 0.0]
         } else {
             [current_a, current_b, current_c]
         };
-        frames.push(twin.synthesize(tick, config, config.gains, current, false));
-    }
-    frames
+        (current, config.gains, false)
+    })
 }
 
 fn generate_drift(config: &TwinConfig) -> Vec<RawTraceFrame> {
+    let total = f64::from(config.frames.saturating_sub(1_536).max(1));
+    generate_frames(config, |tick| {
+        let gain_a = 1.0 + 0.01 * (f64::from(tick) / total).min(1.0);
+        let gain_side = (3.0 - gain_a) * 0.5;
+        (
+            balanced_currents(theta_at(config, tick), config.amplitude_amps),
+            [gain_a, gain_side, gain_side],
+            false,
+        )
+    })
+}
+
+fn generate_reconstructed(config: &TwinConfig) -> Vec<RawTraceFrame> {
+    generate_frames(config, |tick| {
+        let reconstructed = (RECONSTRUCT_START_TICK..RECONSTRUCT_END_TICK).contains(&tick);
+        (
+            balanced_currents(theta_at(config, tick), config.amplitude_amps),
+            config.gains,
+            reconstructed,
+        )
+    })
+}
+
+fn generate_frames(
+    config: &TwinConfig,
+    mut per_tick: impl FnMut(u32) -> ([f64; 3], [f64; 3], bool),
+) -> Vec<RawTraceFrame> {
     let mut twin = TwinState::new(config.seed);
-    let omega = TAU * config.frequency_hz;
-    let ramp_frames = config.frames.saturating_sub(1_536).max(1);
-    let total = f64::from(ramp_frames);
     let mut frames = Vec::with_capacity(config.frames as usize);
     for tick in 0..config.frames {
-        let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
-        let current = balanced_currents(theta, config.amplitude_amps);
-        let progress = (f64::from(tick) / total).min(1.0);
-        let gain_a = 1.0 + 0.01 * progress;
-        let gain_side = (3.0 - gain_a) * 0.5;
-        frames.push(twin.synthesize(tick, config, [gain_a, gain_side, gain_side], current, false));
+        let (current, gains, reconstructed) = per_tick(tick);
+        frames.push(twin.synthesize(tick, config, gains, current, reconstructed));
     }
     frames
 }
 
-fn generate_reconstructed(config: &TwinConfig) -> Vec<RawTraceFrame> {
-    let mut twin = TwinState::new(config.seed);
-    let omega = TAU * config.frequency_hz;
-    let mut frames = Vec::with_capacity(config.frames as usize);
-    for tick in 0..config.frames {
-        let theta = config.theta0_rad + omega * f64::from(tick) * T_PWM_S;
-        let current = balanced_currents(theta, config.amplitude_amps);
-        let reconstructed = (RECONSTRUCT_START_TICK..RECONSTRUCT_END_TICK).contains(&tick);
-        frames.push(twin.synthesize(tick, config, config.gains, current, reconstructed));
-    }
-    frames
+fn theta_at(config: &TwinConfig, tick: u32) -> f64 {
+    config.theta0_rad + TAU * config.frequency_hz * f64::from(tick) * T_PWM_S
 }
 
 fn balanced_currents(theta: f64, amplitude_amps: f64) -> [f64; 3] {
@@ -505,7 +548,7 @@ fn quantize_code(amps: f64) -> u16 {
     if value <= 0.0 {
         0
     } else if value >= ADC_MAX_CODE {
-        4_095
+        ADC_MAX_CODE_U16
     } else {
         value as u16
     }
@@ -516,15 +559,15 @@ fn reconstruct_code(code_a: u16, code_b: u16) -> u16 {
     let value = 3 * midscale - i32::from(code_a) - i32::from(code_b);
     if value <= 0 {
         0
-    } else if value >= 4_095 {
-        4_095
+    } else if value >= i32::from(ADC_MAX_CODE_U16) {
+        ADC_MAX_CODE_U16
     } else {
         value as u16
     }
 }
 
 /// 某帧的采样窗类别（只看 `FLAG_WINDOW_*`）。
-pub fn frame_sample_class(frame: RawTraceFrame) -> SampleClass {
+fn frame_sample_class(frame: RawTraceFrame) -> SampleClass {
     WindowMask {
         valid: [
             frame.has_flag(FLAG_WINDOW_A),
@@ -618,11 +661,7 @@ pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
     let mut ols = GainGate::new(GateParams::FROZEN);
     let zero_ok = ols.set_zero_lsb(boot);
     let mut fast = FastLoop::new(SenseParams::nominal(), WK4310H, CURRENT_BW_RAD_S);
-    let dt_config = DeadtimeCompConfig::from_timing(
-        (hw::PWM_DEADTIME_NS as f32) * 1.0e-9,
-        T_PWM_S as f32,
-        DEADTIME_HYST_A,
-    );
+    let dt_config = deadtime_config((hw::PWM_DEADTIME_NS as f32) * 1.0e-9);
     let omega = TAU * TRACE_ELECTRICAL_HZ;
 
     let mut tls_gain = None;
@@ -706,15 +745,7 @@ pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
 
         if let Some(fast_loop) = fast.as_mut() {
             let theta = omega * f64::from(frame.tick) * T_PWM_S;
-            let input = FastInput {
-                code: frame.code,
-                theta_e_rad: theta as f32,
-                omega_e_rad_s: omega as f32,
-                target: DqTarget::default(),
-                vbus_v: VBUS_V as f32,
-                inv_vbus: (1.0 / VBUS_V) as f32,
-                dt_s: T_PWM_S as f32,
-            };
+            let input = fast_input(frame.code, theta, omega, DqTarget::default());
             let _ = fast_loop.step_with_deadtime(input, dt_config);
         }
     }

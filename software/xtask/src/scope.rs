@@ -463,7 +463,7 @@ fn scan_added_diff_lines(
     Ok(hits)
 }
 
-pub(crate) fn scan_diff_text_for_forbidden(diff: &str) -> Vec<String> {
+fn scan_diff_text_for_forbidden(diff: &str) -> Vec<String> {
     let mut hits = Vec::new();
     let mut cur_file = String::new();
     for raw in diff.lines() {
@@ -484,7 +484,7 @@ pub(crate) fn scan_diff_text_for_forbidden(diff: &str) -> Vec<String> {
     hits
 }
 
-pub(crate) fn forbidden_added_code_line(line: &str) -> Option<&'static str> {
+fn forbidden_added_code_line(line: &str) -> Option<&'static str> {
     let code = code_only(line);
     if code.contains("#[allow(") || code.contains("#![allow(") {
         return Some("unauthorized #[allow(...)]");

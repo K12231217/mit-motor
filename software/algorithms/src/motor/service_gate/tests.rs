@@ -5,7 +5,7 @@
 use self::test_support::{
     gate, measured, push, raw, Lcg, Rot, ARC_STEP_COS, ARC_STEP_SIN, FULL_STEP_COS, FULL_STEP_SIN,
 };
-use super::accum::{GainAccum, GroupWindow, HalfWindow, Regressor};
+use super::accum::{GainAccum, GroupWindow, Regressor};
 use super::{GainGate, GateParams};
 use crate::motor::config_policy as policy;
 use crate::motor::service_math::SQRT3;
@@ -45,19 +45,17 @@ fn synth_group(gate: &mut GainGate, sse: f32) {
     gate.group.accum.rsum = [0.0, 0.0];
     gate.group.accum.ri2 = 1.0;
     gate.group.accum.rn = 1;
-    let half = HalfWindow {
-        reg: Regressor {
-            s: [1.0, 0.0, 0.0, 1.0],
-            b: [0.5, 0.5],
-            a0: 0.0,
-            a1: 0.0,
-            groups: 100,
-            weight: 100.0,
-            sse: 0.0,
-            rsum: [0.0; 2],
-            ri2: 0.0,
-            rn: 0,
-        },
+    let half = Regressor {
+        s: [1.0, 0.0, 0.0, 1.0],
+        b: [0.5, 0.5],
+        a0: 0.0,
+        a1: 0.0,
+        groups: 100,
+        weight: 100.0,
+        sse: 0.0,
+        rsum: [0.0; 2],
+        ri2: 0.0,
+        rn: 0,
     };
     gate.group.half_a = half;
     gate.group.half_b = half;

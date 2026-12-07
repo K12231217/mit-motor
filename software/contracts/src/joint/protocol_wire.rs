@@ -11,7 +11,9 @@ use crate::joint::protocol_icd::{
 };
 use crate::joint::protocol_snapshot::CmdView;
 use crate::motor::config_hw as hw;
-use crate::motor::protocol_types::{ClampedModulation, DqTarget, Mode, Q15};
+use crate::motor::protocol_types::{
+    round_half_away_from_zero, ClampedModulation, DqTarget, Mode, Q15,
+};
 
 /// 帧 → 命令失败的唯一原因。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,12 +160,7 @@ fn amps_to_10ma_i8(amps: f32) -> i8 {
     if !scaled.is_finite() {
         return 0;
     }
-    let rounded = if scaled.is_sign_negative() {
-        scaled - 0.5
-    } else {
-        scaled + 0.5
-    };
-    rounded as i8
+    round_half_away_from_zero(scaled) as i8
 }
 
 fn round_sat_i16(x: f32) -> i16 {
@@ -177,12 +174,7 @@ fn round_sat_i16(x: f32) -> i16 {
             i16::MAX
         };
     }
-    let rounded = if x.is_sign_negative() {
-        x - 0.5
-    } else {
-        x + 0.5
-    };
-    rounded as i16
+    round_half_away_from_zero(x) as i16
 }
 
 fn round_sat_u16(x: f32) -> u16 {
@@ -192,7 +184,7 @@ fn round_sat_u16(x: f32) -> u16 {
     if !x.is_finite() || x >= f32::from(u16::MAX) {
         return u16::MAX;
     }
-    (x + 0.5) as u16
+    round_half_away_from_zero(x) as u16
 }
 
 #[cfg(test)]

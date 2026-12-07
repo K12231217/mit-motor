@@ -16,13 +16,8 @@ macro_rules! scalar_unit {
                 Self(value)
             }
 
-            /// 边界取值（`get` 的同义入口）。
+            /// 边界取值。
             pub const fn raw(self) -> f64 {
-                self.0
-            }
-
-            /// 边界取值（`raw` 的同义入口）。
-            pub const fn get(self) -> f64 {
                 self.0
             }
         }
@@ -42,9 +37,7 @@ scalar_unit!(Volts, "电压，伏特。");
 scalar_unit!(Lsb, "ADC 码差，最小有效位。");
 scalar_unit!(Seconds, "时间，秒。");
 scalar_unit!(Ohms, "电阻，欧姆。");
-scalar_unit!(Henries, "电感，亨利。");
 scalar_unit!(AmpsPerLsb, "电流标度，安培每码。");
-scalar_unit!(RadPerSec, "角速度，弧度每秒。");
 
 impl std::ops::Add for Amps {
     type Output = Self;

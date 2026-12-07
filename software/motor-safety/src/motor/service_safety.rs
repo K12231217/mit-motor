@@ -7,6 +7,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
+use contracts::joint::protocol_wire::modulation_to_duty_norm;
 use contracts::motor::config_hw;
 use contracts::motor::protocol_safety::{
     ActiveCalibration, SafetyState, SafetyVerdict, TripReason,
@@ -20,16 +21,7 @@ const BANK_WORDS: usize = 8;
 ///
 /// 用函数而不是 `const` 项，避免把带内部可变性的原子数组提升为命名常量。
 const fn empty_bank() -> [AtomicU32; BANK_WORDS] {
-    [
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-    ]
+    [const { AtomicU32::new(0) }; BANK_WORDS]
 }
 
 /// 原始判据阈值；策略常数集中一处，便于探索沙盒做横向对比。
@@ -418,11 +410,11 @@ impl SafetySupervisor {
             return Err(self.verdict());
         }
         if let Duty::Pwm { a, b, c } = duty {
-            let duty_a = (a.get().to_ratio() + 1.0) * 0.5;
-            let duty_b = (b.get().to_ratio() + 1.0) * 0.5;
-            let duty_c = (c.get().to_ratio() + 1.0) * 0.5;
             let valid = |value: f32| (0.0..=config_hw::D_MAX).contains(&value);
-            if !valid(duty_a) || !valid(duty_b) || !valid(duty_c) {
+            if !valid(modulation_to_duty_norm(a))
+                || !valid(modulation_to_duty_norm(b))
+                || !valid(modulation_to_duty_norm(c))
+            {
                 let _ = self.trip(TripReason::CtrlInvalid);
                 return Err(self.latch());
             }

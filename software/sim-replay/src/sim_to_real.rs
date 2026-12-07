@@ -13,15 +13,15 @@ use contracts::motor::protocol_safety::{
     RawTraceFrame, FLAG_RAIL_CLIP, FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 
-use crate::csv_bridge::{frames_from_csv, RAW_TRACE_CSV_HEADER};
+use crate::csv_bridge::frame_from_columns;
+use crate::PWM_FREQ_HZ;
 use crate::{amps_per_lsb, run_closed_loop, ClosedLoopConfig, SpeedMode};
-use crate::{DEADTIME_S, PWM_FREQ_HZ, SIL_SUBSTEPS};
 
 /// 12 B trace sampling rate, Hz.
-pub const TRACE_RATE_HZ: f64 = PWM_FREQ_HZ;
+const TRACE_RATE_HZ: f64 = PWM_FREQ_HZ;
 
 /// Deterministic simulator seed for one evaluation run.
-pub const DEFAULT_MODEL_SEED: u64 = 0x5EED_0F1D_0000_0001;
+const DEFAULT_MODEL_SEED: u64 = 0x5EED_0F1D_0000_0001;
 
 /// Relative noise floor below which a trace is treated as a clean DC signal.
 const NOISE_EPS_A: f64 = 1.0e-12;
@@ -129,18 +129,6 @@ pub enum ResidualGap {
 }
 
 impl ResidualGap {
-    pub const fn kind(&self) -> &'static str {
-        match self {
-            Self::NoiseFloorMismatch { .. } => "NOISE_FLOOR_MISMATCH",
-            Self::OffsetBiasMismatch { .. } => "OFFSET_BIAS_MISMATCH",
-            Self::HarmonicMismatch { .. } => "HARMONIC_MISMATCH",
-            Self::WindowRatioMismatch { .. } => "WINDOW_RATIO_MISMATCH",
-            Self::RmsResidualExceeded { .. } => "RMS_RESIDUAL_EXCEEDED",
-            Self::KclResidualExceeded { .. } => "KCL_RESIDUAL_EXCEEDED",
-            Self::RailClipCountMismatch { .. } => "RAIL_CLIP_COUNT_MISMATCH",
-        }
-    }
-
     pub fn describe(&self) -> String {
         match self {
             Self::NoiseFloorMismatch {
@@ -276,11 +264,6 @@ impl SimToRealModel {
         self
     }
 
-    pub fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
-        self
-    }
-
     /// Run `ticks` closed-loop SIL steps and return the recorded 12 B frames.
     pub fn simulate(&self, ticks: u32) -> Result<Vec<RawTraceFrame>, String> {
         if ticks == 0 {
@@ -305,22 +288,10 @@ impl SimToRealModel {
             id_ref_a,
             iq_ref_a,
             gains: self.gains,
-            boot_offset_code: [hw::ADC_MIDSCALE_CODE as u16; 3],
-            offset_amps: [0.0; 3],
             sigma_amps: self.sigma_amps,
-            drift_per_s: [0.0; 3],
-            drift_start_tick: 0,
-            gain_step: None,
-            open_phase_tick: None,
             enable_tls: false,
-            deadtime_comp: true,
-            deadtime_s: DEADTIME_S,
-            pwm_latency_ticks: 1,
-            record_frames: true,
             seed: self.seed,
-            substeps: SIL_SUBSTEPS,
-            metrics_window_ticks: 1_000,
-            preloaded_calibration: false,
+            ..ClosedLoopConfig::nominal()
         };
         run_closed_loop(&config).map(|report| report.frames)
     }
@@ -564,31 +535,18 @@ fn centered_lsb(frame: &RawTraceFrame, phase: usize, midscale: f64, mean_lsb: f6
 }
 
 fn hann_amplitude_a(frames: &[RawTraceFrame], phase: usize, mean_lsb: f64, freq_hz: f64) -> f64 {
-    let count = frames.len();
-    if count < 4 || !freq_hz.is_finite() || freq_hz <= 0.0 {
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
         return 0.0;
     }
     let aps = amps_per_lsb();
     let midscale = f64::from(hw::ADC_MIDSCALE_CODE);
-    let span = (count - 1) as f64;
-    let mut real = 0.0;
-    let mut imag = 0.0;
-    let mut gain = 0.0;
-    for (index, frame) in frames.iter().enumerate() {
-        let Some(code) = frame.code.get(phase) else {
-            continue;
+    crate::hann_amplitude(frames.len(), |index| {
+        let sample = match frames.get(index).and_then(|frame| frame.code.get(phase)) {
+            Some(code) => (f64::from(*code) - midscale - mean_lsb) * aps,
+            None => 0.0,
         };
-        let sample = (f64::from(*code) - midscale - mean_lsb) * aps;
-        let window = 0.5 - 0.5 * (TAU * index as f64 / span).cos();
-        let angle = TAU * freq_hz * index as f64 / TRACE_RATE_HZ;
-        real += window * sample * angle.cos();
-        imag -= window * sample * angle.sin();
-        gain += window;
-    }
-    if gain <= 0.0 {
-        return 0.0;
-    }
-    2.0 * (real * real + imag * imag).sqrt() / gain
+        (sample, TAU * freq_hz * index as f64 / TRACE_RATE_HZ)
+    })
 }
 
 fn window3_ratio(frames: &[RawTraceFrame]) -> f64 {
@@ -637,33 +595,22 @@ fn phase_label(index: usize) -> &'static str {
 
 /// Parse a capture CSV with optional header, `#` comments and trailing extra columns.
 pub fn parse_capture_csv(source: &str) -> Result<Vec<RawTraceFrame>, String> {
-    frames_from_csv(&canonical_capture_csv(source))
-}
-
-fn canonical_capture_csv(source: &str) -> String {
-    let mut out = String::from(RAW_TRACE_CSV_HEADER);
-    out.push('\n');
-    for line in source.lines() {
+    let mut frames = Vec::new();
+    for (index, line) in source.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let fields: Vec<&str> = trimmed.split(',').map(str::trim).take(5).collect();
-        if fields
+        let columns: Vec<&str> = trimmed.split(',').map(str::trim).take(5).collect();
+        if columns
             .first()
             .is_some_and(|field| field.eq_ignore_ascii_case("tick"))
         {
             continue;
         }
-        for (index, field) in fields.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            out.push_str(field);
-        }
-        out.push('\n');
+        frames.push(frame_from_columns(&columns, index + 1)?);
     }
-    out
+    Ok(frames)
 }
 
 /// Golden trace `kind` domain.
@@ -675,14 +622,6 @@ pub enum TraceKind {
 }
 
 impl TraceKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::IdleNoise => "idle_noise",
-            Self::RotatingFoc => "rotating_foc",
-            Self::ScopeWindow => "scope_window",
-        }
-    }
-
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "idle_noise" => Some(Self::IdleNoise),
@@ -715,13 +654,6 @@ pub enum TraceStatus {
 }
 
 impl TraceStatus {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SiliconVerified => "SILICON_VERIFIED",
-            Self::PendingSilicon => "PENDING_SILICON",
-        }
-    }
-
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "SILICON_VERIFIED" => Some(Self::SiliconVerified),
@@ -925,7 +857,7 @@ fn required_bool(value: &Json, key: &str) -> Result<bool, String> {
 
 /// Zero-dependency JSON tree for the manifest schema.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Json {
+enum Json {
     Null,
     Bool(bool),
     Number(f64),
@@ -935,7 +867,7 @@ pub enum Json {
 }
 
 /// Strict recursive-descent parser for the manifest subset of JSON.
-pub fn parse_json(source: &str) -> Result<Json, String> {
+fn parse_json(source: &str) -> Result<Json, String> {
     let mut parser = JsonParser {
         chars: source.chars().collect(),
         position: 0,
@@ -1124,7 +1056,7 @@ impl JsonParser {
     }
 }
 
-pub fn json_get<'a>(value: &'a Json, key: &str) -> Option<&'a Json> {
+fn json_get<'a>(value: &'a Json, key: &str) -> Option<&'a Json> {
     match value {
         Json::Object(entries) => entries
             .iter()
@@ -1134,28 +1066,28 @@ pub fn json_get<'a>(value: &'a Json, key: &str) -> Option<&'a Json> {
     }
 }
 
-pub fn json_str(value: &Json) -> Option<&str> {
+fn json_str(value: &Json) -> Option<&str> {
     match value {
         Json::Str(text) => Some(text),
         _ => None,
     }
 }
 
-pub fn json_f64(value: &Json) -> Option<f64> {
+fn json_f64(value: &Json) -> Option<f64> {
     match value {
         Json::Number(number) => Some(*number),
         _ => None,
     }
 }
 
-pub fn json_bool(value: &Json) -> Option<bool> {
+fn json_bool(value: &Json) -> Option<bool> {
     match value {
         Json::Bool(flag) => Some(*flag),
         _ => None,
     }
 }
 
-pub fn json_array(value: &Json) -> Option<&[Json]> {
+fn json_array(value: &Json) -> Option<&[Json]> {
     match value {
         Json::Array(items) => Some(items),
         _ => None,

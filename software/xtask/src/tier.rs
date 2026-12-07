@@ -149,7 +149,7 @@ fn fail_missing_receipt(base: &str, tier_b: &[&String]) -> String {
 }
 
 /// 根据 `software/firmware/Cargo.toml` 的 `[dependencies]` 动态构造生效的 Tier B 路径集合。
-pub(crate) fn active_tier_b_prefixes(firmware_cargo_toml: &str) -> Vec<&'static str> {
+fn active_tier_b_prefixes(firmware_cargo_toml: &str) -> Vec<&'static str> {
     let mut prefixes: Vec<&'static str> = ALWAYS_TIER_B_PREFIXES.to_vec();
     if cargo_toml_has_dep(firmware_cargo_toml, "foc-fast-core") {
         prefixes.push("software/foc-fast-core/src/");
@@ -164,7 +164,7 @@ pub(crate) fn active_tier_b_prefixes(firmware_cargo_toml: &str) -> Vec<&'static 
 }
 
 /// 检查 `Cargo.toml` 的 `[dependencies]`（或 `[dependencies.<pkg>]`）是否直接依赖 `pkg`。
-pub(crate) fn cargo_toml_has_dep(cargo_toml: &str, pkg: &str) -> bool {
+fn cargo_toml_has_dep(cargo_toml: &str, pkg: &str) -> bool {
     let mut in_deps = false;
     let table_exact = format!("[dependencies.{pkg}]");
 
@@ -192,7 +192,7 @@ pub(crate) fn cargo_toml_has_dep(cargo_toml: &str, pkg: &str) -> bool {
 }
 
 /// 解析并校验 `bench-receipt.json`（要求 `pass=true`、合法 `git_head` 与 `elf_sha256`）。
-pub(crate) fn parse_bench_receipt(text: &str) -> Result<BenchReceipt, String> {
+fn parse_bench_receipt(text: &str) -> Result<BenchReceipt, String> {
     let json = parse_json(text)?;
     let pass = json.bool_field("pass")?;
     if !pass {

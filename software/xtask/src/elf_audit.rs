@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::policy::{json_escape, strip_rust_hash, Quotas};
-use crate::{cargo, elf_path, host_triple, rustc_output, tool, FW};
+use crate::{cargo, elf_path, llvm_bin_dir, rustc_output, tool, FW};
 
 /// 20 kHz 硬件中断入口符号。
 const ISR_ENTRY: &str = "TIM1_UP_TIM16";
@@ -1622,32 +1622,33 @@ fn parse_nm_line(line: &str) -> Option<(u64, &str, &str)> {
     (!name.is_empty()).then_some((addr, kind, name))
 }
 
-/// 针对 `.o` 文件建立 `mangled -> demangled` 映射（行号配对，避免多 section 同为地址 0 冲突）。
-fn read_demangled_by_mangled(nm: &Path, obj: &Path) -> Result<BTreeMap<String, String>, String> {
-    let raw = run_capture(nm, &["--no-sort", elf_str(obj)?])?;
-    let dem = run_capture(nm, &["--no-sort", "--demangle", elf_str(obj)?])?;
-    let mut map = BTreeMap::new();
+/// 用同一组 flag 跑两次 `llvm-nm`（原始 + `--demangle`），按行配对符号名。
+fn nm_symbol_pairs(nm: &Path, flags: &[&str], obj: &Path) -> Result<Vec<(String, String)>, String> {
+    let file = elf_str(obj)?;
+    let mut raw_args = flags.to_vec();
+    raw_args.push(file);
+    let mut dem_args = flags.to_vec();
+    dem_args.extend(["--demangle", file]);
+    let raw = run_capture(nm, &raw_args)?;
+    let dem = run_capture(nm, &dem_args)?;
+    let mut pairs = Vec::new();
     for (r, d) in raw.lines().zip(dem.lines()) {
         if let (Some(rsym), Some(dsym)) = (nm_symbol_name(r), nm_symbol_name(d)) {
-            map.insert(rsym.to_string(), dsym.to_string());
+            pairs.push((rsym.to_string(), dsym.to_string()));
         }
     }
-    Ok(map)
+    Ok(pairs)
+}
+
+/// 针对 `.o` 文件建立 `mangled -> demangled` 映射（行号配对，避免多 section 同为地址 0 冲突）。
+fn read_demangled_by_mangled(nm: &Path, obj: &Path) -> Result<BTreeMap<String, String>, String> {
+    Ok(nm_symbol_pairs(nm, &["--no-sort"], obj)?
+        .into_iter()
+        .collect())
 }
 
 fn read_undefined_symbols(nm: &Path, obj: &Path) -> Result<Vec<(String, String)>, String> {
-    let raw = run_capture(nm, &["--no-sort", "--undefined-only", elf_str(obj)?])?;
-    let dem = run_capture(
-        nm,
-        &["--no-sort", "--undefined-only", "--demangle", elf_str(obj)?],
-    )?;
-    let mut out = Vec::new();
-    for (r, d) in raw.lines().zip(dem.lines()) {
-        if let (Some(rsym), Some(dsym)) = (nm_symbol_name(r), nm_symbol_name(d)) {
-            out.push((rsym.to_string(), dsym.to_string()));
-        }
-    }
-    Ok(out)
+    nm_symbol_pairs(nm, &["--no-sort", "--undefined-only"], obj)
 }
 
 fn nm_symbol_name(line: &str) -> Option<&str> {
@@ -1662,16 +1663,6 @@ fn nm_symbol_name(line: &str) -> Option<&str> {
     let _addr = parts.next()?;
     let _kind = parts.next()?;
     Some(parts.next()?.trim())
-}
-
-fn llvm_bin_dir() -> Result<PathBuf, String> {
-    let host = host_triple()?;
-    let sysroot = rustc_output(&["--print", "sysroot"])?;
-    Ok(PathBuf::from(sysroot.trim())
-        .join("lib")
-        .join("rustlib")
-        .join(host.trim())
-        .join("bin"))
 }
 
 fn stack_elf_path() -> Result<PathBuf, String> {

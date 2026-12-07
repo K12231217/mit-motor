@@ -19,16 +19,15 @@ use contracts::motor::protocol_safety::{
     FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 use contracts::motor::protocol_types::DqTarget;
-use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
-use foc_fast_core::motor::chain_sampling::{reconstruct_ctl, SampleClass, WindowMask};
-use foc_fast_core::motor::chain_sense::{currents as sense_currents, SenseParams};
-use foc_fast_core::motor::chain_svpwm::DeadtimeCompConfig;
+use foc_fast_core::motor::chain_fast::FastLoop;
+use foc_fast_core::motor::chain_sampling::{SampleClass, WindowMask};
+use foc_fast_core::motor::chain_sense::SenseParams;
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
 
 use crate::units::{Amps, AmpsPerLsb, BridgeState, Lsb, Seconds, Volts};
 use crate::{
-    Lcg, DEADTIME_S, DEFAULT_SIGMA_AMPS, FRONTEND_TAU_S, MOTOR_PHASE_L_H, MOTOR_PHASE_R_OHM,
-    T_PWM_S, VBUS_V,
+    deadtime_config, fast_input, hann_amplitude, Lcg, ADC_MAX_CODE, DEADTIME_S, DEFAULT_SIGMA_AMPS,
+    FRONTEND_TAU_S, MOTOR_PHASE_L_H, MOTOR_PHASE_R_OHM, T_PWM_S, VBUS_V,
 };
 
 /// 每个 PWM 拍的 RK4 子步数（12.5 µs，约 `tau_e = L/R = 461 µs` 的 1/37）。
@@ -39,12 +38,6 @@ pub const CONVERGENCE_PPM: f64 = 800.0;
 
 /// 死区电压误差的符号平滑宽度，单位 A（覆盖零交叉抖动，避免符号跳变）。
 const DEADTIME_SMOOTH_WIDTH_A: f64 = 0.015;
-
-/// 死区补偿的电流滞环，单位 A（与生产 `DeadtimeCompConfig` 同源）。
-const DEADTIME_HYST_A: f32 = 0.02;
-
-/// 12 bit ADC 最大码。
-const ADC_MAX_CODE: f64 = 4_095.0;
 
 /// 机械转速 → 机械角速度，单位 rad/s。
 fn rpm_to_rad_s(rpm: f64) -> f64 {
@@ -169,7 +162,11 @@ impl ClosedLoopConfig {
         if self.offset_amps.iter().any(|offset| !offset.is_finite()) {
             return Err("offset_amps 含非有限值".to_string());
         }
-        if self.boot_offset_code.iter().any(|code| *code > 4_095) {
+        if self
+            .boot_offset_code
+            .iter()
+            .any(|code| f64::from(*code) > ADC_MAX_CODE)
+        {
             return Err("boot_offset_code 超出 12 bit 范围".to_string());
         }
         if !(1..=16).contains(&self.substeps) {
@@ -661,27 +658,15 @@ fn mean_of(samples: &[f64], start: usize, end: usize) -> f64 {
 fn harmonic_amplitude(samples: &[f64], start: usize, end: usize, freq_hz: f64) -> f64 {
     let available = samples.len().saturating_sub(start);
     let count = end.saturating_sub(start).min(available);
-    if count < 4 || !freq_hz.is_finite() || freq_hz <= 0.0 {
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
         return 0.0;
     }
     let mean = mean_of(samples, start, end);
     let step = TAU * freq_hz * T_PWM_S;
-    let span = (count - 1) as f64;
-    let mut weight_sum = 0.0;
-    let mut real = 0.0;
-    let mut imaginary = 0.0;
-    for (index, value) in samples.iter().skip(start).take(count).enumerate() {
-        let weight = 0.5 - 0.5 * (TAU * index as f64 / span).cos();
-        let phase = step * index as f64;
-        let centred = value - mean;
-        real += weight * centred * phase.cos();
-        imaginary -= weight * centred * phase.sin();
-        weight_sum += weight;
-    }
-    if weight_sum <= 0.0 {
-        return 0.0;
-    }
-    2.0 * (real * real + imaginary * imaginary).sqrt() / weight_sum
+    hann_amplitude(count, |index| {
+        let centred = samples.get(start + index).copied().unwrap_or(0.0) - mean;
+        (centred, step * index as f64)
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -832,8 +817,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
         }
     }
 
-    let deadtime_config =
-        DeadtimeCompConfig::from_timing(config.deadtime_s as f32, T_PWM_S as f32, DEADTIME_HYST_A);
+    let dt_config = deadtime_config(config.deadtime_s as f32);
     let initial_rpm = match config.speed {
         SpeedMode::FixedMechRpm(rpm) => rpm,
         SpeedMode::Dynamic {
@@ -917,9 +901,6 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
             SampleClass::TwoOfThree { .. } => two_of_three = two_of_three.saturating_add(1),
             SampleClass::Invalid => invalid_window = invalid_window.saturating_add(1),
         }
-        let sense = SenseParams::from_active_calibration(&chain.active);
-        let measured = sense_currents(&sense, code);
-        let _ = reconstruct_ctl(measured, class);
 
         let was_armed = !chain.safety.verdict().is_tripped();
         let verdict = chain.safety.evaluate_raw(RawSafetyInput {
@@ -952,20 +933,17 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
 
         let mut next_drive = BridgeState::HiZCoast;
         if armed {
-            let input = FastInput {
+            let input = fast_input(
                 code,
-                theta_e_rad: plant.theta_e as f32,
-                omega_e_rad_s: (f64::from(POLE_PAIRS) * plant.omega_m) as f32,
-                target: DqTarget {
+                plant.theta_e,
+                f64::from(POLE_PAIRS) * plant.omega_m,
+                DqTarget {
                     d_amps: config.id_ref_a as f32,
                     q_amps: config.iq_ref_a as f32,
                 },
-                vbus_v: VBUS_V as f32,
-                inv_vbus: (1.0 / VBUS_V) as f32,
-                dt_s: T_PWM_S as f32,
-            };
+            );
             let output = if config.deadtime_comp {
-                chain.fast.step_with_deadtime(input, deadtime_config)
+                chain.fast.step_with_deadtime(input, dt_config)
             } else {
                 chain.fast.step(input)
             };

@@ -285,7 +285,7 @@ pub enum Json {
 }
 
 impl Json {
-    pub fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
+    fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
         match self {
             Json::Object(map) => Some(map),
             _ => None,
@@ -313,7 +313,7 @@ impl Json {
         }
     }
 
-    pub fn as_u64(&self) -> Option<u64> {
+    fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
             _ => None,
@@ -577,20 +577,14 @@ fn utf8_char_width(first: u8) -> usize {
 
 #[cfg(test)]
 pub(crate) fn load_repo_policy() -> Policy {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root");
-    Policy::load_from(&root.join(POLICY_PATH)).expect("governance/policy.json must parse")
+    Policy::load_from(&crate::repo_root().join(POLICY_PATH))
+        .expect("governance/policy.json must parse")
 }
 
 #[cfg(test)]
 pub(crate) fn load_repo_quotas() -> Quotas {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root");
-    Quotas::load_from(&root.join(QUOTAS_PATH)).expect("governance/quotas.json must parse")
+    Quotas::load_from(&crate::repo_root().join(QUOTAS_PATH))
+        .expect("governance/quotas.json must parse")
 }
 
 #[cfg(test)]

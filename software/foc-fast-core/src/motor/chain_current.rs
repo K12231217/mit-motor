@@ -18,7 +18,7 @@ use contracts::motor::protocol_types::{DqTarget, DqVolts};
 
 use crate::motor::chain_foc::Dq;
 use crate::motor::chain_pid::Pi;
-use crate::motor::service_math::{sqrt_f32, INV_SQRT3};
+use crate::motor::service_math::{clamp_symmetric, sqrt_f32, INV_SQRT3};
 
 /// 电机本体参数，单位进字段名（PRE-06）。
 ///
@@ -205,18 +205,6 @@ fn clamp_vq_saturated(vq_unclamped: f32, remaining_v2: f32) -> f32 {
         0.0
     };
     clamp_symmetric(vq_unclamped, max_vq)
-}
-
-/// 无 panic 对称夹紧：`f32::clamp` 在无法静态证明上下界非 NaN 时会生成 `do_panic` 分支。
-#[inline]
-fn clamp_symmetric(x: f32, limit: f32) -> f32 {
-    if x > limit {
-        limit
-    } else if x < -limit {
-        -limit
-    } else {
-        x
-    }
 }
 
 /// 入口唯一一次有限性检查。

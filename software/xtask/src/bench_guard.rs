@@ -32,7 +32,7 @@ impl BenchGuard {
         Self::acquire_at(&path, wait_secs)
     }
 
-    pub fn acquire_at(path: &Path, wait_secs: u64) -> Result<Self, TaskError> {
+    fn acquire_at(path: &Path, wait_secs: u64) -> Result<Self, TaskError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 TaskError::generic(format!("cannot create lock dir {}: {e}", parent.display()))
@@ -107,7 +107,7 @@ impl Drop for BenchGuard {
 }
 
 /// Reject sandbox roles from any real hardware access (exit 42).
-pub fn check_hardware_role(role: &str) -> Result<(), TaskError> {
+fn check_hardware_role(role: &str) -> Result<(), TaskError> {
     if role.starts_with("sandbox") {
         return Err(TaskError::with_code(
             EXIT_CIRCUIT_SCOPE,
@@ -120,7 +120,7 @@ pub fn check_hardware_role(role: &str) -> Result<(), TaskError> {
     Ok(())
 }
 
-pub fn default_lock_path() -> PathBuf {
+fn default_lock_path() -> PathBuf {
     if let Ok(custom) = std::env::var("MIT_MOTOR_BENCH_LOCK") {
         if !custom.trim().is_empty() {
             return PathBuf::from(custom);
