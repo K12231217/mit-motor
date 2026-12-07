@@ -8,10 +8,10 @@
 | ID | 模式 | 目标 | 冻结/基线 | 状态 |
 |---|---|---|---|---|
 | T-016 | A | 编码器 bring-up：SPI1 软件片选 + 两片 MT6701 原始帧（无磁铁、无电机） | T-012 关闭后 | **HIL PASS（SPI/CRC）**：两片各 8/8 帧 CRC 通过；SPI Mode 1 实测（Mode 0/2/3 全 0）；T_PwrUp 后需等 ≥32 ms 再读；`mag=10`（弱场 + 失锁位），无磁铁角度无意义；角度/零位/跳变待装磁铁 |
-| T-017 | B | A 相前端异常 / 零位标定 | T-015 HIL 后 | **2048 漏斗根因 = VREF+ 动态阻抗（10 µF 飞线验证：缺码带消失；外置 CSA/挪零点被驳回）**；**protocol_calib v2 + fail-closed 零位标定已实现**（64 B 双套 LSB 零位、128 拍中位数 + p95−p5/2048 占比 + 双窗收敛 + 5 类故障码；台架烧录后 `CALIB_FAULT=0`、MOE=1、零位 A2035/B2039/C2039）；`verify` 16/17，`tier` 仅差 bench 回执（需提交后重跑）。证据 `.scratch/a-channel-vm-finding.md` §9–§13 |
+| T-017 | B | A 相前端异常 / 零位标定 | T-015 HIL 后 | **已闭环（2026-12-07，PR #8 / `9815f53`）**：根因 = `42.5 MHz` 下三路 ADC 并行转换相互干扰（单路隔离全干净）+ MP6540HA 内部功率级共模尖峰污染 TLS；修复 = 片内 VREFBUF 2.5 V + ADC `PRESC=/4`（10.625 MHz）/`SMP=24.5 cyc` + `VRR` 后 10 ms 稳态 + `ADCAL→ADEN` 4 周期护栏 + TLS 单拍共模/KCL 离群过滤 + 死区 200 ns（`DTG=34`）；实板 `bench --enable-zero` `pass=true`（回执 `elf=fe232d3671a5fb70`、`zero_chk d_milli=[357,368,638]`、`isr_max=2417`、`adc_errors=0`），连续 3 轮在线晋升 `promo=124–174`、`FLT=0–3`。证据 `docs/kb/{adc-2048-code-pileup,mp6540ha-charge-pump-cm-spike}.md`。**未闭环物理项**：D2（BAT54S）未回焊、`2040–2047` 全量程码密度/DNL 未斜坡验证、大电流 3–5 A 死区开关沿未示波器实测 |
 
 已关闭：T-014（trace 基础设施 HIL PASS，2026-12-01 物理 TP1/TP2/PB6/PB7 已人测）、
-T-015（20 kHz current task HIL PASS；死区 LA 实测按 ADR-20 暂缓）。
+T-015（20 kHz current task HIL PASS；死区物理开关沿按 ADR-20 仍待示波器复核）。
 
 ## 2. 当前工作区
 
@@ -26,7 +26,7 @@ T-015（20 kHz current task HIL PASS；死区 LA 实测按 ADR-20 暂缓）。
   J-Link 接时 `3V3=3.07 V/TP1=1.248 V`，拔 J-Link USB 后 `3V3=0 V/TP1=0.007 V` ⇒ **逻辑 3V3 由探针供给**。
   PSU OFF 时 `VBUS=2.564 V`，推断为 3V3 经 U7 buck 体二极管反灌，MP6540 处于 UVLO。
   **"关电源"不等于板子断电；台架断电必须拔探针。**
-- A 相专题证据与待做实验：`.scratch/a-channel-vm-finding.md`（VM=0 → A/B/C 恒 2048；VM=24 V → 多电平）。
+- A 相专题证据（**已由 PR #8 闭环，见 T-017**）：`.scratch/a-channel-vm-finding.md`（VM=0 → A/B/C 恒 2048；VM=24 V → 多电平）。
 - extreme 两条线的交付物已收口到 main：`.scratch/extreme/*.md`、`.scratch/patches/{P1-ckmode-sync,P2-dual-rank-pb0}.patch`
   （两者 `git apply --check` 均通过，未落盘）、`.scratch/extreme/ckmode_compare.py`；源 worktree 为 `K12231217/extreme-{adc,timing}`。
 - 2026-12-04/05 提交：`f9317fa` 黑匣子导出器、`be11b0a` 零矢量保持、`352fcac` 黑匣子/零矢量门禁、`d3a86f2` Trace 后重标零位、`d7ca02d` 跳闸 PB7 标记。
@@ -204,14 +204,18 @@ HIL: PASS/OPEN 2026-12-04～05 T-017 A 相零偏（裸板无电机，J-Link V9.7
 - 证据：`.scratch/a-channel-vm-finding.md`；原始 `.scratch/hil/{cold2_*,pwr_a,pwr_b,cold_*,warm_*,dec_*,decay_*,boot_*}.bin` 与 `.scratch/hil/csv/`。
 - 待做（见文件 §3）：3V3 供电通路确认、VM 冷/热 0–20 s 采样、PB0 有地线示波器、VM 掉电瞬间抓 PB0。
 
+HIL: PASS 2026-12-07 T-017 闭环（PR #8，`bench --enable-zero`，裸板无电机）
+
+- 回执 `.scratch/hil/bench-receipt.json`：`git_head=bf0a03e`、`mode=enable-zero`、`elf_sha256=fe232d3671a5fb70`、`pass=true`、`zero_vector_ccr=[2125,2125,2125]`、`zero_chk n=20006 d_milli=[357,368,638]`、`isr_max=2417 <= 4250`、`isr_overruns=0`、`adc_errors=0`、`ovp=0`。
+- KB 归档实测（`docs/kb/`，bench.log 未入库）：`zero_cal n=4096 fault=0`；连续 3 轮在线晋升 `promo=124/174/170`、`FLT=0–3`（对应 49–53 次电荷泵尖峰）、`g≈[1.012,1.026,0.962]`；`trips=0`。
+- **未闭环物理项**：D2（BAT54S）未回焊；`2040–2047` 全量程码密度/DNL 未做精密斜坡验证；大电流 3–5 A 开关沿/死区未示波器实测。
+
 ## 4. 待裁决（人）
 
 - nSLEEP 唤醒时间缺 MP6540HA 手册确认（现实现：`wake` ≤100 ms 轮询 nFAULT，`enable` 另等 1 ms；多次 HIL 未见抖动）。
 - T-013 的 A/C 映射由 HR §3.1 固定（本文件不复写引脚），不作为 HIL 项。
-- **T-017 A 相零偏幅度是否可接受**：使能态 A 比 B/C 低 −13 LSB（≈ −29 mA 等效），且随 VM 使能时间漂移；
-  需决定目标（零位每次使能后重标 / 放宽 `RailClip` / 认定 MP6540 静态特性并只做软件补偿）。证据见 `.scratch/a-channel-vm-finding.md`。
+- **T-017 A 相零偏**：原“使能态 A 比 B/C 低 −13 LSB、随 VM 漂移”的待裁决项不再阻断——逐相零位分别标定（64 B 档案 `offset_enable_lsb` / `offset_safe_off_lsb` 各 `[i16; 3]`），`zero_chk` 实测 A/B/C 相对在用零位的残差 `d_milli=[357,368,638]`（< 1 LSB）；PR #8 后未单独重测 A 相对 B/C 的绝对偏置，若后续判定需要再补。历史证据见 `.scratch/a-channel-vm-finding.md`。
 - ~~3V3 供电通路待确认~~ 已闭环（2026-12-05）：逻辑 3V3 由探针供给，拔探针才真正断电；PSU OFF 时 VM≈2.56 V 反灌。
-- **T-017 还需一次有温度参照的冷/热实验**：VM OFF ≥10 min（3V3 由探针保持 3.07 V）→ VM 24 V → 0–300 s 采样；
-  记录 PSU 电流，最好同时有热电偶/壳温，否则"温度"仍是推断。
+- ~~有温度参照的冷/热实验~~ 不再单独追：2048 堆码已由 PR #8（VREFBUF 2.5 V + 10.625 MHz + 10 ms VRR）闭环；温度对残余码密度的二阶影响未实测，随 `2040–2047` 码密度/斜坡验证一并处理。
 - 已裁决 2026-12-05：跳闸单帧深跌落（`A=25`）暂不追，用户怀疑与断电/VM 瞬态有关；`d7ca02d` 的 PB7 跳闸标记保留备用。
-- 已裁决 2026-11-28：硬件过压 break（只做软件 OVP）、死区（暂不 LA 实测，保持 500 ns）、NTC（不装）→ INDEX §3 ADR-18/19/20；标定档案 `CalibRecord` 48 B 布局、CRC-32、seq A/B 选新与 bank 2 擦写 → `protocol_calib` / `service_calib`（轮次 20 HIL 通过）。
+- 已裁决 2026-11-28（死区于 2026-12-07 按 ADR-20 更新为 200 ns）：硬件过压 break（只做软件 OVP）、死区（不做 LA 实测；现 `DTG=34` / 200 ns，大电流开关沿仍待示波器复核）、NTC（不装）→ INDEX §3 ADR-18/19/20；标定档案 `CalibRecord` 48 B 布局、CRC-32、seq A/B 选新与 bank 2 擦写 → `protocol_calib` / `service_calib`（轮次 20 HIL 通过）。

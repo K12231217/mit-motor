@@ -32,6 +32,8 @@
 | [`software-architecture.md`](software-architecture.md) | 文件/模块边界、模块注册表、不变量 I1–I7、门禁落点 |
 | [`instrumentation.md`](instrumentation.md) | TP_SYNC/DAC、TIM5/DWT、defmt 过滤、DATA 行与录波容量 |
 | [`motor-wk4310h.md`](motor-wk4310h.md) | WK4310H 铭牌、极对、每相/磁链换算 |
+| [`kb/adc-2048-code-pileup.md`](kb/adc-2048-code-pileup.md) | 三路 ADC 并行采样 `2048` 堆码实证：单路/三路隔离、移相与降速 2×2 对照；现行 `10.625 MHz + SMP 24.5 cyc` 依据；**冷数据** |
+| [`kb/mp6540ha-charge-pump-cm-spike.md`](kb/mp6540ha-charge-pump-cm-spike.md) | MP6540HA `196 kHz` 电荷泵共模尖峰实证：`MOE`/`nSLEEP` 四阶阶梯、TLS 单拍离群阈值、`200 ns` 死区在线晋升；**冷数据** |
 | [`architecture/governance.md`](architecture/governance.md) | 架构降熵治理：六张清单、12 域体检、轮次日志与待确认；**冷数据，不冷启动** |
 | [`architecture/governance-audit-2026-12-01.md`](architecture/governance-audit-2026-12-01.md) | 门禁有效性审计、实时性/反汇编结论分级、Agent 协议与改造验收；**冷数据，不冷启动** |
 | [`archive/`](archive/) | 历史 ADR 全文、研究/任务书、旧 HIL 表；**不冷启动** |
@@ -59,7 +61,7 @@
 | 17 | seqlock 协议收在私有 `Snapshot<V, N>`，三个视图只保留"谁能重试"的差异 | 已定（轮次 6） |
 | 18 | 过压保护：本板无外部 `TIM1_BKIN` 引脚，不做 PCB 改动；片上 `COMP6 (PB11=VBUS) → TIM1_AF1.BKCMP6E` 硬件异步 latch 硅片可行（RC 限制瞬态 ~0.76–2.5 ms，CPU 无关），待 Wave 2 BSP + HIL 验证；软件 OVP 停机保留 | 软件 OVP 已实现 + HIL（27.5 V 跳闸，2026-11-28） |
 | 19 | 不装 NTC 通道；网表 `ADC12_IN6` 悬空且脚 11 无匹配通道，固件不得使用 | 已定（2026-11-28） |
-| 20 | 死区暂不做 LA 实测；DTG 保持 500 ns（HR-302 上限），具备 LA 后再定 | 已定（2026-11-28） |
+| 20 | 死区 `PWM_DEADTIME_NS = 200`（`DTG = 34`，HR-302 区间内，2.7× 开关沿余量；低速死区压降 240→96 mV）；**大电流 3–5 A 开关沿未用示波器复核**，改板或换功率级前必须重测 | 已实现 + HIL（2026-12-07，PR #8） |
 
 ## 4. 待裁决
 
