@@ -34,6 +34,7 @@ use bsp::motor::bus_adc::{vrefbuf_csr, Adc, AdcPins, VALID_MASK_ALL};
 use bsp::motor::bus_comp;
 use bsp::motor::bus_encoder::{Encoder, EncoderId, EncoderPins};
 use bsp::motor::bus_pwm::{emergency_moe_off, Pwm, PwmPins};
+use bsp::motor::service_ccm;
 use bsp::motor::service_clock;
 use bsp::motor::service_dwt::Dwt;
 use bsp::motor::service_timebase::{self, Timebase as ServiceTimebase};
@@ -817,6 +818,7 @@ mod app {
     }
 
     /// 20 kHz 电流环一拍：编码器角度/速度 + 快照目标 → `FastLoop`。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[cfg(not(feature = "hil-open-loop"))]
     #[inline(never)]
     fn run_fast_step(current: &mut CurrentState, code: [u16; 3], vbus_raw: u16) -> Duty {
@@ -909,6 +911,11 @@ mod app {
     fn init(cx: init::Context) -> (Shared, Local) {
         // 0. 上电第一条指令立即硬关桥，消除任何冷启动浮空窗。
         emergency_moe_off();
+
+        // 0b. 20 kHz 快环代码/常量链接在 CCM-SRAM（VMA 0x1000_0000，LMA 在 FLASH）。
+        //     cortex-m-rt 不初始化 `.ccmram`；必须在任何 `.ccmram` 符号被调用之前、
+        //     且在 `enable_update_irq()` 之前完成 LMA→VMA 搬运。
+        service_ccm::init_ccmram();
 
         // 复位原因必须在任何 RCC 写操作前一次性捕获并清除：欠压复位时 SRAM2 不可信。
         let csr_raw = RCC.csr().read().0;

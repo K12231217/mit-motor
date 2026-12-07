@@ -36,6 +36,7 @@ pub enum Sector {
 }
 
 /// 用几何法判扇区（源 `get_sector`）。αβ 是调制量，不是伏特。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 pub fn get_sector(alpha: f32, beta: f32) -> Sector {
     let one_by_sqrt3 = INV_SQRT3;
     let sector = if beta >= 0.0 {
@@ -79,6 +80,7 @@ const TWO_BY_SQRT3: f32 = 2.0 * INV_SQRT3;
 ///
 /// 返回顺序 A/B/C。比较值以 [`hw::PWM_ARR`] 为满量程计算，再夹到 `ARR·D_MAX`；
 /// 最后的 `f32 → Q15` 转换由 [`ClampedModulation`] 唯一完成。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn space_vector_pwm(alpha: f32, beta: f32) -> [ClampedModulation; 3] {
     let sector = get_sector(alpha, beta);
@@ -149,6 +151,7 @@ pub fn space_vector_pwm(alpha: f32, beta: f32) -> [ClampedModulation; 3] {
 ///
 /// 母线电压必须为正且有限，否则返回 `None`，由调用方进故障而不是让 `inf`/`NaN`
 /// 流进比较寄存器。该归一化在初始化时确定一次（MECH-03）。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 pub fn normalize_volts(alpha_v: f32, beta_v: f32, vbus_v: f32) -> Option<(f32, f32)> {
     if vbus_v <= 0.0 || !vbus_v.is_finite() {
         return None;
@@ -157,6 +160,7 @@ pub fn normalize_volts(alpha_v: f32, beta_v: f32, vbus_v: f32) -> Option<(f32, f
 }
 
 /// 已缓存 `1/vbus` 时的归一化入口：20 kHz 环只做乘法，除法留在 1 kHz 慢任务。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn normalize_volts_with_inv(alpha_v: f32, beta_v: f32, inv_vbus: f32) -> Option<(f32, f32)> {
     if inv_vbus <= 0.0 || !inv_vbus.is_finite() {
@@ -222,6 +226,7 @@ fn next_sign(previous: i8, current_a: f32, i_hyst_amps: f32) -> i8 {
 ///
 /// 只有标定收敛后，逐相电流的符号才有可靠的零位与增益，补偿才被允许生效。每相先用
 /// 滞环更新 [`DeadtimeCompState::sign`]，再按 `+sign·dt_duty` 修正占空比并重新夹紧。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 pub fn apply_deadtime_comp(
     duty: [ClampedModulation; 3],
     phase_i: PhaseCurrent,

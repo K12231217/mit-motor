@@ -15,6 +15,7 @@ pub const INV_SQRT3: f32 = 0.577_350_26;
 /// `y ← y·(1.5 − 0.5·x·y²)` 全程只有乘法，没有除法；3 次后相对误差约 1e-10。
 /// 调用方仍须先判输入是否有限；这里的 `NaN → 0` 只服务数值原语，不是控制路径的
 /// 故障兜底。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 || x.is_nan() {

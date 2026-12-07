@@ -67,3 +67,32 @@ SECTIONS
         KEEP(*(.uninit.blackbox .uninit.blackbox.*));
     } > SRAM2
 } INSERT AFTER .bss;
+
+/* 20 kHz hot loop in CCM-SRAM (0 wait state, I/D-code bus).
+ *
+ * Inserted after `.got` (the last output section in cortex-m-rt's link.x) so no
+ * later `__sheap` / `_stack_end` / `__ebss` assignment observes the CCM location
+ * counter.  Inserting after `.bss` would drag `__ebss` into CCMRAM and make the
+ * reset handler zero a 128 MB span; do not do that.
+ *
+ * LMA lives in FLASH (AT> FLASH), so the reset copy routine in
+ * `bsp::motor::service_ccm` can copy `_siccmram -> _sccmram` before any
+ * `.ccmram` symbol is called.  The `.ccmram` payload is part of the flash image
+ * (llvm-objcopy -O binary covers the LMA range).
+ */
+SECTIONS
+{
+    .ccmram : ALIGN(4)
+    {
+        _sccmram = .;
+        /* 4 字节占位：`_sccmram` 与第一个热函数同地址时，objdump 会把函数体标成
+         * 链接符号，导致 `stack` 查不到 `run_fast_step` 的 `.stack_sizes` 记录。
+         * 占位把函数推到 +4，`_sccmram` 仍指向 CCM-SRAM 起点。 */
+        LONG(0);
+        *(.ccmram .ccmram.*);
+        . = ALIGN(4);
+        _eccmram = .;
+    } > CCMRAM AT> FLASH
+} INSERT AFTER .got;
+
+_siccmram = LOADADDR(.ccmram);

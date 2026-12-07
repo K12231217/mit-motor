@@ -452,6 +452,7 @@ fn size() -> Result<(), String> {
 
     let llvm_size = tool(&bin, "llvm-size")?;
     let objcopy = tool(&bin, "llvm-objcopy")?;
+    let objdump = tool(&bin, "llvm-objdump")?;
 
     let out = Command::new(&llvm_size)
         .args(["-A", elf])
@@ -484,8 +485,37 @@ fn size() -> Result<(), String> {
         .len();
     let _ = std::fs::remove_file(&tmp);
 
-    let flash = flash_len()?;
+    // `.ccmram` 的 VMA 在 CCM-SRAM、LMA 在 FLASH；objcopy -O binary 按 LMA 生成镜像，
+    // 因此它的 Flash 负载必须被 image 覆盖，不能只按 VMA 看 `.text` 缩小就以为省了 Flash。
+    let header = Command::new(&objdump)
+        .args(["-h", elf])
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", objdump.display()))?;
+    if !header.status.success() {
+        return Err("llvm-objdump -h failed".to_string());
+    }
+    let mut ccmram: Option<(u64, u64, u64)> = None; // (vma, lma, size)
+    for line in String::from_utf8_lossy(&header.stdout).lines() {
+        let mut it = line.split_whitespace();
+        let (Some(_idx), Some(name), Some(size), Some(vma), Some(lma)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        if name != ".ccmram" {
+            continue;
+        }
+        let parse = |s: &str| {
+            u64::from_str_radix(s, 16).map_err(|_| format!("invalid .ccmram header field `{s}`"))
+        };
+        ccmram = Some((parse(vma)?, parse(lma)?, parse(size)?));
+    }
+
+    let (flash_origin, flash) = memory_region("FLASH")?;
+    let (ccm_origin, ccm_len) = memory_region("CCMRAM")?;
+    let (ccm_vma, ccm_lma, ccm_size) = ccmram.unwrap_or((ccm_origin, flash_origin, 0));
     let pct = |n: u64| 100.0 * n as f64 / flash as f64;
+    let ccm_pct = 100.0 * ccm_size as f64 / ccm_len as f64;
 
     println!("flash region   {:>12} B  ({})", group(flash), kib(flash));
     println!(
@@ -497,6 +527,12 @@ fn size() -> Result<(), String> {
     for (name, n) in &sections {
         println!("  {name:<8}   {:>12} B", group(*n));
     }
+    println!(
+        "  .ccmram    {:>12} B  ({:.1} % of {} CCM-SRAM; vma=0x{ccm_vma:08x} lma=0x{ccm_lma:08x})",
+        group(ccm_size),
+        ccm_pct,
+        kib(ccm_len)
+    );
     if image > flash {
         return Err(format!(
             "image exceeds the {} region by {} B",
@@ -504,30 +540,95 @@ fn size() -> Result<(), String> {
             group(image - flash)
         ));
     }
+    if ccm_size > ccm_len {
+        return Err(format!(
+            ".ccmram ({} B) exceeds the {} CCM-SRAM region by {} B",
+            group(ccm_size),
+            kib(ccm_len),
+            group(ccm_size - ccm_len)
+        ));
+    }
+    if ccm_size > 0 {
+        if ccm_vma < ccm_origin || ccm_vma + ccm_size > ccm_origin + ccm_len {
+            return Err(format!(
+                ".ccmram vma 0x{ccm_vma:08x}+{} B is outside CCM-SRAM 0x{ccm_origin:08x}+{} B",
+                group(ccm_size),
+                group(ccm_len)
+            ));
+        }
+        if ccm_lma < flash_origin || ccm_lma + ccm_size > flash_origin + flash {
+            return Err(format!(
+                ".ccmram lma 0x{ccm_lma:08x}+{} B is outside FLASH 0x{flash_origin:08x}+{} B",
+                group(ccm_size),
+                group(flash)
+            ));
+        }
+        let covered = ccm_lma - flash_origin + ccm_size;
+        if image < covered {
+            return Err(format!(
+                "flash image {} B does not cover .ccmram LMA payload ending at +{} B (objcopy -O binary omitted it)",
+                group(image),
+                group(covered)
+            ));
+        }
+    }
     Ok(())
 }
 
-fn flash_len() -> Result<u64, String> {
+/// 解析 `memory.x` 中某个区域的 `(ORIGIN, LENGTH)`。
+fn memory_region(name: &str) -> Result<(u64, u64), String> {
     let path = Path::new(FW).join("memory.x");
     let src = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     for line in src.lines() {
-        if !line.trim_start().starts_with("FLASH") {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with(name) {
             continue;
         }
-        let Some(idx) = line.find("LENGTH") else {
+        let rest = &trimmed[name.len()..];
+        // 防止 `FLASH` 误匹配 `FLASH_BANK2`。
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
             continue;
-        };
-        let digits: String = line[idx..]
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(k) = digits.parse::<u64>() {
-            return Ok(k * 1024);
         }
+        let origin = memory_value(rest, "ORIGIN")?;
+        let len = memory_value(rest, "LENGTH")?;
+        return Ok((origin, len));
     }
-    Err("no FLASH ... LENGTH = <n>K line in software/firmware/memory.x".to_string())
+    Err(format!("no `{name}` region in {}", path.display()))
+}
+
+fn memory_value(text: &str, key: &str) -> Result<u64, String> {
+    let idx = text
+        .find(key)
+        .ok_or_else(|| format!("memory region missing `{key}`: {text}"))?;
+    let after = &text[idx + key.len()..];
+    let eq = after
+        .find('=')
+        .ok_or_else(|| format!("memory region missing `{key} =`: {text}"))?;
+    let val = after[eq + 1..].trim_start();
+    let end = val
+        .find(|c: char| c == ',' || c.is_whitespace())
+        .unwrap_or(val.len());
+    let token = &val[..end];
+    if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid `{key}` value `{token}`"));
+    }
+    let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n = digits
+        .parse::<u64>()
+        .map_err(|_| format!("invalid `{key}` value `{token}`"))?;
+    let mult = if token.ends_with('K') || token.ends_with('k') {
+        1024
+    } else if token.ends_with('M') || token.ends_with('m') {
+        1024 * 1024
+    } else {
+        1
+    };
+    Ok(n * mult)
 }
 
 fn flash() -> Result<(), TaskError> {

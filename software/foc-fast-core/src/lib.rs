@@ -8,7 +8,9 @@
 //! [`contracts::ClampedModulation`]：非法外设或校准调用在编译期不可达。
 
 #![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
+// 不使用 `forbid(unsafe_code)`：Rust 1.93 把函数上的 `link_section` 归入
+// `unsafe_code` lint，而 20 kHz 热路径需要 `#[link_section = ".ccmram.text"]`。
+// 纯计算约束仍由 `cargo xtask arch` I2（扫描本 crate 的危险令牌）机械保证。
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 #![deny(clippy::indexing_slicing)]

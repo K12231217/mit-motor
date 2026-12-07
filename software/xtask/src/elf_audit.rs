@@ -46,8 +46,15 @@ struct FnInfo {
     insns: usize,
     callees: BTreeSet<String>,
     indirect_calls: usize,
+    /// 链接器长跳 veneer 的静态目标地址（`movw r12` + `movt r12` + `bx r12`），保留 Thumb 位。
+    veneer_target: Option<u64>,
+    /// veneer 目标解析出的符号名；未解析时为 `None`。
+    veneer_target_sym: Option<String>,
     disasm: String,
 }
+
+/// 未解析的长跳 veneer 目标占位前缀（命中即 FAIL，绝不静默跳过）。
+const UNRESOLVED_VENEER_PREFIX: &str = "__ccmram_audit_unresolved_veneer_";
 
 /// 基线快照（`audit --save-baseline` 生成）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,8 +130,23 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
 
     // 2. 反汇编整份 .text（mangled 用于精确边匹配），再通过 llvm-nm 取 demangled 名称。
     let raw_disasm = run_capture(&objdump, &["-d", elf_str(&elf)?])?;
-    let demangled_map = read_demangled_map(&nm, &elf)?;
-    let graph = parse_objdump_functions(&raw_disasm, &demangled_map);
+    let (mangled_map, demangled_map, function_names) = read_symbol_maps(&nm, &elf)?;
+    let graph = parse_objdump_functions(&raw_disasm, &mangled_map, &demangled_map, &function_names);
+
+    let unresolved = unresolved_veneers(&graph);
+    if !unresolved.is_empty() {
+        return Err(format!(
+            "audit FAIL: 长跳 veneer 目标无法解析成符号（CCM-SRAM 会变成审计盲区）：{}",
+            unresolved.join("; ")
+        ));
+    }
+    let illegal = illegal_veneer_targets(&graph);
+    if !illegal.is_empty() {
+        return Err(format!(
+            "audit FAIL: 长跳 veneer 目标越界：{}",
+            illegal.join("; ")
+        ));
+    }
 
     let Some(entry) = graph.get(ISR_ENTRY) else {
         return Err(format!(
@@ -218,6 +240,44 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
             let label = info.map(|f| f.demangled.as_str()).unwrap_or(sym.as_str());
             let depth = chain.len().saturating_sub(1);
             println!("    [d={depth}] {bytes:>5} B  {insns:>4} insns  {label}");
+        }
+
+        let veneers: Vec<&FnInfo> = paths
+            .keys()
+            .filter_map(|sym| graph.get(sym))
+            .filter(|info| info.veneer_target.is_some())
+            .collect();
+        if !veneers.is_empty() {
+            println!("  long-branch veneers (followed, not treated as indirect):");
+            for info in veneers {
+                if let Some(raw) = info.veneer_target {
+                    let target = info
+                        .veneer_target_sym
+                        .as_deref()
+                        .and_then(|sym| graph.get(sym))
+                        .map(|f| f.demangled.as_str())
+                        .or(info.veneer_target_sym.as_deref())
+                        .unwrap_or("?");
+                    println!("    {} -> {} @ 0x{:08x}", info.demangled, target, raw & !1);
+                }
+            }
+        }
+
+        let ccm: Vec<(&str, &Vec<String>)> = paths
+            .iter()
+            .filter(|(sym, _)| {
+                graph
+                    .get(*sym)
+                    .is_some_and(|info| (0x1000_0000..0x1000_8000).contains(&info.addr))
+            })
+            .map(|(sym, chain)| (sym.as_str(), chain))
+            .collect();
+        if !ccm.is_empty() {
+            println!("  CCM-SRAM reachable call chains:");
+            for (sym, chain) in ccm {
+                let label = graph.get(sym).map(|f| f.demangled.as_str()).unwrap_or(sym);
+                println!("    {label}  <= {}", format_chain(chain, &graph));
+            }
         }
 
         if let Some(base) = load_baseline(Path::new(AUDIT_BASELINE_PATH)) {
@@ -469,11 +529,26 @@ pub fn run_stack(args: &[String]) -> Result<(), String> {
     let frame_sizes = parse_stack_sizes(&stack_out);
 
     let raw_disasm = run_capture(&objdump, &["-d", elf_str(&stack_elf)?])?;
-    let demangled_map = read_demangled_map(&nm, &stack_elf)?;
-    let graph = parse_objdump_functions(&raw_disasm, &demangled_map);
+    let (mangled_map, demangled_map, function_names) = read_symbol_maps(&nm, &stack_elf)?;
+    let graph = parse_objdump_functions(&raw_disasm, &mangled_map, &demangled_map, &function_names);
 
     if !graph.contains_key(ISR_ENTRY) {
         return Err(format!("stack-sizes ELF 缺少 `{ISR_ENTRY}`"));
+    }
+
+    let unresolved = unresolved_veneers(&graph);
+    if !unresolved.is_empty() {
+        return Err(format!(
+            "stack FAIL: 长跳 veneer 目标无法解析（栈深链会断在 CCM-SRAM 入口）：{}",
+            unresolved.join("; ")
+        ));
+    }
+    let illegal = illegal_veneer_targets(&graph);
+    if !illegal.is_empty() {
+        return Err(format!(
+            "stack FAIL: 长跳 veneer 目标越界：{}",
+            illegal.join("; ")
+        ));
     }
 
     let paths = reachable_paths(&graph, ISR_ENTRY);
@@ -874,16 +949,37 @@ fn parse_stack_sizes(text: &str) -> BTreeMap<String, u64> {
 }
 
 /// 解析已链接 ELF 的 `llvm-objdump -d <elf>` 构建函数表与直接调用边。
+///
+/// 已链接 ELF 会在 Flash ↔ CCM-SRAM 之间插入长跳 veneer（`movw r12/movt r12/bx r12`）；
+/// 这里把 veneer 的静态目标解析成真实符号并加入调用边，保证 `audit` 与 `stack`
+/// 继续穿透到 CCM-SRAM，而不是把 `bx r12` 当成间接调用或断链。
 fn parse_objdump_functions(
     disasm: &str,
+    mangled_by_addr: &BTreeMap<u64, String>,
     demangled_by_addr: &BTreeMap<u64, String>,
+    function_names: &BTreeSet<String>,
 ) -> BTreeMap<String, FnInfo> {
-    parse_objdump_inner(disasm, |addr, sym| {
-        demangled_by_addr
-            .get(&addr)
-            .cloned()
-            .unwrap_or_else(|| sym.to_string())
-    })
+    parse_objdump_inner(
+        disasm,
+        |addr, sym| {
+            // 链接脚本符号（如 `_sccmram`）可能与函数同地址并成为 objdump 标签；
+            // 只在这种情况下改用 nm 的真实函数名，避免把链接符号当成函数。
+            let mangled = if function_names.contains(sym) {
+                sym.to_string()
+            } else {
+                mangled_by_addr
+                    .get(&addr)
+                    .cloned()
+                    .unwrap_or_else(|| sym.to_string())
+            };
+            let demangled = demangled_by_addr
+                .get(&addr)
+                .cloned()
+                .unwrap_or_else(|| mangled.clone());
+            (mangled, demangled)
+        },
+        true,
+    )
 }
 
 /// 解析未链接 `.o` 的 `llvm-objdump -d -r <obj>`（各 section 地址均从 0 起，按 mangled 名查 demangled）。
@@ -891,17 +987,23 @@ fn parse_objdump_object(
     disasm: &str,
     demangled_by_mangled: &BTreeMap<String, String>,
 ) -> BTreeMap<String, FnInfo> {
-    parse_objdump_inner(disasm, |_addr, sym| {
-        demangled_by_mangled
-            .get(sym)
-            .cloned()
-            .unwrap_or_else(|| sym.to_string())
-    })
+    parse_objdump_inner(
+        disasm,
+        |_addr, sym| {
+            let demangled = demangled_by_mangled
+                .get(sym)
+                .cloned()
+                .unwrap_or_else(|| sym.to_string());
+            (sym.to_string(), demangled)
+        },
+        false,
+    )
 }
 
 fn parse_objdump_inner(
     disasm: &str,
-    resolve_demangled: impl Fn(u64, &str) -> String,
+    resolve: impl Fn(u64, &str) -> (String, String),
+    linked: bool,
 ) -> BTreeMap<String, FnInfo> {
     let mut map: BTreeMap<String, FnInfo> = BTreeMap::new();
     let mut current: Option<FnInfo> = None;
@@ -910,21 +1012,21 @@ fn parse_objdump_inner(
     for line in disasm.lines() {
         if let Some((addr, sym)) = parse_fn_header(line) {
             if let Some(mut prev) = current.take() {
-                if last_end_addr >= prev.addr {
-                    prev.size_bytes = last_end_addr - prev.addr;
-                }
+                finalize_fn(&mut prev, last_end_addr, linked);
                 map.insert(prev.mangled.clone(), prev);
             }
-            let demangled = resolve_demangled(addr, &sym);
+            let (mangled, demangled) = resolve(addr, &sym);
             last_end_addr = addr;
             current = Some(FnInfo {
                 addr,
-                mangled: sym,
+                mangled,
                 demangled,
                 size_bytes: 0,
                 insns: 0,
                 callees: BTreeSet::new(),
                 indirect_calls: 0,
+                veneer_target: None,
+                veneer_target_sym: None,
                 disasm: String::new(),
             });
             continue;
@@ -962,13 +1064,154 @@ fn parse_objdump_inner(
     }
 
     if let Some(mut prev) = current.take() {
-        if last_end_addr >= prev.addr {
-            prev.size_bytes = last_end_addr - prev.addr;
-        }
+        finalize_fn(&mut prev, last_end_addr, linked);
         map.insert(prev.mangled.clone(), prev);
     }
 
+    if linked {
+        resolve_veneers(&mut map);
+    }
     map
+}
+
+/// 计算函数尺寸；链接后的 ELF 里再识别长跳 veneer 并清掉其伪调用边/间接调用计数。
+fn finalize_fn(info: &mut FnInfo, last_end_addr: u64, linked: bool) {
+    if last_end_addr >= info.addr {
+        info.size_bytes = last_end_addr - info.addr;
+    }
+    if !linked {
+        return;
+    }
+    let Some(target) = detect_veneer(&info.disasm) else {
+        return;
+    };
+    info.veneer_target = Some(target);
+    // veneer 的 `bx r12` 是链接器生成的静态跳转，不是间接调用；后面的填充字节
+    // 还可能被反汇编成伪指令（如 `bmi`），所以清空解析阶段收集的所有调用边。
+    info.indirect_calls = 0;
+    info.callees.clear();
+}
+
+/// 识别 `movw r12, #lo; movt r12, #hi; bx r12` 固定序列并返回静态目标地址。
+fn detect_veneer(disasm: &str) -> Option<u64> {
+    let mut insns = disasm.lines().filter_map(parse_insn_line);
+    let (_, _, m0, o0) = insns.next()?;
+    let (_, _, m1, o1) = insns.next()?;
+    let (_, _, m2, o2) = insns.next()?;
+    if mnemonic_base(m0) != "movw" || mnemonic_base(m1) != "movt" || mnemonic_base(m2) != "bx" {
+        return None;
+    }
+    if !is_r12(o0) || !is_r12(o1) || !is_r12(o2) {
+        return None;
+    }
+    let lo = parse_immediate(o0)?;
+    let hi = parse_immediate(o1)?;
+    Some((hi << 16) | lo)
+}
+
+fn mnemonic_base(mnemonic: &str) -> &str {
+    mnemonic.split('.').next().unwrap_or(mnemonic)
+}
+
+/// `r12, #0x1234` → true；接受 LLVM 的 `r12` 与 ARM 别名 `ip`。
+fn is_r12(operands: &str) -> bool {
+    let op = operands.split('@').next().unwrap_or(operands).trim();
+    let reg = op.split(',').next().unwrap_or(op).trim();
+    reg == "r12" || reg == "ip"
+}
+
+/// 从 `r12, #0x1234` 中取 `#` 后的 16 位立即数。
+fn parse_immediate(operands: &str) -> Option<u64> {
+    let (_, rest) = operands.split_once('#')?;
+    let token = rest
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()?
+        .trim();
+    let parsed = if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()?
+    } else {
+        token.parse::<u64>().ok()?
+    };
+    (parsed <= u32::from(u16::MAX) as u64).then_some(parsed)
+}
+
+/// 把 veneer 的静态目标地址解析成函数符号；未解析的目标写成显式占位符，由调用方 FAIL。
+fn resolve_veneers(map: &mut BTreeMap<String, FnInfo>) {
+    let ranges: Vec<(u64, u64, String)> = map
+        .values()
+        .map(|f| (f.addr, f.size_bytes, f.mangled.clone()))
+        .collect();
+
+    for info in map.values_mut() {
+        let Some(raw) = info.veneer_target else {
+            continue;
+        };
+        // `bx r12` 的目标带 Thumb 位；查符号时清掉。
+        let target = raw & !1;
+        let resolved = ranges
+            .iter()
+            .find(|(addr, _, _)| *addr == target)
+            .or_else(|| {
+                ranges.iter().find(|(addr, size, _)| {
+                    target > *addr && target < addr.saturating_add((*size).max(1))
+                })
+            })
+            .map(|(_, _, sym)| sym.clone());
+
+        match resolved {
+            Some(sym) => {
+                info.callees.insert(sym.clone());
+                info.veneer_target_sym = Some(sym);
+            }
+            None => {
+                info.callees
+                    .insert(format!("{UNRESOLVED_VENEER_PREFIX}0x{target:x}"));
+            }
+        }
+    }
+}
+
+/// 收集未解析的 veneer 目标（`audit` / `stack` 都必须 FAIL，不能把 CCM-SRAM 变成盲区）。
+fn unresolved_veneers(graph: &BTreeMap<String, FnInfo>) -> Vec<String> {
+    let mut hits = Vec::new();
+    for info in graph.values() {
+        for callee in &info.callees {
+            if callee.starts_with(UNRESOLVED_VENEER_PREFIX) {
+                hits.push(format!(
+                    "{} -> {}",
+                    info.demangled,
+                    callee.trim_start_matches(UNRESOLVED_VENEER_PREFIX)
+                ));
+            }
+        }
+    }
+    hits
+}
+
+/// veneer 目标必须落在 Flash bank 1 或 CCM-SRAM 的合法符号区间。
+fn veneer_target_in_legal_region(raw: u64) -> bool {
+    let addr = raw & !1;
+    (0x0800_0000..0x0801_0000).contains(&addr) || (0x1000_0000..0x1000_8000).contains(&addr)
+}
+
+/// 收集越界的 veneer 目标（例如链接脚本把热路径放到未声明的内存）。
+fn illegal_veneer_targets(graph: &BTreeMap<String, FnInfo>) -> Vec<String> {
+    graph
+        .values()
+        .filter_map(|info| {
+            let raw = info.veneer_target?;
+            (!veneer_target_in_legal_region(raw)).then(|| {
+                format!(
+                    "{} -> 0x{:08x} (outside Flash bank 1 / CCM-SRAM)",
+                    info.demangled,
+                    raw & !1
+                )
+            })
+        })
+        .collect()
 }
 
 fn parse_reloc_call_target(line: &str) -> Option<String> {
@@ -1148,22 +1391,43 @@ fn format_chain(chain: &[String], graph: &BTreeMap<String, FnInfo>) -> String {
         .join(" -> ")
 }
 
-fn read_demangled_map(nm: &Path, elf: &Path) -> Result<BTreeMap<u64, String>, String> {
-    let out = run_capture(nm, &["--demangle", elf_str(elf)?])?;
-    let mut map = BTreeMap::new();
-    for line in out.lines() {
-        let mut it = line.splitn(3, ' ');
-        let (Some(addr_str), Some(kind), Some(name)) = (it.next(), it.next(), it.next()) else {
+type SymbolMaps = (
+    BTreeMap<u64, String>,
+    BTreeMap<u64, String>,
+    BTreeSet<String>,
+);
+
+fn read_symbol_maps(nm: &Path, elf: &Path) -> Result<SymbolMaps, String> {
+    let raw = run_capture(nm, &["-n", elf_str(elf)?])?;
+    let dem = run_capture(nm, &["-n", "--demangle", elf_str(elf)?])?;
+    let mut mangled_by_addr = BTreeMap::new();
+    let mut demangled_by_addr = BTreeMap::new();
+    let mut function_names = BTreeSet::new();
+    for (r, d) in raw.lines().zip(dem.lines()) {
+        let Some((addr, kind, name)) = parse_nm_line(r) else {
             continue;
         };
         if !matches!(kind, "T" | "t" | "W" | "w") {
             continue;
         }
-        if let Ok(addr) = u64::from_str_radix(addr_str.trim(), 16) {
-            map.entry(addr).or_insert_with(|| name.trim().to_string());
-        }
+        let demangled_name = parse_nm_line(d).map(|(_, _, n)| n).unwrap_or(name);
+        mangled_by_addr
+            .entry(addr)
+            .or_insert_with(|| name.to_string());
+        demangled_by_addr
+            .entry(addr)
+            .or_insert_with(|| demangled_name.to_string());
+        function_names.insert(name.to_string());
     }
-    Ok(map)
+    Ok((mangled_by_addr, demangled_by_addr, function_names))
+}
+
+fn parse_nm_line(line: &str) -> Option<(u64, &str, &str)> {
+    let mut it = line.splitn(3, ' ');
+    let addr = u64::from_str_radix(it.next()?.trim(), 16).ok()?;
+    let kind = it.next()?;
+    let name = it.next()?.trim();
+    (!name.is_empty()).then_some((addr, kind, name))
 }
 
 /// 针对 `.o` 文件建立 `mangled -> demangled` 映射（行号配对，避免多 section 同为地址 0 冲突）。
@@ -1397,12 +1661,12 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
         banned_symbol_reason, check_symbol_audit_quota, check_symbol_stack_quota,
         parse_objdump_functions, parse_objdump_object, parse_stack_sizes, reachable_paths,
-        sha256_hex, worst_case_stack,
+        sha256_hex, unresolved_veneers, worst_case_stack,
     };
     use crate::policy::Quotas;
 
@@ -1435,7 +1699,7 @@ mod tests {
         demangled.insert(0x08002abc, "helper_ok".to_string());
         demangled.insert(0x08006000, "core::fmt::write".to_string());
 
-        let graph = parse_objdump_functions(disasm, &demangled);
+        let graph = parse_objdump_functions(disasm, &BTreeMap::new(), &demangled, &BTreeSet::new());
         assert_eq!(graph["TIM1_UP_TIM16"].insns, 4);
         assert_eq!(graph["TIM1_UP_TIM16"].size_bytes, 10);
         assert_eq!(graph["TIM1_UP_TIM16"].indirect_calls, 0);
@@ -1506,6 +1770,64 @@ mod tests {
     }
 
     #[test]
+    fn long_branch_veneer_is_followed_into_ccmram_and_not_indirect() {
+        let disasm = "\
+08000230 <TIM1_UP_TIM16>:
+ 8000230: f000 f800    \tbl\t0x8001000 <__Thumbv7ABSLongThunk_ccm>
+ 8000234: 4770         \tbx\tlr
+
+08001000 <__Thumbv7ABSLongThunk_ccm>:
+ 8001000: f240 0c01    \tmovw\tr12, #0x1
+ 8001004: f2c1 0c00    \tmovt\tr12, #0x1000
+ 8001008: 4760         \tbx\tr12
+ 800100a: d4d4         \tbmi\t0x8000f00 <bogus_padding>
+
+10000000 <ccm_hot>:
+10000000: 4770         \tbx\tlr
+";
+        let graph =
+            parse_objdump_functions(disasm, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
+        let thunk = &graph["__Thumbv7ABSLongThunk_ccm"];
+        assert_eq!(thunk.veneer_target, Some(0x1000_0001));
+        assert_eq!(thunk.veneer_target_sym.as_deref(), Some("ccm_hot"));
+        assert_eq!(thunk.indirect_calls, 0);
+        assert!(thunk.callees.contains("ccm_hot"));
+        assert!(!thunk.callees.contains("bogus_padding"));
+
+        let paths = reachable_paths(&graph, "TIM1_UP_TIM16");
+        assert_eq!(
+            paths["ccm_hot"],
+            vec!["TIM1_UP_TIM16", "__Thumbv7ABSLongThunk_ccm", "ccm_hot"]
+        );
+
+        let mut frames = BTreeMap::new();
+        frames.insert("TIM1_UP_TIM16".to_string(), 100);
+        frames.insert("ccm_hot".to_string(), 80);
+        let worst = worst_case_stack(&graph, &frames, "TIM1_UP_TIM16").expect("acyclic");
+        assert_eq!(worst.total_bytes, 180);
+        assert!(worst.path.iter().any(|s| s == "ccm_hot"));
+    }
+
+    #[test]
+    fn unresolved_long_branch_veneer_is_a_hard_failure() {
+        let disasm = "\
+08000230 <TIM1_UP_TIM16>:
+ 8000230: f000 f800    \tbl\t0x8001000 <__Thumbv7ABSLongThunk_missing>
+ 8000234: 4770         \tbx\tlr
+
+08001000 <__Thumbv7ABSLongThunk_missing>:
+ 8001000: f240 0c01    \tmovw\tr12, #0x1
+ 8001004: f2c1 0c20    \tmovt\tr12, #0x2000
+ 8001008: 4760         \tbx\tr12
+";
+        let graph =
+            parse_objdump_functions(disasm, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
+        let unresolved = unresolved_veneers(&graph);
+        assert_eq!(unresolved.len(), 1);
+        assert!(unresolved[0].contains("0x20000000"));
+    }
+
+    #[test]
     fn stack_sizes_parser_and_worst_case_catches_overbudget_callee() {
         let readobj = "\
 StackSizes [
@@ -1536,7 +1858,8 @@ StackSizes [
  800506c: 4770         \tbx\tlr
 ";
         let frames = parse_stack_sizes(readobj);
-        let graph = parse_objdump_functions(disasm, &BTreeMap::new());
+        let graph =
+            parse_objdump_functions(disasm, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
         let worst = worst_case_stack(&graph, &frames, "TIM1_UP_TIM16").expect("acyclic");
         assert_eq!(worst.total_bytes, 104 + 472);
         assert_eq!(worst.path, vec!["TIM1_UP_TIM16", "gain_step"]);

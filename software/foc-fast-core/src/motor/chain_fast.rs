@@ -71,6 +71,7 @@ impl FastLoop {
     }
 
     /// 更新采样零位/标度参数（例如低优先级标定完成后通过快照同步）。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     pub fn set_sense(&mut self, sense: SenseParams) {
         self.sense = sense;
     }
@@ -78,6 +79,7 @@ impl FastLoop {
     /// 用已发布标定快照同时更新采样参数与收敛标志。
     ///
     /// 只有 `generation > 0` 且 CRC 自洽的快照才算收敛；死区补偿严格以该标志为门。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     pub fn set_calibration(&mut self, cal: &ActiveCalibration) {
         self.sense = SenseParams::from_active_calibration(cal);
         self.calib_converged = cal.generation > 0 && cal.is_valid();
@@ -94,6 +96,7 @@ impl FastLoop {
     }
 
     /// 执行一拍纯 FOC 状态转移；输入非法或母线归一化失败时清积分并返回 `None`。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline]
     pub fn step(&mut self, input: FastInput) -> Option<FastOutput> {
         let phase_i = currents(&self.sense, input.code);
@@ -118,6 +121,7 @@ impl FastLoop {
     /// 同 [`Self::step`]，但在标定收敛后叠加三相死区补偿。
     ///
     /// 补偿状态在 `FastLoop` 内跨拍保持；未收敛时 [`apply_deadtime_comp`] 原样返回占空比。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline]
     pub fn step_with_deadtime(
         &mut self,

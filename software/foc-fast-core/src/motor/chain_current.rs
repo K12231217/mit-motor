@@ -140,6 +140,7 @@ impl CurrentLoop {
     /// 控制律顺序固定：PI → 交叉解耦 → 反电势前馈 → 电压圆限幅 → 积分器反算。
     /// `omega_e_rad_s` 是电角速度（`[INFERENCE]` 由编码器/观测器提供），`vbus_v` 必须
     /// 为正且有限。输入非法时清零积分并返回零电压。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline]
     pub fn current_loop(
         &mut self,
@@ -194,6 +195,7 @@ impl CurrentLoop {
 }
 
 /// 饱和分支：只有 q 轴装不下时才进来，放在冷段避免污染热路径 I-cache。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[cold]
 #[inline(never)]
 fn clamp_vq_saturated(vq_unclamped: f32, remaining_v2: f32) -> f32 {
@@ -218,6 +220,7 @@ fn clamp_symmetric(x: f32, limit: f32) -> f32 {
 }
 
 /// 入口唯一一次有限性检查。
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 fn inputs_valid(i_dq: Dq, target: DqTarget, omega_e_rad_s: f32, vbus_v: f32, dt_s: f32) -> bool {
     i_dq.d_amps.is_finite()
         && i_dq.q_amps.is_finite()
