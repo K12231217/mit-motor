@@ -9,14 +9,6 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::{collect_rs, rel};
 
-const SCAN_ROOTS: [&str; 6] = [
-    "software/contracts/src",
-    "software/foc-fast-core/src",
-    "software/bsp/src",
-    "software/algorithms/src",
-    "software/motor-safety/src",
-    "software/firmware/src",
-];
 const COMMENT_EXTRA_ROOTS: [&str; 2] = ["software/sim-replay/src", "software/sim-replay/tests"];
 const ARCH_DOC: &str = "docs/software-architecture.md";
 const REGISTRY_START: &str = "<!-- module-registry:start -->";
@@ -397,8 +389,7 @@ fn scan_comment_source(path: &str, src: &str, hits: &mut Vec<String>) {
 /// 不做"自动生成 FEATURE_MAP"：那会造出第二份架构真源（PRE-10）。这里只查
 /// "新文件是否写进了唯一真源"，文档腐烂在新增文件那一刻就报错。
 fn check_module_docs() -> CheckResult {
-    let doc = std::fs::read_to_string(ARCH_DOC)
-        .map_err(|e| (format!("无法读取 {ARCH_DOC}"), vec![e.to_string()]))?;
+    let doc = read(Path::new(ARCH_DOC))?;
     let files = rust_files()?;
 
     let mut dirs: Vec<String> = files
@@ -453,8 +444,7 @@ struct ModuleRow {
 /// 这条检查把"名字没有第二种选择"变成机器判据：重复 ID、非法角色、两个模块抢同一文件
 /// 都直接 FAIL。
 fn check_module_registry() -> CheckResult {
-    let doc = std::fs::read_to_string(ARCH_DOC)
-        .map_err(|e| (format!("无法读取 {ARCH_DOC}"), vec![e.to_string()]))?;
+    let doc = read(Path::new(ARCH_DOC))?;
     let rows = parse_module_registry(&doc)?;
     let files = rust_files()?;
 
@@ -758,7 +748,7 @@ fn is_separator(text: &str) -> bool {
 
 fn rust_files() -> Result<Vec<PathBuf>, (String, Vec<String>)> {
     let mut files = Vec::new();
-    for root in SCAN_ROOTS {
+    for root in crate::fs::FIRMWARE_SRC_ROOTS {
         collect_rs(Path::new(root), &mut files)
             .map_err(|e| (format!("无法扫描 {root}"), vec![e.to_string()]))?;
     }
@@ -861,14 +851,15 @@ fn check_control_docs() -> CheckResult {
         ));
     }
 
-    for ws in crate::WORKSPACE_DIRS {
-        let lock = Path::new(ws).join("Cargo.lock");
+    for ws in crate::WORKSPACES {
+        let dir = ws.dir;
+        let lock = Path::new(dir).join("Cargo.lock");
         if !lock.is_file() {
             hits.push(format!(
-                "workspace `{ws}` 缺少 Cargo.lock（`--locked` 无法可复现构建）"
+                "workspace `{dir}` 缺少 Cargo.lock（`--locked` 无法可复现构建）"
             ));
         }
-        let gi = Path::new(ws).join(".gitignore");
+        let gi = Path::new(dir).join(".gitignore");
         if let Ok(text) = std::fs::read_to_string(&gi) {
             if text
                 .lines()

@@ -12,7 +12,7 @@ use super::math::DET_EPS;
 use crate::motor::config_policy as policy;
 use crate::motor::service_math::{sqrt_f32, SQRT3};
 
-/// 正规方程的共享状态。`GainAccum` / `GroupWindow` / `HalfWindow` 都只包这一份。
+/// 正规方程的共享状态。`GainAccum` / `GroupWindow` / 半窗都只包这一份。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Regressor {
     /// 信息矩阵 `S = Σ w·φφᵀ`，行主序 `[s00, s01, s10, s11]`。
@@ -101,6 +101,11 @@ impl Regressor {
         let [t0, t1] = theta;
         let residual = y - (sb * t0 + sc * t1);
         self.sse = lambda * self.sse + residual * residual;
+    }
+
+    /// 半窗专用：单位权重、无遗忘。`θ` 只影响 `sse`，半窗只用解与逆，不消费残差。
+    pub(crate) fn push_unit(&mut self, s_lsb: [f32; 3]) {
+        self.push(s_lsb, 1.0, [1.0, 1.0], 1.0, None);
     }
 
     /// 解 2×2 正规方程，返回 `(g_b, g_c)`；`det(S)` 不足或非有限时 `None`。
@@ -276,11 +281,6 @@ impl GainAccum {
         self.reg.pred_pp(self.do2)
     }
 
-    /// 有效样本数 `N_eq`。
-    pub fn n_eq(&self) -> u32 {
-        self.reg.n_eq()
-    }
-
     // 把通过 Commit Gate 的组窗并入主累加器：组间按 `G` 拍遗忘一次，组内无遗忘。
     // 结构门的 a0/a1/R 快照取本组，`pred` 的 `s_rms` 与 `z²` 都定义在完整组窗上。
     pub(super) fn absorb_group(&mut self, group: &Regressor, decay: f32) {
@@ -318,31 +318,8 @@ impl GainAccum {
     }
 }
 
-/// 半组窗（χ² 用）：普通求和，不带 λ 遗忘。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct HalfWindow {
-    pub(super) reg: Regressor,
-}
-
-impl HalfWindow {
-    pub(super) const fn empty() -> Self {
-        Self {
-            reg: Regressor::empty(),
-        }
-    }
-
-    pub(super) fn push(&mut self, s_lsb: [f32; 3], weight: f32) {
-        self.reg.push(s_lsb, weight, [1.0, 1.0], 1.0, None);
-    }
-
-    pub(super) fn solve(&self) -> Option<(f32, f32)> {
-        self.reg.solve()
-    }
-
-    pub(super) fn inv(&self) -> Option<[f32; 4]> {
-        invert_2x2(self.reg.s)
-    }
-}
+/// 半组窗（χ² 用）：普通求和，不带 λ 遗忘，也没有自己的状态——直接复用 [`Regressor`]。
+pub(super) type HalfWindow = Regressor;
 
 /// 当前组窗：`G` 拍独立累加器，**不带遗忘因子**，与主 [`GainAccum`] 完全隔离。
 ///
@@ -392,9 +369,9 @@ impl GroupWindow {
         let n = self.accum.groups;
         let half = group_samples / 2;
         if n <= half {
-            self.half_a.push(s_lsb, 1.0);
+            self.half_a.push_unit(s_lsb);
         } else {
-            self.half_b.push(s_lsb, 1.0);
+            self.half_b.push_unit(s_lsb);
         }
         residual
     }

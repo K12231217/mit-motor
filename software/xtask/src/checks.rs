@@ -7,23 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-use crate::fs::{code_only, collect_rs, rel};
-use crate::{elf_path, host_triple, rustc_output, tool};
+use crate::fs::{code_only, collect_rs, rel, FIRMWARE_SRC_ROOTS};
+use crate::{elf_path, llvm_tool};
 
+/// I2/I7 只扫前四个纯 crate（bsp/firmware 由 I4/I10 直接检查）。
 const SCAN_ROOTS: [&str; 4] = [
-    "software/contracts/src",
-    "software/foc-fast-core/src",
-    "software/algorithms/src",
-    "software/motor-safety/src",
-];
-
-const ALL_FIRMWARE_SRC_ROOTS: [&str; 6] = [
-    "software/contracts/src",
-    "software/foc-fast-core/src",
-    "software/algorithms/src",
-    "software/motor-safety/src",
-    "software/bsp/src",
-    "software/firmware/src",
+    FIRMWARE_SRC_ROOTS[0],
+    FIRMWARE_SRC_ROOTS[1],
+    FIRMWARE_SRC_ROOTS[2],
+    FIRMWARE_SRC_ROOTS[3],
 ];
 
 const ELF_INPUT_FILES: [&str; 7] = [
@@ -132,6 +124,73 @@ enum Outcome {
 struct Report {
     id: &'static str,
     outcome: Outcome,
+}
+
+/// 扫描若干根目录下的全部 `.rs` 并按路径排序（I2/I7/I8/I9 共用）。
+fn collect_sorted(roots: &[&str]) -> Result<Vec<PathBuf>, Outcome> {
+    let mut files = Vec::new();
+    for root in roots {
+        collect_rs(Path::new(root), &mut files).map_err(|e| Outcome::Fail {
+            summary: format!("无法扫描 {root}"),
+            details: vec![e.to_string()],
+        })?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// 读取源码；失败即 FAIL（不降级成 N/A）。
+fn read_source(file: &Path) -> Result<String, Outcome> {
+    std::fs::read_to_string(file).map_err(|e| Outcome::Fail {
+        summary: format!("无法读取 {}", rel(file)),
+        details: vec![e.to_string()],
+    })
+}
+
+/// 读取源码字节（lossy 解码用）；失败即 FAIL。
+fn read_bytes(file: &Path) -> Result<Vec<u8>, Outcome> {
+    std::fs::read(file).map_err(|e| Outcome::Fail {
+        summary: format!("无法读取 {}", rel(file)),
+        details: vec![e.to_string()],
+    })
+}
+
+/// 按字节逐行扫描（lossy 解码）：I2/I7 共用，非 UTF-8 行也不会中断门禁。
+fn scan_lines_lossy(
+    files: &[PathBuf],
+    mut check: impl FnMut(&str, usize, &str) -> Option<String>,
+) -> Result<Vec<String>, Outcome> {
+    let mut hits = Vec::new();
+    for file in files {
+        let bytes = read_bytes(file)?;
+        let path = rel(file);
+        for (idx, raw) in bytes.split(|b| *b == b'\n').enumerate() {
+            let line = String::from_utf8_lossy(raw);
+            let line = line.trim_end_matches('\r');
+            if let Some(hit) = check(&path, idx + 1, line) {
+                hits.push(hit);
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// 对每个文件逐行运行 `check`，把非空结果收集成命中行（I8/I9 共用）。
+fn scan_lines(
+    files: &[PathBuf],
+    mut check: impl FnMut(&str, usize, &str) -> Option<String>,
+) -> Result<Vec<String>, Outcome> {
+    let mut hits = Vec::new();
+    for file in files {
+        let src = read_source(file)?;
+        let path = rel(file);
+        for (idx, line) in src.lines().enumerate() {
+            if let Some(hit) = check(&path, idx + 1, line.trim()) {
+                hits.push(hit);
+            }
+        }
+    }
+    Ok(hits)
 }
 
 /// 跑全部检查并打印报告；有 FAIL 则返回错误（main 映射成退出码 1）。
@@ -275,37 +334,18 @@ fn tree_pkg_name(line: &str) -> Option<&str> {
 
 /// I2 —— 禁止 `unsafe`，唯一豁免是 lint 名 `unsafe_code`。
 fn check_unsafe() -> Outcome {
-    let mut files = Vec::new();
-    for root in SCAN_ROOTS {
-        if let Err(e) = collect_rs(Path::new(root), &mut files) {
-            return Outcome::Fail {
-                summary: format!("无法扫描 {root}"),
-                details: vec![e.to_string()],
-            };
-        }
-    }
-    files.sort();
+    let files = match collect_sorted(&SCAN_ROOTS) {
+        Ok(files) => files,
+        Err(outcome) => return outcome,
+    };
 
-    let mut hits = Vec::new();
-    for file in &files {
-        let bytes = match std::fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return Outcome::Fail {
-                    summary: format!("无法读取 {}", rel(file)),
-                    details: vec![e.to_string()],
-                }
-            }
-        };
-        let path = rel(file);
-        for (idx, raw) in bytes.split(|b| *b == b'\n').enumerate() {
-            let line = String::from_utf8_lossy(raw);
-            let line = line.trim_end_matches('\r');
-            if line.contains("unsafe") && !line.contains("unsafe_code") {
-                hits.push(format!("{path}:{}:{}", idx + 1, line.trim_end()));
-            }
-        }
-    }
+    let hits = match scan_lines_lossy(&files, |path, line_no, line| {
+        (line.contains("unsafe") && !line.contains("unsafe_code"))
+            .then(|| format!("{path}:{line_no}:{}", line.trim_end()))
+    }) {
+        Ok(hits) => hits,
+        Err(outcome) => return outcome,
+    };
 
     if hits.is_empty() {
         Outcome::Pass(format!(
@@ -357,7 +397,7 @@ fn check_no_heap() -> Outcome {
         };
     }
 
-    let nm = match llvm_nm() {
+    let nm = match llvm_tool("llvm-nm") {
         Ok(nm) => nm,
         Err(e) => {
             return Outcome::Fail {
@@ -408,7 +448,7 @@ fn check_no_heap() -> Outcome {
 
 fn newest_input_after(elf_mtime: SystemTime) -> Option<(String, SystemTime)> {
     let mut files = Vec::new();
-    for root in ALL_FIRMWARE_SRC_ROOTS {
+    for root in FIRMWARE_SRC_ROOTS {
         let _ = collect_rs(Path::new(root), &mut files);
     }
     for extra in ELF_INPUT_FILES {
@@ -527,42 +567,21 @@ fn check_fsm_single_owner() -> Outcome {
     ];
     const NEEDLE: &str = "MotorState";
 
-    let mut files = Vec::new();
-    for root in SCAN_ROOTS {
-        if let Err(e) = collect_rs(Path::new(root), &mut files) {
-            return Outcome::Fail {
-                summary: format!("无法扫描 {root}"),
-                details: vec![e.to_string()],
-            };
-        }
-    }
-    files.sort();
-
-    let mut hits = Vec::new();
-    let mut scanned = 0usize;
-    for file in &files {
-        let path = rel(file);
-        if ALLOWED.contains(&path.as_str()) {
-            continue;
-        }
-        scanned += 1;
-        let bytes = match std::fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return Outcome::Fail {
-                    summary: format!("无法读取 {}", rel(file)),
-                    details: vec![e.to_string()],
-                }
-            }
-        };
-        for (idx, raw) in bytes.split(|b| *b == b'\n').enumerate() {
-            let line = String::from_utf8_lossy(raw);
-            let line = line.trim_end_matches('\r');
-            if line.contains(NEEDLE) {
-                hits.push(format!("{path}:{}:{}", idx + 1, line.trim_end()));
-            }
-        }
-    }
+    let files: Vec<PathBuf> = match collect_sorted(&SCAN_ROOTS) {
+        Ok(files) => files
+            .into_iter()
+            .filter(|file| !ALLOWED.contains(&rel(file).as_str()))
+            .collect(),
+        Err(outcome) => return outcome,
+    };
+    let scanned = files.len();
+    let hits = match scan_lines_lossy(&files, |path, line_no, line| {
+        line.contains(NEEDLE)
+            .then(|| format!("{path}:{line_no}:{}", line.trim_end()))
+    }) {
+        Ok(hits) => hits,
+        Err(outcome) => return outcome,
+    };
 
     if hits.is_empty() {
         Outcome::Pass(format!(
@@ -579,35 +598,16 @@ fn check_fsm_single_owner() -> Outcome {
 
 /// I8 —— 禁止未授权 `#[allow(...)]` / `#![allow(...)]`（防止绕过 clippy/panic 门禁）。
 fn check_no_allow_attrs() -> Outcome {
-    let mut files = Vec::new();
-    for root in ALL_FIRMWARE_SRC_ROOTS {
-        if let Err(e) = collect_rs(Path::new(root), &mut files) {
-            return Outcome::Fail {
-                summary: format!("无法扫描 {root}"),
-                details: vec![e.to_string()],
-            };
-        }
-    }
-    files.sort();
-
-    let mut hits = Vec::new();
-    for file in &files {
-        let src = match std::fs::read_to_string(file) {
-            Ok(s) => s,
-            Err(e) => {
-                return Outcome::Fail {
-                    summary: format!("无法读取 {}", rel(file)),
-                    details: vec![e.to_string()],
-                }
-            }
-        };
-        let path = rel(file);
-        for (idx, line) in src.lines().enumerate() {
-            if line_has_allow_attr(line) {
-                hits.push(format!("{path}:{}:{}", idx + 1, line.trim()));
-            }
-        }
-    }
+    let files = match collect_sorted(&FIRMWARE_SRC_ROOTS) {
+        Ok(files) => files,
+        Err(outcome) => return outcome,
+    };
+    let hits = match scan_lines(&files, |path, line_no, line| {
+        line_has_allow_attr(line).then(|| format!("{path}:{line_no}:{line}"))
+    }) {
+        Ok(hits) => hits,
+        Err(outcome) => return outcome,
+    };
 
     if hits.is_empty() {
         Outcome::Pass(format!(
@@ -624,35 +624,16 @@ fn check_no_allow_attrs() -> Outcome {
 
 /// I9 —— MECH-01/02 静态禁止 `static mut` 与 `dyn `（零全局可变静态与动态分发）。
 fn check_no_static_mut_or_dyn() -> Outcome {
-    let mut files = Vec::new();
-    for root in ALL_FIRMWARE_SRC_ROOTS {
-        if let Err(e) = collect_rs(Path::new(root), &mut files) {
-            return Outcome::Fail {
-                summary: format!("无法扫描 {root}"),
-                details: vec![e.to_string()],
-            };
-        }
-    }
-    files.sort();
-
-    let mut hits = Vec::new();
-    for file in &files {
-        let src = match std::fs::read_to_string(file) {
-            Ok(s) => s,
-            Err(e) => {
-                return Outcome::Fail {
-                    summary: format!("无法读取 {}", rel(file)),
-                    details: vec![e.to_string()],
-                }
-            }
-        };
-        let path = rel(file);
-        for (idx, line) in src.lines().enumerate() {
-            if let Some(reason) = line_has_static_mut_or_dyn(line) {
-                hits.push(format!("{path}:{}: {reason}: {}", idx + 1, line.trim()));
-            }
-        }
-    }
+    let files = match collect_sorted(&FIRMWARE_SRC_ROOTS) {
+        Ok(files) => files,
+        Err(outcome) => return outcome,
+    };
+    let hits = match scan_lines(&files, |path, line_no, line| {
+        line_has_static_mut_or_dyn(line).map(|reason| format!("{path}:{line_no}: {reason}: {line}"))
+    }) {
+        Ok(hits) => hits,
+        Err(outcome) => return outcome,
+    };
 
     if hits.is_empty() {
         Outcome::Pass(format!(
@@ -684,11 +665,17 @@ fn line_has_static_mut_or_dyn(line: &str) -> Option<&'static str> {
 }
 
 fn has_keyword_pair(code: &str, a: &str, b: &str) -> bool {
-    let tokens: Vec<&str> = code
+    let mut prev = "";
+    for token in code
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|t| !t.is_empty())
-        .collect();
-    tokens.windows(2).any(|w| w[0] == a && w[1] == b)
+        .filter(|token| !token.is_empty())
+    {
+        if prev == a && token == b {
+            return true;
+        }
+        prev = token;
+    }
+    false
 }
 
 fn has_keyword_dyn(code: &str) -> bool {
@@ -706,17 +693,6 @@ fn has_keyword_dyn(code: &str) -> bool {
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn llvm_nm() -> Result<PathBuf, String> {
-    let host = host_triple()?;
-    let sysroot = rustc_output(&["--print", "sysroot"])?;
-    let bin = PathBuf::from(sysroot.trim())
-        .join("lib")
-        .join("rustlib")
-        .join(host.trim())
-        .join("bin");
-    tool(&bin, "llvm-nm")
 }
 
 /// I10 —— 实时性能与硅片时序防回归锁（PR #10–#13 实证固化）。

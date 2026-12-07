@@ -118,6 +118,20 @@ pub struct BlackboxSummary {
     pub fault_reason: u32,
 }
 
+impl BlackboxSummary {
+    /// 没有可用现场：计数/冻结状态为零；`recovered` 表示魔数仍有效，
+    /// `corrupted` 区分 CRC 失败与“后台封存前复位”的半写现场。
+    const fn no_evidence(recovered: bool, corrupted: bool) -> Self {
+        Self {
+            recovered,
+            total: 0,
+            frozen: false,
+            corrupted,
+            fault_reason: 0,
+        }
+    }
+}
+
 /// 放在 `SRAM2` `.uninit.blackbox` 的单写者环形黑匣子。
 ///
 /// 布局是固件与外部 dump 工具（`tools/blackbox_export.py`）之间的硬契约：
@@ -163,26 +177,12 @@ impl Blackbox {
     /// - `FreezePending`：复位早于后台封存 CRC，字节不可信，清空并标记 `corrupted = true`；
     /// - `Recording` 的正常热复位：清空计数并重新武装。
     pub fn init_or_recover(&self, reset_cause: ResetCause) -> BlackboxSummary {
-        if reset_cause == ResetCause::BrownOut {
+        // 欠压复位后 SRAM2 不可信；魔数不符则没有上一轮现场可言。
+        if reset_cause == ResetCause::BrownOut
+            || self.magic.load(Ordering::Acquire) != BLACKBOX_MAGIC
+        {
             self.wipe();
-            return BlackboxSummary {
-                recovered: false,
-                total: 0,
-                frozen: false,
-                corrupted: false,
-                fault_reason: 0,
-            };
-        }
-
-        if self.magic.load(Ordering::Acquire) != BLACKBOX_MAGIC {
-            self.wipe();
-            return BlackboxSummary {
-                recovered: false,
-                total: 0,
-                frozen: false,
-                corrupted: false,
-                fault_reason: 0,
-            };
+            return BlackboxSummary::no_evidence(false, false);
         }
 
         let state = self.frozen.load(Ordering::Acquire);
@@ -190,47 +190,24 @@ impl Blackbox {
         let fault_reason = self.fault_reason.load(Ordering::Relaxed);
 
         match state {
-            SEALED => {
-                if !self.verify() {
-                    self.wipe();
-                    return BlackboxSummary {
-                        recovered: false,
-                        total: 0,
-                        frozen: false,
-                        corrupted: true,
-                        fault_reason: 0,
-                    };
-                }
-                BlackboxSummary {
-                    recovered: true,
-                    total,
-                    frozen: true,
-                    corrupted: false,
-                    fault_reason,
-                }
-            }
-            FREEZE_PENDING => {
-                // 复位发生在后台封存 CRC 之前：可能半写，按损坏现场丢弃。
+            // `Sealed` 且头部/负载 CRC 均通过才保留现场。
+            SEALED if self.verify() => BlackboxSummary {
+                recovered: true,
+                total,
+                frozen: true,
+                corrupted: false,
+                fault_reason,
+            },
+            // `Sealed` 但 CRC 失败，或复位早于后台封存（`FreezePending`）：字节不可信。
+            SEALED | FREEZE_PENDING => {
                 self.wipe();
-                BlackboxSummary {
-                    recovered: false,
-                    total: 0,
-                    frozen: false,
-                    corrupted: true,
-                    fault_reason: 0,
-                }
+                BlackboxSummary::no_evidence(false, true)
             }
+            // 正常热复位：没有故障证据需要保护，清空计数并重新武装。
             _ => {
-                // 正常热复位：没有故障证据需要保护，清空计数并重新武装。
                 self.reset_counters();
                 self.magic.store(BLACKBOX_MAGIC, Ordering::Release);
-                BlackboxSummary {
-                    recovered: true,
-                    total: 0,
-                    frozen: false,
-                    corrupted: false,
-                    fault_reason: 0,
-                }
+                BlackboxSummary::no_evidence(true, false)
             }
         }
     }

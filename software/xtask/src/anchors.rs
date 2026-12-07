@@ -5,7 +5,7 @@
 //! H8b：`anchors/hardware_golden/MANIFEST.json` 列出的每条黄金轨迹必须存在且逐字节
 //! 匹配声明的 SHA-256；标为 `SILICON_VERIFIED` 的数据必须带 ELF 摘要与板级版本。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::elf_audit::sha256_hex;
 use crate::policy::{parse_json, Json};
@@ -40,7 +40,7 @@ type CheckResult = Result<String, (String, Vec<String>)>;
 
 /// 跑 H8a + H8b（`cargo xtask hygiene` 的一部分）。
 pub fn check_iron_plates() -> CheckResult {
-    let root = repo_root();
+    let root = crate::repo_root();
     let provenance = match std::fs::read_to_string(root.join(PROVENANCE_PATH)) {
         Ok(text) => validate_provenance(&root, &text)?,
         Err(e) => {
@@ -63,14 +63,6 @@ pub fn check_iron_plates() -> CheckResult {
         }
     };
     Ok(format!("H8a {provenance}; H8b {golden}"))
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn field<'a>(entry: &'a Json, key: &str) -> &'a str {

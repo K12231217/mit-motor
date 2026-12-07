@@ -58,11 +58,7 @@ impl Q15 {
         // （远离 0）。|scaled| ≤ ~1e38 时加 0.5 不会丢整数位：结果只可能是 ±32k 量级，
         // 远小于 f32 的 2^24 精确整数上限。
         let scaled = ratio * Q15_FULL_SCALE;
-        let rounded = if scaled.is_sign_negative() {
-            scaled - 0.5
-        } else {
-            scaled + 0.5
-        };
+        let rounded = round_half_away_from_zero(scaled);
         // ±inf 与超量程的有限值都在这里饱和。
         if rounded >= f32::from(i16::MAX) {
             Self::MAX
@@ -71,6 +67,15 @@ impl Q15 {
         } else {
             Self::from_raw(rounded as i16)
         }
+    }
+}
+
+/// 四舍五入（half away from zero）：`core` 没有 `f32::round`；调用方先处理 `NaN` / `±∞`。
+pub(crate) fn round_half_away_from_zero(x: f32) -> f32 {
+    if x.is_sign_negative() {
+        x - 0.5
+    } else {
+        x + 0.5
     }
 }
 

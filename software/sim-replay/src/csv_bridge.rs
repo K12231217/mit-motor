@@ -26,30 +26,31 @@ pub fn frames_from_csv(csv: &str) -> Result<Vec<RawTraceFrame>, String> {
     }
     let mut frames = Vec::new();
     for (index, line) in lines {
-        let line_number = index + 1;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let columns: Vec<&str> = trimmed.split(',').collect();
-        let [tick_text, a_text, b_text, c_text, flags_text] = columns.as_slice() else {
-            return Err(format!(
-                "第 {line_number} 行应有 5 列，实际 {} 列",
-                columns.len()
-            ));
-        };
-        let tick: u32 = parse_field(tick_text, line_number, "tick")?;
-        let code_a: u16 = parse_field(a_text, line_number, "code_a")?;
-        let code_b: u16 = parse_field(b_text, line_number, "code_b")?;
-        let code_c: u16 = parse_field(c_text, line_number, "code_c")?;
-        let flags: u16 = parse_field(flags_text, line_number, "flags")?;
-        frames.push(RawTraceFrame {
-            tick,
-            code: [code_a, code_b, code_c],
-            flags,
-        });
+        frames.push(frame_from_columns(&columns, index + 1)?);
     }
     Ok(frames)
+}
+
+/// 五列文本 → 原始帧；列数不符、非十进制整数与 `u16`/`u32` 越界都在此拒绝。
+pub(crate) fn frame_from_columns(columns: &[&str], line: usize) -> Result<RawTraceFrame, String> {
+    let [tick_text, a_text, b_text, c_text, flags_text] = columns else {
+        return Err(format!("第 {line} 行应有 5 列，实际 {} 列", columns.len()));
+    };
+    let tick: u32 = parse_field(tick_text, line, "tick")?;
+    let code_a: u16 = parse_field(a_text, line, "code_a")?;
+    let code_b: u16 = parse_field(b_text, line, "code_b")?;
+    let code_c: u16 = parse_field(c_text, line, "code_c")?;
+    let flags: u16 = parse_field(flags_text, line, "flags")?;
+    Ok(RawTraceFrame {
+        tick,
+        code: [code_a, code_b, code_c],
+        flags,
+    })
 }
 
 /// 12 B 原始帧 → CSV；行尾统一 `\n`，最后一帧后仍带换行。

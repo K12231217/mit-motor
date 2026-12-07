@@ -10,14 +10,14 @@
 //!    `.scratch/hil/bench.json`。
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bench_guard::BenchGuard;
 use crate::elf_audit::sha256_hex;
 use crate::policy::json_escape;
-use crate::{add_configured_probe, cargo, chip_name, elf_path, TaskError, FW};
+use crate::{cargo, chip_name, elf_path, TaskError};
 
 /// 默认采集超时（秒）：含烧录 ~4 s + 1 s 采样 + 余量。
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -123,27 +123,12 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
     let git_head = current_git_head().map_err(TaskError::generic)?;
 
     let chip = chip_name().map_err(TaskError::generic)?;
-    let log_dir = std::env::current_dir()
-        .map_err(|e| TaskError::generic(format!("cannot get cwd: {e}")))?
-        .join(".scratch")
-        .join("hil");
-    std::fs::create_dir_all(&log_dir)
-        .map_err(|e| TaskError::generic(format!("cannot create {}: {e}", log_dir.display())))?;
+    let log_dir = crate::scratch_hil_dir().map_err(TaskError::generic)?;
     let log_path = log_dir.join("bench.log");
     let _ = std::fs::remove_file(&log_path);
 
     // 2. 启动 probe-rs run 烧录并从复位抓 RTT，检测到汇总行后立即优雅终止。
-    let mut cmd = Command::new("probe-rs");
-    cmd.current_dir(FW)
-        .arg("run")
-        .arg("--no-catch-reset")
-        .args(["--chip", &chip]);
-    add_configured_probe(&mut cmd);
-    cmd.arg("--target-output-file")
-        .arg(&log_path)
-        .arg(&elf)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    let mut cmd = crate::probe_run_cmd(&chip, &log_path, &elf);
 
     let mut child = cmd.spawn().map_err(|e| {
         TaskError::generic(format!("无法启动 probe-rs（检查探针连接与 PATH）: {e}"))
@@ -262,6 +247,12 @@ fn usage() -> String {
         .to_string()
 }
 
+/// 空格分隔的 `key=value` RTT 字段（`errors=0 isr_max=...`）。
+fn keyed_tokens(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    line.split_whitespace()
+        .filter_map(|tok| tok.split_once('='))
+}
+
 /// 从 RTT 日志文本中解析最后一条 `current errors=...` 汇总行。
 pub(crate) fn parse_summary_log(text: &str) -> Option<BenchSample> {
     let line = text.lines().rev().find(|l| l.contains("current errors="))?;
@@ -276,10 +267,7 @@ pub(crate) fn parse_summary_log(text: &str) -> Option<BenchSample> {
     let mut calib_dropped = None;
     let mut ccr = None;
 
-    for tok in line.split_whitespace() {
-        let Some((k, v)) = tok.split_once('=') else {
-            continue;
-        };
+    for (k, v) in keyed_tokens(line) {
         match k {
             "errors" => adc_errors = v.parse().ok(),
             "isr_last" => isr_last = v.parse().ok(),
@@ -354,10 +342,7 @@ pub(crate) fn parse_zero_chk(text: &str) -> Option<ZeroChk> {
     let line = text.lines().rev().find(|l| l.contains("zero_chk"))?;
     let mut n = None;
     let mut d = [None; 3];
-    for tok in line.split_whitespace() {
-        let Some((k, v)) = tok.split_once('=') else {
-            continue;
-        };
+    for (k, v) in keyed_tokens(line) {
         match k {
             "n" => n = v.parse().ok(),
             "d_a_milli" => d[0] = v.parse().ok(),

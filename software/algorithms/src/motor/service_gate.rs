@@ -16,7 +16,7 @@ pub mod tls;
 
 pub use self::tls::{TlsGainGate, TlsGateStatus, TlsSampleInput};
 
-use self::accum::{chi2_estimates, GainAccum, GroupWindow};
+use self::accum::{chi2_estimates, invert_2x2, GainAccum, GroupWindow};
 use self::math::{do2_from_half_width, powi_f32};
 use crate::motor::config_policy as policy;
 use crate::motor::service_math::sqrt_f32;
@@ -82,7 +82,7 @@ pub struct GateReport {
 /// 增益闸门状态机。单写者：只由 `calib` 任务推进。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GainGate {
-    // 冻结参数集；外部只读 [`Self::params`]。
+    // 冻结参数集；构造后只读。
     params: GateParams,
     // 通过 Commit Gate 的历史正规方程（λ 遗忘）；外部只读 [`Self::report`]。
     accum: GainAccum,
@@ -146,11 +146,6 @@ impl GainGate {
     /// 纯取值：最近一次闸门结论。
     pub const fn trust(&self) -> Trust {
         self.trust
-    }
-
-    /// 冻结参数集（只读）。
-    pub const fn params(&self) -> GateParams {
-        self.params
     }
 
     /// 最近一拍的模型残差，单位 LSB；没有有效样本时返回 `None`。
@@ -310,16 +305,14 @@ impl GainGate {
         self.group_z2 = z2;
         self.group_d = d;
 
-        let structural_ok = r2 <= params.r_max * params.r_max
-            && d >= params.d_min
-            && z2 <= params.z_max * params.z_max;
-        if !structural_ok {
-            // 结构门先定诊断：DC 偏置报 Bias，秩亏/方向单一报 Excitation。
-            return self.reject(if r2 > params.r_max * params.r_max || d < params.d_min {
-                Trust::UntrustedExcitation
-            } else {
-                Trust::UntrustedBias
-            });
+        let r_max2 = params.r_max * params.r_max;
+        let z_max2 = params.z_max * params.z_max;
+        // 结构门先定诊断：方向/R 或信息矩阵 D 失败报 Excitation，否则是 DC 偏置。
+        if r2 > r_max2 || d < params.d_min {
+            return self.reject(Trust::UntrustedExcitation);
+        }
+        if z2 > z_max2 {
+            return self.reject(Trust::UntrustedBias);
         }
 
         let Some((t0, t1)) = group.accum.solve() else {
@@ -356,10 +349,10 @@ impl GainGate {
         let Some((half_b_b, half_b_c)) = group.half_b.solve() else {
             return self.reject(Trust::UntrustedChange);
         };
-        let Some(inv_a) = group.half_a.inv() else {
+        let Some(inv_a) = invert_2x2(group.half_a.s) else {
             return self.reject(Trust::UntrustedChange);
         };
-        let Some(inv_b) = group.half_b.inv() else {
+        let Some(inv_b) = invert_2x2(group.half_b.s) else {
             return self.reject(Trust::UntrustedChange);
         };
         let Some(mut chi2) = chi2_estimates(
@@ -377,10 +370,10 @@ impl GainGate {
             let Some((group_b, group_c)) = group.accum.solve() else {
                 return self.reject(Trust::UntrustedChange);
             };
-            let Some(inv_group) = self::accum::invert_2x2(group.accum.s) else {
+            let Some(inv_group) = invert_2x2(group.accum.s) else {
                 return self.reject(Trust::UntrustedChange);
             };
-            let Some(inv_active) = self::accum::invert_2x2(self.accum.s) else {
+            let Some(inv_active) = invert_2x2(self.accum.s) else {
                 return self.reject(Trust::UntrustedChange);
             };
             let Some(cross) = chi2_estimates(

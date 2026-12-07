@@ -56,6 +56,45 @@ struct SliceSpec {
     spec: String,
 }
 
+/// `.scratch/verdict.json` 与 `--slices-file` 共用的 slice 反序列化（唯一真源）。
+fn parse_slice_specs(items: &[Json]) -> Vec<SliceSpec> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| SliceSpec {
+            id: item
+                .get("id")
+                .and_then(Json::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("slice-{}", idx + 1)),
+            allow_paths: item
+                .get("allow_paths")
+                .and_then(Json::as_array)
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(Json::as_str)
+                        .map(|p| p.trim().replace('\\', "/"))
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            crate_audit: item
+                .get("crate_audit")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty() && *c != "none")
+                .map(str::to_string),
+            spec: item
+                .get("spec")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct Options {
     mode: Mode,
@@ -156,46 +195,11 @@ impl Verdict {
         if outcome == "ESCALATE" && escalation_reason.trim().is_empty() {
             return Err("ESCALATE verdict requires `escalation_reason`".to_string());
         }
-        let mut slices = Vec::new();
-        if let Some(arr) = json.get("slices").and_then(Json::as_array) {
-            for (idx, item) in arr.iter().enumerate() {
-                let id = item
-                    .get("id")
-                    .and_then(Json::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("slice-{}", idx + 1));
-                let allow_paths = item
-                    .get("allow_paths")
-                    .and_then(Json::as_array)
-                    .map(|paths| {
-                        paths
-                            .iter()
-                            .filter_map(Json::as_str)
-                            .map(|p| p.trim().replace('\\', "/"))
-                            .filter(|p| !p.is_empty())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let crate_audit = item
-                    .get("crate_audit")
-                    .and_then(Json::as_str)
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty() && *c != "none")
-                    .map(str::to_string);
-                let spec = item
-                    .get("spec")
-                    .and_then(Json::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                slices.push(SliceSpec {
-                    id,
-                    allow_paths,
-                    crate_audit,
-                    spec,
-                });
-            }
-        }
+        let slices = json
+            .get("slices")
+            .and_then(Json::as_array)
+            .map(parse_slice_specs)
+            .unwrap_or_default();
         Ok(Self {
             outcome,
             rationale,
@@ -211,7 +215,7 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
         Some("explore") => (Mode::Explore, &args[1..]),
         Some("green") => (Mode::Green, &args[1..]),
         Some("help" | "-h" | "--help") => {
-            usage();
+            println!("{}", usage_text());
             return Ok(());
         }
         Some(other) => {
@@ -313,11 +317,7 @@ impl Ctx {
             let name = format!("explore-{number}");
             let branch = format!("orchestrate/{}/tmp-explore-{number}", self.run_id);
             let path = self.sandboxes_dir().join(&name);
-            self.remove_worktree(&path, Some(&branch))
-                .map_err(TaskError::generic)?;
-            self.create_worktree(&path, &branch, &self.base_ref)
-                .map_err(TaskError::generic)?;
-            self.set_role(&path, "sandbox-explore", &[])
+            self.reset_sandbox(&path, &branch, &self.base_ref, "sandbox-explore", &[])
                 .map_err(TaskError::generic)?;
             let scratch = path.join(".scratch");
             std::fs::create_dir_all(&scratch).map_err(|e| {
@@ -341,10 +341,7 @@ impl Ctx {
                     ),
                 )
                 .map_err(TaskError::generic)?;
-            let log = self
-                .run_dir
-                .join("logs")
-                .join(format!("explore-{number}.log"));
+            let log = self.log_path(&format!("explore-{number}.log"));
             preps.push((number, branch, path, prompt, log));
         }
 
@@ -483,11 +480,7 @@ impl Ctx {
         let name = "adjudicator".to_string();
         let branch = format!("orchestrate/{}/contract", self.run_id);
         let path = self.sandboxes_dir().join(&name);
-        self.remove_worktree(&path, Some(&branch))
-            .map_err(TaskError::generic)?;
-        self.create_worktree(&path, &branch, &self.base_ref)
-            .map_err(TaskError::generic)?;
-        self.set_role(&path, "adjudicator", &[])
+        self.reset_sandbox(&path, &branch, &self.base_ref, "adjudicator", &[])
             .map_err(TaskError::generic)?;
         let prompt = self
             .write_prompt(
@@ -495,7 +488,7 @@ impl Ctx {
                 &adjudicator_prompt(&self.opts.task, &path, &self.run_dir, &self.base_ref),
             )
             .map_err(TaskError::generic)?;
-        let log = self.run_dir.join("logs").join("adjudicator.log");
+        let log = self.log_path("adjudicator.log");
         let target = self.slot_target(90);
         let result = self
             .invoke_agent(&AgentCall {
@@ -605,10 +598,7 @@ impl Ctx {
             "orchestrate: stage 3 — {} clean-room prod sandbox(es)",
             slices.len()
         );
-        let contract_ref = match self.opts.mode {
-            Mode::Full => format!("orchestrate/{}/contract", self.run_id),
-            _ => self.base_ref.clone(),
-        };
+        let contract_ref = self.contract_base();
 
         let mut runs = self.launch_slices(&slices, &contract_ref, 1, None)?;
         let mut triage_attempt = 1u64;
@@ -782,17 +772,12 @@ impl Ctx {
     ) -> Result<ProdPrep, String> {
         let branch = format!("orchestrate/{}/prod-{}", self.run_id, spec.id);
         let path = self.sandboxes_dir().join(format!("prod-{}", spec.id));
-        self.remove_worktree(&path, Some(&branch))?;
-        self.create_worktree(&path, &branch, base)?;
-        self.set_role(&path, "sandbox-prod", &spec.allow_paths)?;
+        self.reset_sandbox(&path, &branch, base, "sandbox-prod", &spec.allow_paths)?;
         let prompt = self.write_prompt(
             &format!("prod-{}-round-{round}.md", spec.id),
             &prod_prompt(&self.opts.task, spec, round, guidance, base),
         )?;
-        let log = self
-            .run_dir
-            .join("logs")
-            .join(format!("prod-{}-round-{round}.log", spec.id));
+        let log = self.log_path(&format!("prod-{}-round-{round}.log", spec.id));
         Ok(ProdPrep {
             spec: spec.clone(),
             path,
@@ -819,7 +804,7 @@ impl Ctx {
 
     fn execute_slice(&self, prep: &ProdPrep) -> Result<SliceRun, String> {
         let log = prep.log.clone();
-        let prod_base = self.base_ref_for_prod(prep);
+        let prod_base = self.contract_base();
         let target = self.slot_target_for(&prep.spec.id);
         let agent = self.invoke_agent(&AgentCall {
             role: "sandbox-prod",
@@ -941,7 +926,8 @@ impl Ctx {
         })
     }
 
-    fn base_ref_for_prod(&self, _prep: &ProdPrep) -> String {
+    /// 生产/验证阶段的基线：full 模式是冻结的 contract 分支，其余模式是调用基线。
+    fn contract_base(&self) -> String {
         match self.opts.mode {
             Mode::Full => format!("orchestrate/{}/contract", self.run_id),
             _ => self.base_ref.clone(),
@@ -951,11 +937,7 @@ impl Ctx {
     fn candidate_worktree(&self, base: &str) -> Result<PathBuf, TaskError> {
         let branch = format!("orchestrate/{}/candidate", self.run_id);
         let path = self.sandboxes_dir().join("candidate");
-        self.remove_worktree(&path, Some(&branch))
-            .map_err(TaskError::generic)?;
-        self.create_worktree(&path, &branch, base)
-            .map_err(TaskError::generic)?;
-        self.set_role(&path, "adjudicator", &[])
+        self.reset_sandbox(&path, &branch, base, "adjudicator", &[])
             .map_err(TaskError::generic)?;
         Ok(path)
     }
@@ -986,10 +968,7 @@ impl Ctx {
 
     fn verify_candidate(&self, candidate: &Path, round: u64) -> Result<CmdResult, TaskError> {
         let target = self.slot_target(91);
-        let log = self
-            .run_dir
-            .join("logs")
-            .join(format!("verify-round-{round}.log"));
+        let log = self.log_path(&format!("verify-round-{round}.log"));
         let header = format!("verify attempt {round}");
         if self.mock.is_some() {
             let prompt = self
@@ -1082,11 +1061,7 @@ impl Ctx {
     ) -> Result<TriageAction, TaskError> {
         let branch = format!("orchestrate/{}/triage-{round}", self.run_id);
         let path = self.sandboxes_dir().join(format!("triage-{round}"));
-        self.remove_worktree(&path, Some(&branch))
-            .map_err(TaskError::generic)?;
-        self.create_worktree(&path, &branch, contract_ref)
-            .map_err(TaskError::generic)?;
-        self.set_role(&path, "adjudicator", &[])
+        self.reset_sandbox(&path, &branch, contract_ref, "adjudicator", &[])
             .map_err(TaskError::generic)?;
 
         let slice_list = runs
@@ -1107,10 +1082,7 @@ impl Ctx {
                 &triage_prompt(&self.opts.task, bundle, &slice_list, contract_ref),
             )
             .map_err(TaskError::generic)?;
-        let log = self
-            .run_dir
-            .join("logs")
-            .join(format!("triage-{round}.log"));
+        let log = self.log_path(&format!("triage-{round}.log"));
         let target = self.slot_target(92);
         let result = self
             .invoke_agent(&AgentCall {
@@ -1394,10 +1366,7 @@ impl Ctx {
         runs: &[SliceRun],
         details: &str,
     ) -> Result<PathBuf, String> {
-        let base = match self.opts.mode {
-            Mode::Full => format!("orchestrate/{}/contract", self.run_id),
-            _ => self.base_ref.clone(),
-        };
+        let base = self.contract_base();
         let mut body = format!(
             "# Triage bundle — run {} round {round}\n\n## Failures\n\n{details}\n\n## Slices\n\n",
             self.run_id
@@ -1432,10 +1401,7 @@ impl Ctx {
         body.push_str(&format!(
             "## Diff from frozen base\n\n```\n{stat}\n```\n\n```diff\n{diff}\n```\n"
         ));
-        let path = self
-            .run_dir
-            .join("logs")
-            .join(format!("triage-{round}-failure.md"));
+        let path = self.log_path(&format!("triage-{round}-failure.md"));
         std::fs::write(&path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         Ok(path)
     }
@@ -1538,7 +1504,6 @@ impl Ctx {
         cmd.env("MIT_MOTOR_ROLE", call.role)
             .env("MIT_MOTOR_ALLOW_PATHS", call.allow.join(","))
             .env("CARGO_TARGET_DIR", call.target)
-            .env("CARGO_TARGET_DIR", call.target)
             .env("MIT_MOTOR_ORCHESTRATE_RUN_ID", &self.run_id);
         if let Some(path) = sanitized_path() {
             cmd.env("PATH", path);
@@ -1627,6 +1592,24 @@ impl Ctx {
         }
         git_output(dir, &["commit", "-m", message])?;
         Ok(true)
+    }
+
+    /// 重建一个干净沙盒：清旧 worktree/分支 → 从 `base` 建分支 → 写角色文件。
+    fn reset_sandbox(
+        &self,
+        path: &Path,
+        branch: &str,
+        base: &str,
+        role: &str,
+        allow: &[String],
+    ) -> Result<(), String> {
+        self.remove_worktree(path, Some(branch))?;
+        self.create_worktree(path, branch, base)?;
+        self.set_role(path, role, allow)
+    }
+
+    fn log_path(&self, name: &str) -> PathBuf {
+        self.run_dir.join("logs").join(name)
     }
 
     fn set_role(&self, worktree: &Path, role: &str, allow: &[String]) -> Result<(), String> {
@@ -1944,44 +1927,7 @@ fn parse_slices_file(path: &Path) -> Result<Vec<SliceSpec>, String> {
         .as_array()
         .or_else(|| json.get("slices").and_then(Json::as_array))
         .ok_or_else(|| "slices file must be a JSON array or an object with `slices`".to_string())?;
-    let mut out = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
-        let id = item
-            .get("id")
-            .and_then(Json::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("slice-{}", idx + 1));
-        let allow_paths = item
-            .get("allow_paths")
-            .and_then(Json::as_array)
-            .map(|paths| {
-                paths
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .map(|p| p.trim().replace('\\', "/"))
-                    .filter(|p| !p.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let crate_audit = item
-            .get("crate_audit")
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|c| !c.is_empty() && *c != "none")
-            .map(str::to_string);
-        let spec = item
-            .get("spec")
-            .and_then(Json::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        out.push(SliceSpec {
-            id,
-            allow_paths,
-            crate_audit,
-            spec,
-        });
-    }
+    let out = parse_slice_specs(items);
     validate_slices(&out)?;
     Ok(out)
 }
@@ -2324,10 +2270,6 @@ fn python_program() -> String {
     } else {
         "python3".to_string()
     }
-}
-
-fn usage() {
-    println!("{}", usage_text());
 }
 
 fn usage_text() -> String {

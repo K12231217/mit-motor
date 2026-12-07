@@ -235,25 +235,27 @@ impl StatusWord {
         FaultCode::from_u8(self.fault_code_bits())
     }
 
+    /// 写一个位域：先清后置，其余位保持不变。
+    const fn with_field(self, shift: u32, mask: u32, value: u32) -> Self {
+        Self((self.0 & !(mask << shift)) | ((value & mask) << shift))
+    }
+
     /// 写模式字段，其余位保持不变。
     #[must_use]
     pub const fn with_mode(self, mode: Mode) -> Self {
-        let field = (mode.as_u8() as u32 & MODE_MASK) << MODE_SHIFT;
-        Self((self.0 & !(MODE_MASK << MODE_SHIFT)) | field)
+        self.with_field(MODE_SHIFT, MODE_MASK, mode.as_u8() as u32)
     }
 
     /// 写标定状态字段，其余位保持不变。
     #[must_use]
     pub const fn with_calib(self, state: CalibState) -> Self {
-        let field = (state as u32 & CALIB_MASK) << CALIB_SHIFT;
-        Self((self.0 & !(CALIB_MASK << CALIB_SHIFT)) | field)
+        self.with_field(CALIB_SHIFT, CALIB_MASK, state as u32)
     }
 
     /// 写故障码字段，其余位保持不变。
     #[must_use]
     pub const fn with_fault(self, code: FaultCode) -> Self {
-        let field = (code.as_u8() as u32 & FAULT_MASK) << FAULT_SHIFT;
-        Self((self.0 & !(FAULT_MASK << FAULT_SHIFT)) | field)
+        self.with_field(FAULT_SHIFT, FAULT_MASK, code.as_u8() as u32)
     }
 
     /// 置位/清除单 bit，其余位保持不变。越界 bit 原样返回（不 panic）。

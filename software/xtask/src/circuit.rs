@@ -13,7 +13,7 @@ use crate::policy::{json_escape, parse_json, runtime_role};
 use crate::scope::{self, Mode, ScopeOpts};
 use crate::{TaskError, EXIT_CIRCUIT_REPEAT, EXIT_CIRCUIT_SCOPE};
 
-pub const CIRCUIT_STATE_PATH: &str = ".scratch/circuit-state.json";
+const CIRCUIT_STATE_PATH: &str = ".scratch/circuit-state.json";
 const DEFAULT_MAX_RETRIES: u64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

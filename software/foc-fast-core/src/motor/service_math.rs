@@ -9,6 +9,19 @@ pub const SQRT3: f32 = 1.732_050_8;
 /// 1/√3：热路径只做乘法，不做除法。
 pub const INV_SQRT3: f32 = 0.577_350_26;
 
+/// 无 panic 的对称夹紧：`f32::clamp` 在无法静态证明上下界非 NaN 时会生成 `do_panic`，
+/// 因此电流环与 MIT 阻抗律共用这一份显式比较实现。
+#[inline]
+pub(crate) fn clamp_symmetric(x: f32, limit: f32) -> f32 {
+    if x > limit {
+        limit
+    } else if x < -limit {
+        -limit
+    } else {
+        x
+    }
+}
+
 /// 确定性平方根：逆平方根牛顿迭代 3 次，再乘回 `x`。
 ///
 /// `x ≤ 0`（含 `NaN`）返回 0，`+inf` 原样返回。初值用位模式魔数，迭代式

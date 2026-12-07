@@ -747,21 +747,17 @@ fn null_vector(cov: [f32; 9], lam: [f32; 3], vecs: [[f32; 3]; 3]) -> Option<[f32
     let m12 = cov[5];
     let m22 = cov[8] - l3;
 
-    let col0 = [
-        m11 * m22 - m12 * m12,
-        m02 * m12 - m01 * m22,
-        m01 * m12 - m11 * m02,
-    ];
-    let col1 = [
-        m02 * m12 - m01 * m22,
-        m00 * m22 - m02 * m02,
-        m01 * m02 - m00 * m12,
-    ];
-    let col2 = [
-        m01 * m12 - m11 * m02,
-        m01 * m02 - m00 * m12,
-        m00 * m11 - m01 * m01,
-    ];
+    // 对称矩阵 `C − λ3·I` 的 6 个余子式各算一次：三列共享，避免同一乘积写两遍。
+    let c00 = m11 * m22 - m12 * m12;
+    let c01 = m02 * m12 - m01 * m22;
+    let c02 = m01 * m12 - m11 * m02;
+    let c11 = m00 * m22 - m02 * m02;
+    let c12 = m01 * m02 - m00 * m12;
+    let c22 = m00 * m11 - m01 * m01;
+
+    let col0 = [c00, c01, c02];
+    let col1 = [c01, c11, c12];
+    let col2 = [c02, c12, c22];
 
     let n0 = norm_sq(col0);
     let n1 = norm_sq(col1);
@@ -843,7 +839,7 @@ fn slew_toward(prev: [f32; 3], target: [f32; 3], step: f32) -> [f32; 3] {
 
 // 按 `‖v‖₂² = 3` 归一化的 KCL 残差方差：`Q(v) = 3·vᵀCv / ‖v‖₂²`。
 fn normalized_quadratic(cov: [f32; 9], v: [f32; 3]) -> f32 {
-    let norm_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    let norm_sq = norm_sq(v);
     if norm_sq > 0.0 && norm_sq.is_finite() {
         3.0 * quadratic(cov, v) / norm_sq
     } else {

@@ -23,6 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::bench_guard::BenchGuard;
+use crate::policy::{parse_json, Json};
 
 pub(crate) const FW: &str = "software/firmware";
 pub(crate) const XTASK: &str = "software/xtask";
@@ -56,14 +57,14 @@ impl From<String> for TaskError {
     }
 }
 
-struct Workspace {
-    dir: &'static str,
+pub(crate) struct Workspace {
+    pub(crate) dir: &'static str,
     lint_targets: &'static [&'static str],
     doc_targets: &'static [&'static str],
 }
 
 /// 验证类命令（`check` / `clippy` / `doc` / `fmt` / `fmt-check`）的唯一覆盖面。
-const WORKSPACES: [Workspace; 4] = [
+pub(crate) const WORKSPACES: [Workspace; 4] = [
     Workspace {
         dir: FW,
         lint_targets: &["--bins"],
@@ -104,9 +105,6 @@ pub(crate) const GATE_COMMANDS: [&str; 15] = [
     "hygiene",
     "tier",
 ];
-
-/// 验证类命令覆盖的四个独立 workspace 目录（H7 用来校验 `Cargo.lock` 齐全）。
-pub(crate) const WORKSPACE_DIRS: [&str; 4] = [FW, ".", XTASK, BSP];
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -332,11 +330,20 @@ fn fmt_in(dir: &str, tail: &[&str]) -> Result<(), String> {
 }
 
 pub(crate) fn run(cmd: &mut Command) -> Result<(), String> {
+    finish(cmd, false)
+}
+
+fn run_attached(cmd: &mut Command) -> Result<(), String> {
+    finish(cmd, true)
+}
+
+/// 执行子进程；`accept_ctrl_c` 决定交互式 attach 是否把 Ctrl-C 当正常退出。
+fn finish(cmd: &mut Command, accept_ctrl_c: bool) -> Result<(), String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let status = cmd
         .status()
         .map_err(|e| format!("cannot run `{program}`: {e}"))?;
-    if status.success() {
+    if status.success() || (accept_ctrl_c && is_ctrl_c(status)) {
         Ok(())
     } else {
         Err(format!("`{program}` failed ({status})"))
@@ -363,10 +370,13 @@ pub(crate) fn elf_path() -> Result<PathBuf, String> {
         ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let target_dir = json_string_field(&text, "target_directory")
+    let meta = parse_json(&text).map_err(|e| format!("cargo metadata: invalid JSON: {e}"))?;
+    let target_dir = meta
+        .get("target_directory")
+        .and_then(Json::as_str)
         .ok_or_else(|| "cargo metadata: no target_directory".to_string())?;
     let bin =
-        first_bin_name(&text).ok_or_else(|| "cargo metadata: no [[bin]] target".to_string())?;
+        first_bin_name(&meta).ok_or_else(|| "cargo metadata: no [[bin]] target".to_string())?;
     let triple = build_target()?;
     Ok(PathBuf::from(target_dir)
         .join(triple)
@@ -374,57 +384,35 @@ pub(crate) fn elf_path() -> Result<PathBuf, String> {
         .join(bin))
 }
 
-fn json_string_field(text: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":");
-    let start = text.find(&needle)? + needle.len();
-    let rest = &text[start..];
-    let quote = rest.find('"')?;
-    let mut out = String::new();
-    let mut chars = rest[quote + 1..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            _ => out.push(c),
-        }
-    }
-    None
-}
-
-fn first_bin_name(text: &str) -> Option<String> {
-    let mut rest = text;
-    while let Some(i) = rest.find("\"kind\"") {
-        let after = &rest[i + "\"kind\"".len()..];
-        let Some(bin) = after.find("\"bin\"") else {
-            rest = after;
+/// cargo metadata 里第一个 `kind = ["bin"]` 目标的名字。
+fn first_bin_name(meta: &Json) -> Option<&str> {
+    for pkg in meta.get("packages")?.as_array()? {
+        let Some(targets) = pkg.get("targets").and_then(Json::as_array) else {
             continue;
         };
-        let between = &after[..bin];
-        if between
-            .chars()
-            .all(|c| c.is_whitespace() || matches!(c, '"' | '[' | ':' | ',' | ']'))
-        {
-            let tail = &after[bin + "\"bin\"".len()..];
-            if let Some(name) = json_string_field(tail, "name") {
-                return Some(name);
+        for target in targets {
+            let is_bin = target
+                .get("kind")
+                .and_then(Json::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin")));
+            if is_bin {
+                return target.get("name").and_then(Json::as_str);
             }
         }
-        rest = after;
     }
     None
 }
 
-fn build_target() -> Result<String, String> {
+/// `software/firmware/.cargo/config.toml` 的唯一读取点（target 与 runner 都从这里取）。
+fn firmware_config() -> Result<(PathBuf, String), String> {
     let path = Path::new(FW).join(".cargo").join("config.toml");
     let src = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok((path, src))
+}
+
+fn build_target() -> Result<String, String> {
+    let (path, src) = firmware_config()?;
     for line in src.lines() {
         let line = line.trim();
         if let Some(value) = line.strip_prefix("target =") {
@@ -442,14 +430,7 @@ fn size() -> Result<(), String> {
         .to_str()
         .ok_or_else(|| format!("non-UTF-8 path: {}", elf.display()))?;
 
-    let host = host_triple()?;
-    let sysroot = rustc_output(&["--print", "sysroot"])?;
-    let bin = PathBuf::from(sysroot.trim())
-        .join("lib")
-        .join("rustlib")
-        .join(host.trim())
-        .join("bin");
-
+    let bin = llvm_bin_dir()?;
     let llvm_size = tool(&bin, "llvm-size")?;
     let objcopy = tool(&bin, "llvm-objcopy")?;
     let objdump = tool(&bin, "llvm-objdump")?;
@@ -712,29 +693,34 @@ pub(crate) fn clear_reset_vector_catch(chip: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn probe_read_u32(chip: &str, address: u32) -> Result<u32, String> {
+/// 跑一条 `probe-rs <verb> b32 ...`，返回 stdout；失败信息带地址上下文。
+fn probe_b32(chip: &str, verb: &str, values: &[String], address: u32) -> Result<String, String> {
     let mut cmd = Command::new("probe-rs");
-    cmd.args([
-        "read",
-        "b32",
-        &format!("0x{address:08x}"),
-        "1",
-        "--chip",
-        chip,
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args([verb, "b32"])
+        .args(values)
+        .args(["--chip", chip])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     add_configured_probe(&mut cmd);
     let out = cmd
         .output()
-        .map_err(|e| format!("probe-rs read 启动失败: {e}"))?;
+        .map_err(|e| format!("probe-rs {verb} 启动失败: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "probe-rs read 0x{address:08x} 失败: {}",
+            "probe-rs {verb} 0x{address:08x} 失败: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn probe_read_u32(chip: &str, address: u32) -> Result<u32, String> {
+    let text = probe_b32(
+        chip,
+        "read",
+        &[format!("0x{address:08x}"), "1".to_string()],
+        address,
+    )?;
     let token = text
         .split_whitespace()
         .next()
@@ -744,28 +730,13 @@ fn probe_read_u32(chip: &str, address: u32) -> Result<u32, String> {
 }
 
 fn probe_write_u32(chip: &str, address: u32, value: u32) -> Result<(), String> {
-    let mut cmd = Command::new("probe-rs");
-    cmd.args([
-        "write",
-        "b32",
-        &format!("0x{address:08x}"),
-        &format!("0x{value:08x}"),
-        "--chip",
+    probe_b32(
         chip,
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-    add_configured_probe(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("probe-rs write 启动失败: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "probe-rs write 0x{address:08x} 失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+        "write",
+        &[format!("0x{address:08x}"), format!("0x{value:08x}")],
+        address,
+    )
+    .map(|_| ())
 }
 
 fn recover(args: &[String]) -> Result<(), TaskError> {
@@ -913,27 +884,12 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
     }
     let chip = chip_name().map_err(TaskError::from)?;
     let elf = elf_path().map_err(TaskError::from)?;
-    let log_dir = std::env::current_dir()
-        .map_err(|e| TaskError::generic(format!("cannot get cwd: {e}")))?
-        .join(".scratch")
-        .join("hil");
-    std::fs::create_dir_all(&log_dir)
-        .map_err(|e| TaskError::generic(format!("cannot create {}: {e}", log_dir.display())))?;
+    let log_dir = scratch_hil_dir().map_err(TaskError::generic)?;
     let log = log_dir.join("run.log");
     let _ = std::fs::remove_file(&log);
     println!("RTT log: {}", log.display());
 
-    let mut cmd = Command::new("probe-rs");
-    cmd.current_dir(FW)
-        .arg("run")
-        .arg("--no-catch-reset")
-        .args(["--chip", &chip]);
-    add_configured_probe(&mut cmd);
-    cmd.arg("--target-output-file")
-        .arg(&log)
-        .arg(&elf)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    let mut cmd = probe_run_cmd(&chip, &log, &elf);
     let mut child = cmd.spawn().map_err(|e| {
         TaskError::generic(format!("无法启动 probe-rs（检查探针连接与 PATH）: {e}"))
     })?;
@@ -1000,26 +956,12 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
     }
 }
 
-fn run_attached(cmd: &mut Command) -> Result<(), String> {
-    let program = cmd.get_program().to_string_lossy().into_owned();
-    let status = cmd
-        .status()
-        .map_err(|e| format!("cannot run `{program}`: {e}"))?;
-    if status.success() || is_ctrl_c(status) {
-        Ok(())
-    } else {
-        Err(format!("`{program}` failed ({status})"))
-    }
-}
-
 fn is_ctrl_c(status: ExitStatus) -> bool {
     matches!(status.code(), Some(130) | Some(-1_073_741_510))
 }
 
 pub(crate) fn chip_name() -> Result<String, String> {
-    let path = Path::new(FW).join(".cargo").join("config.toml");
-    let src = std::fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let (path, src) = firmware_config()?;
     for line in src.lines() {
         if !line.trim_start().starts_with("runner") {
             continue;
@@ -1066,6 +1008,57 @@ pub(crate) fn tool(dir: &Path, name: &str) -> Result<PathBuf, String> {
         "{} not found (needs the `llvm-tools` component: rustup component add llvm-tools)",
         plain.display()
     ))
+}
+
+/// 宿主 `rustlib/<host>/bin`：一条命令取多个 `llvm-*` 工具时只解析一次 sysroot。
+pub(crate) fn llvm_bin_dir() -> Result<PathBuf, String> {
+    let host = host_triple()?;
+    let sysroot = rustc_output(&["--print", "sysroot"])?;
+    Ok(PathBuf::from(sysroot.trim())
+        .join("lib")
+        .join("rustlib")
+        .join(host.trim())
+        .join("bin"))
+}
+
+/// 解析并定位一个 `llvm-*` 工具（单工具调用方用）。
+pub(crate) fn llvm_tool(name: &str) -> Result<PathBuf, String> {
+    tool(&llvm_bin_dir()?, name)
+}
+
+/// 仓库根：`CARGO_MANIFEST_DIR` 是 `software/xtask`。
+pub(crate) fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `probe-rs run --no-catch-reset` 的唯一构型（RTT 落盘到 `log`，stdout 静音）。
+pub(crate) fn probe_run_cmd(chip: &str, log: &Path, elf: &Path) -> Command {
+    let mut cmd = Command::new("probe-rs");
+    cmd.current_dir(FW)
+        .arg("run")
+        .arg("--no-catch-reset")
+        .args(["--chip", chip]);
+    add_configured_probe(&mut cmd);
+    cmd.arg("--target-output-file")
+        .arg(log)
+        .arg(elf)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// `.scratch/hil` 日志目录（不存在则创建）。
+pub(crate) fn scratch_hil_dir() -> Result<PathBuf, String> {
+    let dir = std::env::current_dir()
+        .map_err(|e| format!("cannot get cwd: {e}"))?
+        .join(".scratch")
+        .join("hil");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 fn kib(n: u64) -> String {

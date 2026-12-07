@@ -2,6 +2,8 @@
 //!
 //! 全程使用国际单位制（rad、rad/s、N·m、A），不使用标幺（pu）。
 
+use crate::motor::service_math::clamp_symmetric;
+
 /// MIT 阻抗命令，全部为 SI 单位。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MitCommand {
@@ -44,18 +46,6 @@ pub struct MitOutput {
     pub tau_nm: f32,
     /// 换算并限幅后的 q 轴电流参考，单位 A。
     pub iq_ref_amps: f32,
-}
-
-/// 对称限幅，避免 `f32::clamp` 在目标码里引入 `do_panic`。
-#[inline]
-fn clamp_symmetric(value: f32, limit: f32) -> f32 {
-    if value > limit {
-        limit
-    } else if value < -limit {
-        -limit
-    } else {
-        value
-    }
 }
 
 /// 纯 MIT 阻抗律：非有限输入、非法限幅或负刚度/阻尼返回 `None`。

@@ -255,32 +255,35 @@ static ENC_CRC_ERR: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(feature = "hil-open-loop"))]
 static FAST_SNAPSHOT: FastSnapshot = FastSnapshot::empty();
 
-/// `hil-open-loop`：标定闸门最近结论与 pm 增益，供 RTT 观察。
+/// `hil-open-loop` 台架诊断：标定闸门结论、pm 增益、逐相极值与共模尖峰统计。
+///
+/// 由 20 kHz ISR 单写、`calib`/`monitor` 只读；集中成一个所有者，
+/// 避免十个 `#[cfg(feature = "hil-open-loop")]` 分散在文件顶部。
 #[cfg(feature = "hil-open-loop")]
-static OL_TLS_STATUS: AtomicU32 = AtomicU32::new(0);
+struct OpenLoopDiag {
+    tls_status: AtomicU32,
+    gain_ppm: [AtomicU32; 3],
+    /// 0.2–3.0 s 内逐相原始码极值（ISR 单写者）。
+    min: [AtomicU32; 3],
+    max: [AtomicU32; 3],
+    spike_n: AtomicU32,
+    /// 首个共模尖峰当拍 `TIM1_CNT`（高 16 位存 `DIR`）。
+    spike_cnt: AtomicU32,
+    spike_max_kcl: AtomicU32,
+    status_hist: [AtomicU32; 7],
+}
+
 #[cfg(feature = "hil-open-loop")]
-static OL_GAIN_PPM: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-/// `hil-open-loop`：0.2–3.0 s 内逐相原始码极值（ISR 单写者）。
-#[cfg(feature = "hil-open-loop")]
-static OL_MIN_A: AtomicU32 = AtomicU32::new(4_095);
-#[cfg(feature = "hil-open-loop")]
-static OL_MIN_B: AtomicU32 = AtomicU32::new(4_095);
-#[cfg(feature = "hil-open-loop")]
-static OL_MIN_C: AtomicU32 = AtomicU32::new(4_095);
-#[cfg(feature = "hil-open-loop")]
-static OL_MAX_A: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "hil-open-loop")]
-static OL_MAX_B: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "hil-open-loop")]
-static OL_MAX_C: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "hil-open-loop")]
-static OL_SPIKE_N: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "hil-open-loop")]
-static OL_SPIKE_CNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "hil-open-loop")]
-static OL_SPIKE_MAX_KCL: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "hil-open-loop")]
-static OL_STATUS_HIST: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+static OL_DIAG: OpenLoopDiag = OpenLoopDiag {
+    tls_status: AtomicU32::new(0),
+    gain_ppm: [const { AtomicU32::new(0) }; 3],
+    min: [const { AtomicU32::new(4_095) }; 3],
+    max: [const { AtomicU32::new(0) }; 3],
+    spike_n: AtomicU32::new(0),
+    spike_cnt: AtomicU32::new(0),
+    spike_max_kcl: AtomicU32::new(0),
+    status_hist: [const { AtomicU32::new(0) }; 7],
+};
 
 /// 跨上下文权威跳闸联锁：`current` 与 `init` 跳闸时 `Release` 置位，
 /// `calib @2` 签发 `PromotionPermit` 前 `Acquire` 检查，消除双监督器 split-brain。
@@ -452,6 +455,27 @@ fn calibration_window_mask(duty: Duty) -> WindowMask {
     }
 }
 
+/// 把角度归一到 `[0, 2π)`：O(1) 有界折返，防异常极大值在 20 kHz ISR 内死循环。
+#[inline]
+fn wrap_tau(x: f32) -> f32 {
+    const INV_TAU: f32 = 1.0 / core::f32::consts::TAU;
+    if !x.is_finite() || x.abs() > 1.0e4 {
+        return 0.0;
+    }
+    let k = (x * INV_TAU) as i32;
+    let mut r = x - (k as f32) * core::f32::consts::TAU;
+    if r >= core::f32::consts::TAU {
+        r -= core::f32::consts::TAU;
+    } else if r < 0.0 {
+        r += core::f32::consts::TAU;
+    }
+    if !(0.0..core::f32::consts::TAU).contains(&r) {
+        0.0
+    } else {
+        r
+    }
+}
+
 #[cfg(not(feature = "hil-open-loop"))]
 #[inline]
 fn finite_or_zero(x: f32) -> f32 {
@@ -506,7 +530,7 @@ fn store_active_offset(off: [f32; 3]) {
 #[cfg(feature = "hil-open-loop")]
 #[inline]
 fn store_gain_ppm(gain: [f32; 3]) {
-    for (slot, g) in OL_GAIN_PPM.iter().zip(gain) {
+    for (slot, g) in OL_DIAG.gain_ppm.iter().zip(gain) {
         slot.store((g * 1_000_000.0) as u32, Ordering::Relaxed);
     }
 }
@@ -515,15 +539,13 @@ fn store_gain_ppm(gain: [f32; 3]) {
 #[cfg(feature = "hil-open-loop")]
 #[inline]
 fn track_open_loop_extremes(code: [u16; 3]) {
-    let mins = [&OL_MIN_A, &OL_MIN_B, &OL_MIN_C];
-    let maxs = [&OL_MAX_A, &OL_MAX_B, &OL_MAX_C];
     for (i, c) in code.iter().enumerate() {
         let v = u32::from(*c);
-        if v < mins[i].load(Ordering::Relaxed) {
-            mins[i].store(v, Ordering::Relaxed);
+        if v < OL_DIAG.min[i].load(Ordering::Relaxed) {
+            OL_DIAG.min[i].store(v, Ordering::Relaxed);
         }
-        if v > maxs[i].load(Ordering::Relaxed) {
-            maxs[i].store(v, Ordering::Relaxed);
+        if v > OL_DIAG.max[i].load(Ordering::Relaxed) {
+            OL_DIAG.max[i].store(v, Ordering::Relaxed);
         }
     }
 }
@@ -568,6 +590,55 @@ unsafe fn HardFault(_ef: &ExceptionFrame) -> ! {
 mod app {
     use super::*;
 
+    /// 非开环快环工作集：编码器视图、上行命令与下行快照暂存。
+    ///
+    /// 与 `OpenLoopState` 互斥编译。集中成一组，`CurrentState` 上不再散布 16 个
+    /// `#[cfg(not(feature = "hil-open-loop"))]` 字段属性；它仍是同一条 20 kHz 单写者路径。
+    #[cfg(not(feature = "hil-open-loop"))]
+    struct FastState {
+        /// 本拍三相原始码；快照发布与电流归算共用。
+        last_code: [u16; 3],
+        /// 本拍母线原始码。
+        last_vbus_raw: u16,
+        /// 本拍硬件采样窗口判据。
+        last_window_ok: bool,
+        /// 本拍三路样本全部有效。
+        last_all_valid: bool,
+        /// 最近一次编码器快照（`calib @2` 发布）。
+        enc_frame: EncFrame,
+        /// 是否已收到过编码器快照。
+        enc_have: bool,
+        /// 外推后的本拍电角度，单位 rad。
+        enc_theta_e: f32,
+        /// 本拍电角速度，单位 rad/s（快照值，不额外外推）。
+        enc_omega_e: f32,
+        /// 下行快照抽帧计数器（0..`FAST_PUB_DIV`）。
+        fast_pub_ticks: u8,
+        /// 上一拍完整 DWT 周期（含其快照发布成本）。
+        last_elapsed: u32,
+        /// 本拍 dq 观测电流，单位 A；未跑电流环时为 0。
+        fast_i_dq: [f32; 2],
+        /// 下行快照的 ISR 私有暂存；避免 64 B 视图占用中断栈。
+        pending_view: FastView,
+        /// 最近一次读到的上行命令快照。
+        cmd: CmdView,
+        /// 是否已读到过一帧上行命令。
+        cmd_seen: bool,
+        /// 命令 TTL 内且模式为 `Run`（未过编码器健康门）。
+        cmd_run: bool,
+        /// 编码器健康门通过、真正走闭环电流环。
+        closed_loop: bool,
+    }
+
+    /// `hil-open-loop` 开环转动状态：累加拍数与当前电角度。
+    #[cfg(feature = "hil-open-loop")]
+    struct OpenLoopState {
+        /// 开环转动累加拍数。
+        tick: u32,
+        /// 当前开环电角度，单位 rad。
+        theta_rad: f32,
+    }
+
     /// 20 kHz 快环私有状态：严格单写者，零共享锁。
     pub struct CurrentState {
         adc: Adc,
@@ -581,66 +652,18 @@ mod app {
         bridge_enabled: bool,
         driver_awake: bool,
         last_tick: u32,
-        /// 本拍三相原始码；快照发布与电流归算共用。
-        #[cfg(not(feature = "hil-open-loop"))]
-        last_code: [u16; 3],
-        /// 本拍母线原始码。
-        #[cfg(not(feature = "hil-open-loop"))]
-        last_vbus_raw: u16,
-        /// 本拍硬件采样窗口判据。
-        #[cfg(not(feature = "hil-open-loop"))]
-        last_window_ok: bool,
-        /// 本拍三路样本全部有效。
-        #[cfg(not(feature = "hil-open-loop"))]
-        last_all_valid: bool,
         /// 上一拍实际写入 CCR 的输出；桥未使能/故障时保持中性 0.5。
         last_duty: Duty,
         /// 本拍采样窗位图，取自上一拍 `last_duty`；只用于 trace 与标定准入。
         window_mask: WindowMask,
         /// 活动标定快照的零拷贝落点；只有 `sync_calibration` 写。
         cal_snapshot: ActiveCalibration,
-        /// 最近一次编码器快照（`calib @2` 发布）。
+        /// 非开环快环工作集：编码器视图、命令与下行快照暂存。
         #[cfg(not(feature = "hil-open-loop"))]
-        enc_frame: EncFrame,
-        /// 是否已收到过编码器快照。
-        #[cfg(not(feature = "hil-open-loop"))]
-        enc_have: bool,
-        /// 外推后的本拍电角度，单位 rad。
-        #[cfg(not(feature = "hil-open-loop"))]
-        enc_theta_e: f32,
-        /// 本拍电角速度，单位 rad/s（快照值，不额外外推）。
-        #[cfg(not(feature = "hil-open-loop"))]
-        enc_omega_e: f32,
-        /// 下行快照抽帧计数器（0..`FAST_PUB_DIV`）。
-        #[cfg(not(feature = "hil-open-loop"))]
-        fast_pub_ticks: u8,
-        /// 上一拍完整 DWT 周期（含其快照发布成本）。
-        #[cfg(not(feature = "hil-open-loop"))]
-        last_elapsed: u32,
-        /// 本拍 dq 观测电流，单位 A；未跑电流环时为 0。
-        #[cfg(not(feature = "hil-open-loop"))]
-        fast_i_dq: [f32; 2],
-        /// 下行快照的 ISR 私有暂存；避免 64 B 视图占用中断栈。
-        #[cfg(not(feature = "hil-open-loop"))]
-        pending_view: FastView,
-        /// 最近一次读到的上行命令快照。
-        #[cfg(not(feature = "hil-open-loop"))]
-        cmd: CmdView,
-        /// 是否已读到过一帧上行命令。
-        #[cfg(not(feature = "hil-open-loop"))]
-        cmd_seen: bool,
-        /// 命令 TTL 内且模式为 `Run`（未过编码器健康门）。
-        #[cfg(not(feature = "hil-open-loop"))]
-        cmd_run: bool,
-        /// 编码器健康门通过、真正走闭环电流环。
-        #[cfg(not(feature = "hil-open-loop"))]
-        closed_loop: bool,
-        /// `hil-open-loop`：开环转动累加拍数。
+        fast_io: FastState,
+        /// `hil-open-loop` 开环转动状态。
         #[cfg(feature = "hil-open-loop")]
-        ol_tick: u32,
-        /// `hil-open-loop`：当前开环电角度，单位 rad。
-        #[cfg(feature = "hil-open-loop")]
-        ol_theta_rad: f32,
+        ol: OpenLoopState,
     }
 
     #[shared]
@@ -722,6 +745,23 @@ mod app {
         }
     }
 
+    /// 关桥并把安全监督器首个原因的锁存广播到跨上下文联锁。
+    #[inline(always)]
+    fn latch_off(current: &mut CurrentState) {
+        current.pwm.coast();
+        current.bridge_enabled = false;
+        let _ = current.safety.latch();
+        SAFETY_INTERLOCK.latch();
+    }
+
+    /// 已知原因的立即跳闸：先关桥，再交权威监督器锁存。
+    #[inline(always)]
+    fn coast_and_trip(current: &mut CurrentState, reason: TripReason) {
+        current.pwm.coast();
+        current.bridge_enabled = false;
+        latch_trip(&mut current.safety, reason);
+    }
+
     /// `current @8` 只读编码器快照并做线性外推：无 SPI、无速度计算、无 MIT。
     ///
     /// 读不到快照沿用上一拍；外推时长限幅到 [`ENC_EXTRAP_MAX_US`]。闭环硬失败
@@ -732,42 +772,36 @@ mod app {
     #[inline(never)]
     fn update_encoder_view(current: &mut CurrentState, now_us: u32) {
         if let Some(frame) = ENC_SNAPSHOT.read_once() {
-            current.enc_frame = frame;
-            current.enc_have = true;
+            current.fast_io.enc_frame = frame;
+            current.fast_io.enc_have = true;
         }
-        if !current.enc_have {
-            current.enc_theta_e = 0.0;
-            current.enc_omega_e = 0.0;
+        if !current.fast_io.enc_have {
+            current.fast_io.enc_theta_e = 0.0;
+            current.fast_io.enc_omega_e = 0.0;
             return;
         }
-        let frame = current.enc_frame;
+        let frame = current.fast_io.enc_frame;
         let raw_age_us = now_us.wrapping_sub(frame.t_us);
         let stale = raw_age_us > ENC_EXTRAP_MAX_US;
         let age_us = if stale { ENC_EXTRAP_MAX_US } else { raw_age_us };
         let dt_s = (age_us as f32) * 1e-6;
-        let mut theta = finite_or_zero(frame.theta_e_rad + frame.omega_e_rad_s * dt_s);
-        while theta >= core::f32::consts::TAU {
-            theta -= core::f32::consts::TAU;
-        }
-        while theta < 0.0 {
-            theta += core::f32::consts::TAU;
-        }
-        current.enc_theta_e = theta;
-        current.enc_omega_e = frame.omega_e_rad_s;
+        let theta = wrap_tau(finite_or_zero(
+            frame.theta_e_rad + frame.omega_e_rad_s * dt_s,
+        ));
+        current.fast_io.enc_theta_e = theta;
+        current.fast_io.enc_omega_e = frame.omega_e_rad_s;
 
         let latched = frame.health_flags & ENC_FLAG_LATCHED != 0;
         let armed = frame.health_flags & ENC_FLAG_ARMED != 0;
-        if current.closed_loop {
+        if current.fast_io.closed_loop {
             if latched || stale {
-                current.pwm.coast();
-                current.bridge_enabled = false;
-                current.closed_loop = false;
-                latch_trip(&mut current.safety, TripReason::EncoderLoss);
-            } else if !current.cmd_run || !armed {
-                current.closed_loop = false;
+                current.fast_io.closed_loop = false;
+                coast_and_trip(current, TripReason::EncoderLoss);
+            } else if !current.fast_io.cmd_run || !armed {
+                current.fast_io.closed_loop = false;
             }
-        } else if current.cmd_run && armed && !latched && !stale {
-            current.closed_loop = true;
+        } else if current.fast_io.cmd_run && armed && !latched && !stale {
+            current.fast_io.closed_loop = true;
         }
     }
 
@@ -780,17 +814,17 @@ mod app {
     #[inline(never)]
     fn update_command(current: &mut CurrentState, now_us: u32) {
         if let Some(cmd) = CMD_SNAPSHOT.read_once() {
-            current.cmd = cmd;
-            current.cmd_seen = true;
+            current.fast_io.cmd = cmd;
+            current.fast_io.cmd_seen = true;
         }
-        let cmd = current.cmd;
+        let cmd = current.fast_io.cmd;
         let ttl_ms = if cmd.ttl_ms == 0 {
             CAN_TIMEOUT_MS
         } else {
             cmd.ttl_ms
         };
         let age_us = now_us.wrapping_sub(cmd.t_us as u32);
-        current.cmd_run = current.cmd_seen
+        current.fast_io.cmd_run = current.fast_io.cmd_seen
             && age_us <= u32::from(ttl_ms) * 1_000
             && cmd.mode == Mode::Run.as_u8();
     }
@@ -799,13 +833,13 @@ mod app {
     #[cfg(not(feature = "hil-open-loop"))]
     #[inline]
     fn closed_loop_target(current: &CurrentState) -> DqTarget {
-        if !current.closed_loop {
+        if !current.fast_io.closed_loop {
             return DqTarget {
                 d_amps: 0.0,
                 q_amps: 0.0,
             };
         }
-        let [d_cmd, q_cmd] = current.cmd.i_dq_amps;
+        let [d_cmd, q_cmd] = current.fast_io.cmd.i_dq_amps;
         DqTarget {
             d_amps: finite_or_zero(d_cmd),
             q_amps: finite_or_zero(q_cmd),
@@ -815,7 +849,7 @@ mod app {
     /// 本拍状态字：模式取闭环门，故障码取安全监督器首个原因。
     #[cfg(not(feature = "hil-open-loop"))]
     fn status_word(current: &CurrentState, window_ok: bool, all_valid: bool) -> StatusWord {
-        let mode = if current.closed_loop {
+        let mode = if current.fast_io.closed_loop {
             Mode::Run
         } else {
             Mode::Standby
@@ -847,15 +881,15 @@ mod app {
         let frame = match frame {
             Some(frame) => frame,
             None => {
-                let (sin, cos) = sin_cos(current.enc_theta_e);
+                let (sin, cos) = sin_cos(current.fast_io.enc_theta_e);
                 SinCos { sin, cos }
             }
         };
         match current.fast.step_with_frame(
             FastInput {
                 code,
-                theta_e_rad: current.enc_theta_e,
-                omega_e_rad_s: current.enc_omega_e,
+                theta_e_rad: current.fast_io.enc_theta_e,
+                omega_e_rad_s: current.fast_io.enc_omega_e,
                 target,
                 vbus_v: safe_vbus,
                 inv_vbus: 1.0 / safe_vbus,
@@ -864,7 +898,7 @@ mod app {
             frame,
         ) {
             Some(out) => {
-                current.fast_i_dq = [out.i_dq.d_amps, out.i_dq.q_amps];
+                current.fast_io.fast_i_dq = [out.i_dq.d_amps, out.i_dq.q_amps];
                 Duty::Pwm {
                     a: out.duty[0],
                     b: out.duty[1],
@@ -872,10 +906,73 @@ mod app {
                 }
             }
             None => {
-                current.fast_i_dq = [0.0; 2];
+                current.fast_io.fast_i_dq = [0.0; 2];
                 Duty::Coast
             }
         }
+    }
+
+    /// `hil-open-loop` 一拍：25 Hz / 5 V 电压矢量，3 s 后自动 Coast，并统计共模尖峰。
+    ///
+    /// 只在台架特性下编译。与 `run_fast_step` 对称：20 kHz ISR 的控制面只剩一条分支，
+    /// 80 ns 级尖峰统计与极值跟踪不占 ISR 的直线代码空间。
+    #[cfg(feature = "hil-open-loop")]
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
+    #[inline(never)]
+    fn step_open_loop(
+        current: &mut CurrentState,
+        code: [u16; 3],
+        vbus_raw: u16,
+        tim1_cnt: u16,
+        freeze: &mut Option<TripReason>,
+    ) -> Duty {
+        if current.ol.tick >= OL_STOP_TICK {
+            current.pwm.coast();
+            current.bridge_enabled = false;
+            return Duty::Coast;
+        }
+        let v_mag = if current.ol.tick >= OL_RAMP_TICKS {
+            OL_V_TARGET_V
+        } else {
+            OL_V_TARGET_V * (current.ol.tick as f32) / (OL_RAMP_TICKS as f32)
+        };
+        current.ol.theta_rad = wrap_tau(current.ol.theta_rad + OL_DTHETA_RAD);
+        let vbus_v = f32::from(vbus_raw) * config_hw::VBUS_MV_PER_LSB * 0.001;
+        let vbus_v = if vbus_v < 1.0 { 1.0 } else { vbus_v };
+        let ab = inverse_park(v_mag, 0.0, current.ol.theta_rad);
+        let duty = match normalize_volts_with_inv(ab.alpha_v, ab.beta_v, 1.0 / vbus_v) {
+            Some((alpha, beta)) => {
+                let [a, b, c] = space_vector_pwm(alpha, beta);
+                Duty::Pwm { a, b, c }
+            }
+            None => Duty::Coast,
+        };
+        current.ol.tick = current.ol.tick.wrapping_add(1);
+        let in_stats_window = current.ol.tick >= OL_RAMP_TICKS && current.ol.tick < OL_STOP_TICK;
+        if in_stats_window {
+            track_open_loop_extremes(code);
+        }
+        if current.ol.tick == OL_FREEZE_TICK {
+            *freeze = Some(TripReason::Glitch);
+        }
+        // 统计全 2.8 s（56 000 拍）内三相共模尖峰频次、最大幅值及当拍 TIM1_CNT/DIR。
+        let kcl_lsb =
+            (i32::from(code[0]) - 2040) + (i32::from(code[1]) - 2040) + (i32::from(code[2]) - 2040);
+        if in_stats_window && kcl_lsb > 45 {
+            let prev_n = OL_DIAG.spike_n.fetch_add(1, Ordering::Relaxed);
+            if prev_n == 0 {
+                let dir = u32::from(TIM1_REGS.cr1().read().dir() as u8);
+                OL_DIAG
+                    .spike_cnt
+                    .store((dir << 16) | u32::from(tim1_cnt), Ordering::Relaxed);
+            }
+            let cur_kcl = kcl_lsb as u32;
+            if cur_kcl > OL_DIAG.spike_max_kcl.load(Ordering::Relaxed) {
+                OL_DIAG.spike_max_kcl.store(cur_kcl, Ordering::Relaxed);
+            }
+            current.trace.freeze();
+        }
+        duty
     }
 
     /// 1 kHz 抽帧发布下行快照；返回后 ISR 再测最终 DWT，发布成本计入 `elapsed`。
@@ -883,12 +980,12 @@ mod app {
     #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn maybe_publish_fast(current: &mut CurrentState, now_us: u32) {
-        if current.fast_pub_ticks == 0 {
-            fill_fast_view(current, now_us, current.last_elapsed);
-            FAST_SNAPSHOT.write(&current.pending_view);
-            current.fast_pub_ticks = FAST_PUB_DIV - 1;
+        if current.fast_io.fast_pub_ticks == 0 {
+            fill_fast_view(current, now_us, current.fast_io.last_elapsed);
+            FAST_SNAPSHOT.write(&current.fast_io.pending_view);
+            current.fast_io.fast_pub_ticks = FAST_PUB_DIV - 1;
         } else {
-            current.fast_pub_ticks -= 1;
+            current.fast_io.fast_pub_ticks -= 1;
         }
     }
 
@@ -900,21 +997,29 @@ mod app {
     #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn fill_fast_view(current: &mut CurrentState, now_us: u32, cycles: u32) {
-        let phase = currents(&current.fast.sense(), current.last_code);
-        let [i_d, i_q] = current.fast_i_dq;
+        let phase = currents(&current.fast.sense(), current.fast_io.last_code);
+        let [i_d, i_q] = current.fast_io.fast_i_dq;
         let [da, db, dc] = match current.last_duty {
             Duty::Coast => [0.0; 3],
             Duty::Pwm { a, b, c } => [a.get().to_ratio(), b.get().to_ratio(), c.get().to_ratio()],
         };
-        let word = status_word(current, current.last_window_ok, current.last_all_valid);
-        let margin_permille = if current.last_window_ok { 1_000 } else { 0 };
-        let view = &mut current.pending_view;
+        let word = status_word(
+            current,
+            current.fast_io.last_window_ok,
+            current.fast_io.last_all_valid,
+        );
+        let margin_permille = if current.fast_io.last_window_ok {
+            1_000
+        } else {
+            0
+        };
+        let view = &mut current.fast_io.pending_view;
         view.t_us = u64::from(now_us);
         view.i_abc_amps = [phase.a_amps, phase.b_amps, phase.c_amps];
         view.i_dq_amps = [i_d, i_q];
         view.duty_norm = [da, db, dc];
-        view.theta_e_rad = current.enc_theta_e;
-        view.vbus_v = f32::from(current.last_vbus_raw) * config_hw::VBUS_MV_PER_LSB * 0.001;
+        view.theta_e_rad = current.fast_io.enc_theta_e;
+        view.vbus_v = f32::from(current.fast_io.last_vbus_raw) * config_hw::VBUS_MV_PER_LSB * 0.001;
         view.isr_cycles = cycles;
         view.state = word.raw();
         view.margin_permille = margin_permille;
@@ -1105,11 +1210,7 @@ mod app {
         }
         let sleep_offset_lsb: Option<[i16; 3]> = if sleep_count > 0 {
             let half = sleep_count / 2;
-            Some([
-                ((sleep_sum[0] + half) / sleep_count) as i16 - OFFSET_MID_CODE,
-                ((sleep_sum[1] + half) / sleep_count) as i16 - OFFSET_MID_CODE,
-                ((sleep_sum[2] + half) / sleep_count) as i16 - OFFSET_MID_CODE,
-            ])
+            Some(sleep_sum.map(|s| ((s + half) / sleep_count) as i16 - OFFSET_MID_CODE))
         } else {
             None
         };
@@ -1130,11 +1231,7 @@ mod app {
         }
         let boot_offset = if count > 0 {
             let inv = 1.0 / (count as f32);
-            [
-                (sum[0] as f32) * inv,
-                (sum[1] as f32) * inv,
-                (sum[2] as f32) * inv,
-            ]
+            sum.map(|s| (s as f32) * inv)
         } else {
             [config_hw::ADC_MIDSCALE_CODE; 3]
         };
@@ -1278,26 +1375,15 @@ mod app {
                         break;
                     }
                     let inv = 1.0 / (acc_n as f32);
-                    final_mean = Some([
-                        (acc[0] as f32) * inv - f32::from(OFFSET_MID_CODE),
-                        (acc[1] as f32) * inv - f32::from(OFFSET_MID_CODE),
-                        (acc[2] as f32) * inv - f32::from(OFFSET_MID_CODE),
-                    ]);
+                    final_mean = Some(acc.map(|a| (a as f32) * inv - f32::from(OFFSET_MID_CODE)));
                 }
             }
             if calib_fault.is_none() {
+                let abs_code = |v: f32| f32::from(OFFSET_MID_CODE) + v;
                 if let Some(mean) = final_mean {
-                    zero_offset = [
-                        f32::from(OFFSET_MID_CODE) + mean[0],
-                        f32::from(OFFSET_MID_CODE) + mean[1],
-                        f32::from(OFFSET_MID_CODE) + mean[2],
-                    ];
+                    zero_offset = mean.map(abs_code);
                 } else if let Some(med) = settled_med {
-                    zero_offset = [
-                        f32::from(OFFSET_MID_CODE) + f32::from(med[0]),
-                        f32::from(OFFSET_MID_CODE) + f32::from(med[1]),
-                        f32::from(OFFSET_MID_CODE) + f32::from(med[2]),
-                    ];
+                    zero_offset = med.map(|m| abs_code(f32::from(m)));
                 }
             }
             defmt::info!(
@@ -1383,45 +1469,33 @@ mod app {
                     bridge_enabled,
                     driver_awake: wake_ok,
                     last_tick: 0,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    last_code: [0; 3],
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    last_vbus_raw: 0,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    last_window_ok: false,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    last_all_valid: false,
                     last_duty: Duty::Coast,
                     window_mask: WindowMask { valid: [false; 3] },
                     cal_snapshot: ActiveCalibration::default(),
                     #[cfg(not(feature = "hil-open-loop"))]
-                    enc_frame: ENC_FRAME_ZERO,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    enc_have: false,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    enc_theta_e: 0.0,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    enc_omega_e: 0.0,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    fast_pub_ticks: 0,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    last_elapsed: 0,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    fast_i_dq: [0.0; 2],
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    pending_view: FAST_VIEW_ZERO,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    cmd: CMD_NEUTRAL,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    cmd_seen: false,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    cmd_run: false,
-                    #[cfg(not(feature = "hil-open-loop"))]
-                    closed_loop: false,
+                    fast_io: FastState {
+                        last_code: [0; 3],
+                        last_vbus_raw: 0,
+                        last_window_ok: false,
+                        last_all_valid: false,
+                        enc_frame: ENC_FRAME_ZERO,
+                        enc_have: false,
+                        enc_theta_e: 0.0,
+                        enc_omega_e: 0.0,
+                        fast_pub_ticks: 0,
+                        last_elapsed: 0,
+                        fast_i_dq: [0.0; 2],
+                        pending_view: FAST_VIEW_ZERO,
+                        cmd: CMD_NEUTRAL,
+                        cmd_seen: false,
+                        cmd_run: false,
+                        closed_loop: false,
+                    },
                     #[cfg(feature = "hil-open-loop")]
-                    ol_tick: 0,
-                    #[cfg(feature = "hil-open-loop")]
-                    ol_theta_rad: 0.0,
+                    ol: OpenLoopState {
+                        tick: 0,
+                        theta_rad: 0.0,
+                    },
                 },
                 tls_gate: TlsGainGate::new_with_offset(zero_offset),
                 promo_gen: 0,
@@ -1459,21 +1533,15 @@ mod app {
 
         // 1. 运行期硬件故障门（nFAULT / COMP6 Break）。
         if current.pwm.break_tripped() {
-            current.pwm.coast();
-            current.bridge_enabled = false;
             OVP_TRIPPED.store(1, Ordering::Relaxed);
-            latch_trip(&mut current.safety, TripReason::Comp6Break);
+            coast_and_trip(current, TripReason::Comp6Break);
         } else if current.driver_awake && current.pwm.nfault_low() {
-            current.pwm.coast();
-            current.bridge_enabled = false;
-            latch_trip(&mut current.safety, TripReason::NfaultPin);
+            coast_and_trip(current, TripReason::NfaultPin);
         }
 
         // 1b. 监督器在 `calib @2` 锁存任务停摆后置位；本拍关桥并锁存。
         if SUPERVISOR_FAULT.load(Ordering::Relaxed) != 0 {
-            current.pwm.coast();
-            current.bridge_enabled = false;
-            latch_trip(&mut current.safety, TripReason::Watchdog);
+            coast_and_trip(current, TripReason::Watchdog);
         }
 
         // 2. 利用 ADC1/2/3 硬件转换窗（3.48 µs = 592 cycles）并行执行命令快照与 SPI1 读角，
@@ -1488,7 +1556,7 @@ mod app {
         //     必须在下面 `take_sample()` 串行等 JEOS 之前算完，Park/逆 Park 复用。
         #[cfg(not(feature = "hil-open-loop"))]
         let fast_frame = if current.safety.state() == SafetyState::Armed {
-            let (sin, cos) = sin_cos(current.enc_theta_e);
+            let (sin, cos) = sin_cos(current.fast_io.enc_theta_e);
             Some(SinCos { sin, cos })
         } else {
             None
@@ -1502,9 +1570,7 @@ mod app {
         match current.adc.take_sample() {
             Err(_) => {
                 ADC_ERRORS.fetch_add(1, Ordering::Relaxed);
-                current.pwm.coast();
-                current.bridge_enabled = false;
-                latch_trip(&mut current.safety, TripReason::AdcTimeout);
+                coast_and_trip(current, TripReason::AdcTimeout);
                 let tick = current.last_tick.wrapping_add(1);
                 current.last_tick = tick;
                 trace::BLACKBOX.push(
@@ -1523,19 +1589,17 @@ mod app {
 
                 // 慢扫 VBUS 软件复核（独立于 COMP6 的第二道防线）。
                 if policy::VBUS_OVP_ENABLED && sample.vbus_raw >= policy::VBUS_OVP_RAW {
-                    current.pwm.coast();
-                    current.bridge_enabled = false;
                     OVP_TRIPPED.store(1, Ordering::Relaxed);
-                    latch_trip(&mut current.safety, TripReason::OverVoltage);
+                    coast_and_trip(current, TripReason::OverVoltage);
                 }
 
                 let all_valid = sample.valid_mask == VALID_MASK_ALL;
                 #[cfg(not(feature = "hil-open-loop"))]
                 {
-                    current.last_code = sample.raw.code;
-                    current.last_vbus_raw = sample.vbus_raw;
-                    current.last_window_ok = sample.window_ok;
-                    current.last_all_valid = all_valid;
+                    current.fast_io.last_code = sample.raw.code;
+                    current.fast_io.last_vbus_raw = sample.vbus_raw;
+                    current.fast_io.last_window_ok = sample.window_ok;
+                    current.fast_io.last_all_valid = all_valid;
                 }
                 if current.bridge_enabled && sample.window_ok && all_valid {
                     ZERO_SUM[0].fetch_add(u32::from(sample.raw.code[0]), Ordering::Relaxed);
@@ -1555,10 +1619,7 @@ mod app {
                 #[cfg(feature = "hil-open-loop")]
                 let mut ol_freeze: Option<TripReason> = None;
                 if tripped {
-                    current.pwm.coast();
-                    current.bridge_enabled = false;
-                    let _ = current.safety.latch();
-                    SAFETY_INTERLOCK.latch();
+                    latch_off(current);
                     // 示波器触发标记：跳闸当拍拉高 PB7（TP_SYNC_FREEZE）并把 DAC1_OUT2
                     // 推到满码。毛刺到跳闸只隔几 µs，预触发窗口能把模拟波形一起抓下来。
                     current.trace.freeze();
@@ -1578,70 +1639,13 @@ mod app {
                         } else {
                             #[cfg(feature = "hil-open-loop")]
                             {
-                                if current.ol_tick >= OL_STOP_TICK {
-                                    current.pwm.coast();
-                                    current.bridge_enabled = false;
-                                    Duty::Coast
-                                } else {
-                                    let v_mag = if current.ol_tick >= OL_RAMP_TICKS {
-                                        OL_V_TARGET_V
-                                    } else {
-                                        OL_V_TARGET_V * (current.ol_tick as f32)
-                                            / (OL_RAMP_TICKS as f32)
-                                    };
-                                    current.ol_theta_rad += OL_DTHETA_RAD;
-                                    if current.ol_theta_rad >= core::f32::consts::TAU {
-                                        current.ol_theta_rad -= core::f32::consts::TAU;
-                                    }
-                                    let vbus_v = f32::from(sample.vbus_raw)
-                                        * config_hw::VBUS_MV_PER_LSB
-                                        * 0.001;
-                                    let vbus_v = if vbus_v < 1.0 { 1.0 } else { vbus_v };
-                                    let ab = inverse_park(v_mag, 0.0, current.ol_theta_rad);
-                                    let duty = match normalize_volts_with_inv(
-                                        ab.alpha_v,
-                                        ab.beta_v,
-                                        1.0 / vbus_v,
-                                    ) {
-                                        Some((alpha, beta)) => {
-                                            let [a, b, c] = space_vector_pwm(alpha, beta);
-                                            Duty::Pwm { a, b, c }
-                                        }
-                                        None => Duty::Coast,
-                                    };
-                                    current.ol_tick = current.ol_tick.wrapping_add(1);
-                                    if current.ol_tick >= OL_RAMP_TICKS
-                                        && current.ol_tick < OL_STOP_TICK
-                                    {
-                                        track_open_loop_extremes(sample.raw.code);
-                                    }
-                                    if current.ol_tick == OL_FREEZE_TICK {
-                                        ol_freeze = Some(TripReason::Glitch);
-                                    }
-                                    // 统计全 2.8 s（56 000 拍）内三相共模尖峰频次、最大幅值及当拍 TIM1_CNT/DIR。
-                                    let kcl_lsb = (i32::from(sample.raw.code[0]) - 2040)
-                                        + (i32::from(sample.raw.code[1]) - 2040)
-                                        + (i32::from(sample.raw.code[2]) - 2040);
-                                    if current.ol_tick >= OL_RAMP_TICKS
-                                        && current.ol_tick < OL_STOP_TICK
-                                        && kcl_lsb > 45
-                                    {
-                                        let prev_n = OL_SPIKE_N.fetch_add(1, Ordering::Relaxed);
-                                        if prev_n == 0 {
-                                            let dir = u32::from(TIM1_REGS.cr1().read().dir() as u8);
-                                            OL_SPIKE_CNT.store(
-                                                (dir << 16) | u32::from(sample.tim1_cnt),
-                                                Ordering::Relaxed,
-                                            );
-                                        }
-                                        let cur_kcl = kcl_lsb as u32;
-                                        if cur_kcl > OL_SPIKE_MAX_KCL.load(Ordering::Relaxed) {
-                                            OL_SPIKE_MAX_KCL.store(cur_kcl, Ordering::Relaxed);
-                                        }
-                                        current.trace.freeze();
-                                    }
-                                    duty
-                                }
+                                step_open_loop(
+                                    current,
+                                    sample.raw.code,
+                                    sample.vbus_raw,
+                                    sample.tim1_cnt,
+                                    &mut ol_freeze,
+                                )
                             }
                             #[cfg(not(feature = "hil-open-loop"))]
                             {
@@ -1704,7 +1708,7 @@ mod app {
         let elapsed = current.dwt.now_cycles().wrapping_sub(start);
         #[cfg(not(feature = "hil-open-loop"))]
         {
-            current.last_elapsed = elapsed;
+            current.fast_io.last_elapsed = elapsed;
         }
         ISR_CYCLES_LAST.store(elapsed, Ordering::Relaxed);
         if elapsed > current.max_cycles {
@@ -1739,10 +1743,7 @@ mod app {
             }
             false
         } else {
-            current.pwm.coast();
-            current.bridge_enabled = false;
-            let _ = current.safety.latch();
-            SAFETY_INTERLOCK.latch();
+            latch_off(current);
             if was_armed {
                 SAFETY_TRIPS.fetch_add(1, Ordering::Relaxed);
             }
@@ -1815,8 +1816,8 @@ mod app {
                 #[cfg(feature = "hil-open-loop")]
                 {
                     let idx = status as usize;
-                    OL_TLS_STATUS.store(idx as u32, Ordering::Relaxed);
-                    if let Some(slot) = OL_STATUS_HIST.get(idx) {
+                    OL_DIAG.tls_status.store(idx as u32, Ordering::Relaxed);
+                    if let Some(slot) = OL_DIAG.status_hist.get(idx) {
                         slot.fetch_add(1, Ordering::Relaxed);
                     }
                     if let Some(est) = gate.last_estimate() {
@@ -1897,17 +1898,8 @@ mod app {
                 state.enc_omega_mech += ENC_OMEGA_ALPHA * (omega_raw - state.enc_omega_mech);
             }
             state.enc_prev_theta = Some(theta_mech);
-            let mut mech = theta_mech - ENC_MECH_ZERO_RAD;
-            while mech < 0.0 {
-                mech += core::f32::consts::TAU;
-            }
-            while mech >= core::f32::consts::TAU {
-                mech -= core::f32::consts::TAU;
-            }
-            let mut theta_e = mech * config_motor::POLE_PAIRS as f32;
-            while theta_e >= core::f32::consts::TAU {
-                theta_e -= core::f32::consts::TAU;
-            }
+            let mech = wrap_tau(theta_mech - ENC_MECH_ZERO_RAD);
+            let theta_e = wrap_tau(mech * config_motor::POLE_PAIRS as f32);
             let omega_e = state.enc_omega_mech * config_motor::POLE_PAIRS as f32;
 
             let cmd_run = mode == Mode::Run && !SAFETY_INTERLOCK.is_latched();
@@ -2001,16 +1993,16 @@ mod app {
                 "open_loop sec={=u32} promo={=u32} g_ppm={=u32},{=u32},{=u32} spk_n={=u32} hist=PE:{=u32},FLT:{=u32},RL:{=u32},HO:{=u32},CP:{=u32},RDY:{=u32}",
                 sec,
                 PROMOTIONS.load(Ordering::Relaxed),
-                OL_GAIN_PPM[0].load(Ordering::Relaxed),
-                OL_GAIN_PPM[1].load(Ordering::Relaxed),
-                OL_GAIN_PPM[2].load(Ordering::Relaxed),
-                OL_SPIKE_N.load(Ordering::Relaxed),
-                OL_STATUS_HIST[1].load(Ordering::Relaxed),
-                OL_STATUS_HIST[2].load(Ordering::Relaxed),
-                OL_STATUS_HIST[3].load(Ordering::Relaxed),
-                OL_STATUS_HIST[4].load(Ordering::Relaxed),
-                OL_STATUS_HIST[5].load(Ordering::Relaxed),
-                OL_STATUS_HIST[6].load(Ordering::Relaxed)
+                OL_DIAG.gain_ppm[0].load(Ordering::Relaxed),
+                OL_DIAG.gain_ppm[1].load(Ordering::Relaxed),
+                OL_DIAG.gain_ppm[2].load(Ordering::Relaxed),
+                OL_DIAG.spike_n.load(Ordering::Relaxed),
+                OL_DIAG.status_hist[1].load(Ordering::Relaxed),
+                OL_DIAG.status_hist[2].load(Ordering::Relaxed),
+                OL_DIAG.status_hist[3].load(Ordering::Relaxed),
+                OL_DIAG.status_hist[4].load(Ordering::Relaxed),
+                OL_DIAG.status_hist[5].load(Ordering::Relaxed),
+                OL_DIAG.status_hist[6].load(Ordering::Relaxed)
             );
         }
         #[cfg(not(feature = "hil-open-loop"))]
@@ -2035,27 +2027,17 @@ mod app {
         let bb = trace::BLACKBOX.summary();
         let comp = bus_comp::state();
         let zero_n = ZERO_N.swap(0, Ordering::Relaxed);
-        let zero_sum = [
-            ZERO_SUM[0].swap(0, Ordering::Relaxed),
-            ZERO_SUM[1].swap(0, Ordering::Relaxed),
-            ZERO_SUM[2].swap(0, Ordering::Relaxed),
-        ];
+        let mut zero_sum = [0u32; 3];
+        for (i, slot) in zero_sum.iter_mut().enumerate() {
+            *slot = ZERO_SUM[i].swap(0, Ordering::Relaxed);
+        }
         if zero_n > 0 {
             let inv = 1.0 / (zero_n as f32);
-            let d = [
-                milli(
-                    zero_sum[0] as f32 * inv
-                        - ACTIVE_OFF_MILLI[0].load(Ordering::Relaxed) as f32 * 0.001,
-                ),
-                milli(
-                    zero_sum[1] as f32 * inv
-                        - ACTIVE_OFF_MILLI[1].load(Ordering::Relaxed) as f32 * 0.001,
-                ),
-                milli(
-                    zero_sum[2] as f32 * inv
-                        - ACTIVE_OFF_MILLI[2].load(Ordering::Relaxed) as f32 * 0.001,
-                ),
-            ];
+            let mut d = [0i32; 3];
+            for (i, slot) in d.iter_mut().enumerate() {
+                let active = ACTIVE_OFF_MILLI[i].load(Ordering::Relaxed) as f32 * 0.001;
+                *slot = milli(zero_sum[i] as f32 * inv - active);
+            }
             defmt::info!(
                 "zero_chk n={=u32} d_a_milli={=i32} d_b_milli={=i32} d_c_milli={=i32}",
                 zero_n,
