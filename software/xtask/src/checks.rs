@@ -165,6 +165,10 @@ pub fn run() -> Result<(), String> {
             id: "I9",
             outcome: check_no_static_mut_or_dyn(),
         },
+        Report {
+            id: "I10",
+            outcome: check_rt_silicon_guards(),
+        },
     ];
 
     let mut failed = false;
@@ -186,7 +190,7 @@ pub fn run() -> Result<(), String> {
         println!("arch_check: FAIL —— 见上面 FAIL 行");
         Err(String::new())
     } else {
-        println!("arch_check: PASS —— I1/I2/I3/I4/I7/I8/I9 全部通过");
+        println!("arch_check: PASS —— I1/I2/I3/I4/I7/I8/I9/I10 全部通过");
         Ok(())
     }
 }
@@ -715,6 +719,238 @@ fn llvm_nm() -> Result<PathBuf, String> {
     tool(&bin, "llvm-nm")
 }
 
+/// I10 —— 实时性能与硅片时序防回归锁（PR #10–#13 实证固化）。
+///
+/// 锁死：1) firmware release thin/fat LTO + single CGU；2) `FLASH_ACR.PRFTEN=1` 与 `verify()` 回读；
+/// 3) `init_ccmram()` 严格早于一切 `.ccmram` 调用与 `enable_update_irq()`；
+/// 4) RM0440 §7.2.17 `RCC.ahb2enr()` 时钟门回读；5) `PRFTEN=1` 下的硬件建立延时下限。
+fn check_rt_silicon_guards() -> Outcome {
+    let read = |path: &str| -> Result<String, Outcome> {
+        std::fs::read_to_string(path).map_err(|e| Outcome::Fail {
+            summary: format!("无法读取 {path}"),
+            details: vec![e.to_string()],
+        })
+    };
+
+    let cargo = match read("software/firmware/Cargo.toml") {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let clock = match read("software/bsp/src/motor/service_clock.rs") {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let main_rs = match read("software/firmware/src/bin/main.rs") {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let bus_adc = match read("software/bsp/src/motor/bus_adc.rs") {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let bus_comp = match read("software/bsp/src/motor/bus_comp.rs") {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let bus_enc = match read("software/bsp/src/motor/bus_encoder.rs") {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let bus_pwm = match read("software/bsp/src/motor/bus_pwm.rs") {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+
+    let hits = evaluate_rt_silicon_guards(
+        &cargo, &clock, &main_rs, &bus_adc, &bus_comp, &bus_enc, &bus_pwm,
+    );
+    if hits.is_empty() {
+        Outcome::Pass(
+            "release LTO/CGU=1 · FLASH_ACR.PRFTEN · init_ccmram 顺序 · RCC 时钟门回读 · 硅片建立延时下限全过"
+                .to_string(),
+        )
+    } else {
+        Outcome::Fail {
+            summary: "实时性能或硅片时序防回归约束被破坏：".to_string(),
+            details: hits,
+        }
+    }
+}
+
+fn strip_comments_source(src: &str) -> String {
+    src.lines().map(code_only).collect::<Vec<_>>().join("\n")
+}
+
+/// 从 `cortex_m::asm::delay(<expr>)` 提取纯整数周期字面量（允许 `_` 分隔）。
+fn extract_literal_delays(code: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let needle = "cortex_m::asm::delay(";
+    let mut rest = code;
+    while let Some(idx) = rest.find(needle) {
+        rest = &rest[idx + needle.len()..];
+        let Some(end) = rest.find(')') else {
+            break;
+        };
+        let arg = rest[..end].trim().replace('_', "");
+        if let Ok(n) = arg.parse::<u32>() {
+            out.push(n);
+        }
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+fn evaluate_rt_silicon_guards(
+    cargo_toml: &str,
+    service_clock: &str,
+    main_rs: &str,
+    bus_adc: &str,
+    bus_comp: &str,
+    bus_enc: &str,
+    bus_pwm: &str,
+) -> Vec<String> {
+    let mut hits = Vec::new();
+
+    // 1. firmware release profile: thin/fat LTO + codegen-units = 1
+    let rel_section = cargo_toml.split("[profile.release]").nth(1).unwrap_or("");
+    let rel_code: String = rel_section
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !(rel_code.contains("lto = \"thin\"") || rel_code.contains("lto = \"fat\"")) {
+        hits.push(
+            "software/firmware/Cargo.toml: `[profile.release]` 缺少 `lto = \"thin\"`（或 `fat`）"
+                .to_string(),
+        );
+    }
+    if !rel_code.contains("codegen-units = 1") {
+        hits.push(
+            "software/firmware/Cargo.toml: `[profile.release]` 缺少 `codegen-units = 1`"
+                .to_string(),
+        );
+    }
+
+    // 2. FLASH_ACR.PRFTEN = 1 + dsb/isb + verify() readback
+    let clock_code = strip_comments_source(service_clock);
+    if !clock_code.contains("set_prften(true)")
+        || !clock_code.contains("dsb()")
+        || !clock_code.contains("isb()")
+        || !clock_code.contains(".prften()")
+    {
+        hits.push(
+            "software/bsp/src/motor/service_clock.rs: 必须设置 `set_prften(true)` + `dsb`/`isb` 并在 `verify()` 回读 `.prften()`"
+                .to_string(),
+        );
+    }
+
+    // 3. main::init() 关键启动顺序：emergency_moe_off < init_ccmram < {take_sample_init, FastLoop::new, enable_update_irq}
+    //    以及 embassy_stm32::init < enable_flash_prefetch < service_clock::verify
+    let main_code = strip_comments_source(main_rs);
+    let init_slice = main_code.split("fn init(").nth(1).unwrap_or("");
+    let pos = |needle: &str| init_slice.find(needle);
+    match (
+        pos("emergency_moe_off()"),
+        pos("init_ccmram()"),
+        pos("take_sample_init()"),
+        pos("FastLoop::new("),
+        pos("enable_update_irq()"),
+    ) {
+        (Some(moe), Some(ccm), Some(adc_init), Some(fl), Some(irq))
+            if moe < ccm && ccm < adc_init && ccm < fl && ccm < irq => {}
+        _ => hits.push(
+            "software/firmware/src/bin/main.rs: `init()` 必须保证 `emergency_moe_off() < init_ccmram() < {take_sample_init, FastLoop::new, enable_update_irq}`"
+                .to_string(),
+        ),
+    }
+    match (
+        pos("embassy_stm32::init("),
+        pos("enable_flash_prefetch()"),
+        pos("service_clock::verify()"),
+    ) {
+        (Some(emb), Some(prf), Some(ver)) if emb < prf && prf < ver => {}
+        _ => hits.push(
+            "software/firmware/src/bin/main.rs: `init()` 必须保证 `embassy_stm32::init < enable_flash_prefetch < service_clock::verify`"
+                .to_string(),
+        ),
+    }
+
+    // 4. RM0440 §7.2.17：AHB2 外设时钟门使能后必须哑回读 RCC.ahb2enr()
+    let comp_code = strip_comments_source(bus_comp);
+    if !comp_code.contains("ahb2enr().read()") {
+        hits.push(
+            "software/bsp/src/motor/bus_comp.rs: 开启 DAC4EN 后缺少 RM0440 §7.2.17 `RCC.ahb2enr().read()` 回读"
+                .to_string(),
+        );
+    }
+    let adc_code = strip_comments_source(bus_adc);
+    if !adc_code.contains("ahb2enr().read()") {
+        hits.push(
+            "software/bsp/src/motor/bus_adc.rs: 开启 ADC12EN/ADC345EN 后缺少 RM0440 §7.2.17 `RCC.ahb2enr().read()` 回读"
+                .to_string(),
+        );
+    }
+
+    // 5. PRFTEN=1 @ 170 MHz 下的硬件建立延时下限（防退回依赖 4-WS 慢 Flash 的欠裕量常数）
+    // 5a. bus_adc::configure_adc: ADVREGEN >= 3_400 cyc (20 us), ADCAL->ADEN >= 170 cyc (1 us)
+    let adc_cfg = adc_code.split("fn configure_adc(").nth(1).unwrap_or("");
+    let adc_delays = extract_literal_delays(adc_cfg);
+    if adc_delays.first().copied().unwrap_or(0) < 3_400 {
+        hits.push(format!(
+            "software/bsp/src/motor/bus_adc.rs: `configure_adc` ADVREGEN 建立延时 {:?} < 3,400 cyc（DS12288 20 µs 下限）",
+            adc_delays.first()
+        ));
+    }
+    if adc_delays.get(1).copied().unwrap_or(0) < 170 {
+        hits.push(format!(
+            "software/bsp/src/motor/bus_adc.rs: `configure_adc` ADCAL->ADEN 延时 {:?} < 170 cyc",
+            adc_delays.get(1)
+        ));
+    }
+
+    // 5b. bus_comp::init_ovp: DAC4 wakeup >= 2_040 cyc (12 us), COMP6 start >= 850 cyc (5 us)
+    let comp_init = comp_code.split("fn init_ovp(").nth(1).unwrap_or("");
+    let comp_delays: Vec<u32> = extract_literal_delays(comp_init)
+        .into_iter()
+        .filter(|&d| d > 32)
+        .collect();
+    if comp_delays.first().copied().unwrap_or(0) < 2_040 {
+        hits.push(format!(
+            "software/bsp/src/motor/bus_comp.rs: DAC4 唤醒延时 {:?} < 2,040 cyc（DS12288 12 µs max）",
+            comp_delays.first()
+        ));
+    }
+    if comp_delays.get(1).copied().unwrap_or(0) < 850 {
+        hits.push(format!(
+            "software/bsp/src/motor/bus_comp.rs: COMP6 启动延时 {:?} < 850 cyc（DS12288 5 µs max）",
+            comp_delays.get(1)
+        ));
+    }
+
+    // 5c. bus_encoder: CS setup/hold >= 34 cyc (200 ns = 2x MT6701 100 ns min)
+    let enc_code = strip_comments_source(bus_enc);
+    let enc_delays = extract_literal_delays(&enc_code);
+    if enc_delays.is_empty() || enc_delays.iter().any(|&d| d < 34) {
+        hits.push(format!(
+            "software/bsp/src/motor/bus_encoder.rs: MT6701 CS 建立/保持延时 {enc_delays:?} 低于 34 cyc（200 ns 下限）"
+        ));
+    }
+
+    // 5d. bus_pwm::enable: nSLEEP settle delay present and not shrunken below 1 ms
+    let pwm_code = strip_comments_source(bus_pwm);
+    let pwm_en = pwm_code.split("pub fn enable(").nth(1).unwrap_or("");
+    if !(pwm_en.contains("cortex_m::asm::delay(SYS_CLK_HZ / 500)")
+        || pwm_en.contains("cortex_m::asm::delay(SYS_CLK_HZ / 1_000)"))
+    {
+        hits.push(
+            "software/bsp/src/motor/bus_pwm.rs: `Pwm::enable` 缺少 `>= 1 ms` (`SYS_CLK_HZ / 500` 或 `/ 1_000`) 的 nSLEEP 建立延时"
+                .to_string(),
+        );
+    }
+
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime};
@@ -839,5 +1075,39 @@ mod tests {
         assert!(find_newer_file(fresh_elf, std::slice::from_ref(&src)).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rt_silicon_guards_pass_valid_config_and_catch_every_regression() {
+        use super::evaluate_rt_silicon_guards;
+
+        let cargo = "[profile.release]\ndebug = 2\nlto = \"thin\"\ncodegen-units = 1\n";
+        let clock = "pub fn enable_flash_prefetch(){ FLASH.acr().modify(|w| w.set_prften(true)); dsb(); isb(); }\npub fn verify() -> bool { FLASH.acr().read().prften() }\n";
+        let main_rs = "fn init() { emergency_moe_off(); service_ccm::init_ccmram(); embassy_stm32::init(c); service_clock::enable_flash_prefetch(); service_clock::verify(); adc.take_sample_init(); FastLoop::new(); pwm.enable_update_irq(); }\n";
+        let adc = "RCC.ahb2enr().modify(|w| w.set_adc12en(true)); let _ = RCC.ahb2enr().read();\nfn configure_adc() { cortex_m::asm::delay(6_800); cortex_m::asm::delay(340); }\n";
+        let comp = "fn init_ovp() { RCC.ahb2enr().modify(|w| w.0 |= 1); let _ = RCC.ahb2enr().read(); cortex_m::asm::delay(16); cortex_m::asm::delay(6_800); cortex_m::asm::delay(2_000); }\n";
+        let enc = "cortex_m::asm::delay(60); cortex_m::asm::delay(60);\n";
+        let pwm = "pub fn enable() { cortex_m::asm::delay(SYS_CLK_HZ / 500); }\n";
+
+        assert!(evaluate_rt_silicon_guards(cargo, clock, main_rs, adc, comp, enc, pwm).is_empty());
+
+        // Regression: drop LTO, drop PRFTEN, drop RCC readback, shrink ADVREGEN/DAC4/CS delays, swap init_ccmram.
+        let bad_cargo = "[profile.release]\ndebug = 2\n";
+        let bad_clock = "pub fn verify() -> bool { true }\n";
+        let bad_main = "fn init() { emergency_moe_off(); adc.take_sample_init(); service_ccm::init_ccmram(); embassy_stm32::init(c); service_clock::verify(); service_clock::enable_flash_prefetch(); FastLoop::new(); pwm.enable_update_irq(); }\n";
+        let bad_adc =
+            "fn configure_adc() { cortex_m::asm::delay(1_700); cortex_m::asm::delay(100); }\n";
+        let bad_comp =
+            "fn init_ovp() { cortex_m::asm::delay(2_000); cortex_m::asm::delay(500); }\n";
+        let bad_enc = "cortex_m::asm::delay(20);\n";
+        let bad_pwm = "pub fn enable() {}\n";
+
+        let hits = evaluate_rt_silicon_guards(
+            bad_cargo, bad_clock, bad_main, bad_adc, bad_comp, bad_enc, bad_pwm,
+        );
+        assert!(
+            hits.len() >= 10,
+            "expected >=10 regression hits, got: {hits:?}"
+        );
     }
 }

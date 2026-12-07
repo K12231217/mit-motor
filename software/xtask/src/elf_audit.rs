@@ -126,6 +126,7 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
 
     let bin = llvm_bin_dir()?;
     let objdump = tool(&bin, "llvm-objdump")?;
+    let objcopy = tool(&bin, "llvm-objcopy")?;
     let nm = tool(&bin, "llvm-nm")?;
 
     // 2. 反汇编整份 .text（mangled 用于精确边匹配），再通过 llvm-nm 取 demangled 名称。
@@ -170,6 +171,7 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
     let mut banned_hits: Vec<String> = Vec::new();
     let mut indirect_hits: Vec<String> = Vec::new();
     let mut quota_hits: Vec<String> = Vec::new();
+    let mut layout_hits: Vec<String> = Vec::new();
 
     for (sym, chain) in &paths {
         let demangled = graph
@@ -191,7 +193,30 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let pass = banned_hits.is_empty() && indirect_hits.is_empty() && quota_hits.is_empty();
+    // 4b. 机械防回归：CCM 热路径落位、安全底线留守 Flash、向量表槽位与 ADC 窗内 sin_cos 顺序。
+    layout_hits.extend(check_memory_placement(&graph, &paths));
+    layout_hits.extend(check_sincos_before_adc(&entry.disasm));
+    let vec_tmp = std::env::temp_dir().join(format!("mit-motor-vec-{}.bin", std::process::id()));
+    let vec_ok = Command::new(&objcopy)
+        .args(["-O", "binary", "-j", ".vector_table", elf_str(&elf)?])
+        .arg(&vec_tmp)
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", objcopy.display()))?
+        .success();
+    if vec_ok {
+        let vec_bytes =
+            std::fs::read(&vec_tmp).map_err(|e| format!("cannot read vector table binary: {e}"))?;
+        let _ = std::fs::remove_file(&vec_tmp);
+        layout_hits.extend(check_vector_table(&vec_bytes, entry.addr));
+    } else {
+        let _ = std::fs::remove_file(&vec_tmp);
+        layout_hits.push("llvm-objcopy 提取 `.vector_table` 失败".to_string());
+    }
+
+    let pass = banned_hits.is_empty()
+        && indirect_hits.is_empty()
+        && quota_hits.is_empty()
+        && layout_hits.is_empty();
 
     if save_baseline {
         save_baseline_file(
@@ -206,6 +231,8 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
     }
 
     if json_out {
+        let mut combined_quota = quota_hits.clone();
+        combined_quota.extend(layout_hits.iter().cloned());
         println!(
             "{}",
             format_audit_json(
@@ -218,7 +245,7 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
                     .collect::<Vec<_>>(),
                 &banned_hits,
                 &indirect_hits,
-                &quota_hits,
+                &combined_quota,
                 pass,
             )
         );
@@ -317,12 +344,16 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
             for hit in &quota_hits {
                 println!("  [quota]    {hit}");
             }
+            for hit in &layout_hits {
+                println!("  [layout]   {hit}");
+            }
         }
         Err(format!(
-            "audit FAIL: banned={} indirect={} quota={}",
+            "audit FAIL: banned={} indirect={} quota={} layout={}",
             banned_hits.len(),
             indirect_hits.len(),
-            quota_hits.len()
+            quota_hits.len(),
+            layout_hits.len()
         ))
     }
 }
@@ -1214,6 +1245,167 @@ fn illegal_veneer_targets(graph: &BTreeMap<String, FnInfo>) -> Vec<String> {
         .collect()
 }
 
+const FLASH_BANK1_START: u64 = 0x0800_0000;
+const FLASH_BANK1_END: u64 = 0x0801_0000;
+const CCMRAM_START: u64 = 0x1000_0000;
+const CCMRAM_END: u64 = 0x1000_8000;
+
+/// 核验 20 kHz 热路径落入 0-WS CCM-SRAM，而复位/异常处理/搬运函数 100% 留守 Flash bank 1。
+fn check_memory_placement(
+    graph: &BTreeMap<String, FnInfo>,
+    paths: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    const MUST_BE_CCM: [&str; 4] = [
+        "TIM1_UP_TIM16",
+        "run_fast_step",
+        "take_sample_bounded",
+        "clamp_vq_saturated",
+    ];
+    const MUST_BE_FLASH: [&str; 4] = ["Reset", "HardFault", "rust_begin_unwind", "init_ccmram"];
+
+    let mut hits = Vec::new();
+    for needle in MUST_BE_CCM {
+        let matched: Vec<&FnInfo> = paths
+            .keys()
+            .filter_map(|sym| graph.get(sym))
+            .filter(|info| info.veneer_target.is_none())
+            .filter(|info| info.mangled == needle || info.demangled.contains(needle))
+            .collect();
+        if matched.is_empty() {
+            hits.push(format!("CCM 热路径缺失可达符号 `{needle}`"));
+            continue;
+        }
+        for info in matched {
+            if !(CCMRAM_START..CCMRAM_END).contains(&info.addr) {
+                hits.push(format!(
+                    "热路径 `{}` 回退到 0x{:08x}（必须在 CCM-SRAM 0x1000_0000..0x1000_8000）",
+                    info.demangled, info.addr
+                ));
+            }
+        }
+    }
+
+    for needle in MUST_BE_FLASH {
+        let matched: Vec<&FnInfo> = graph
+            .values()
+            .filter(|info| info.veneer_target.is_none())
+            .filter(|info| {
+                if needle == "Reset" || needle == "HardFault" {
+                    info.mangled == needle || info.demangled == needle
+                } else {
+                    info.mangled.contains(needle) || info.demangled.contains(needle)
+                }
+            })
+            .collect();
+        if matched.is_empty() {
+            hits.push(format!("安全/启动符号 `{needle}` 在 ELF 中缺失"));
+            continue;
+        }
+        for info in matched {
+            if !(FLASH_BANK1_START..FLASH_BANK1_END).contains(&info.addr) {
+                hits.push(format!(
+                    "安全/启动符号 `{}` 误落入 0x{:08x}（必须留守 Flash bank 1 0x0800_0000..0x0801_0000）",
+                    info.demangled, info.addr
+                ));
+            }
+        }
+    }
+
+    hits
+}
+
+/// 核验向量表：系统异常全部指向 Flash bank 1，IRQ25 (`TIM1_UP_TIM16`) 指向 CCM-SRAM 入口。
+fn check_vector_table(vec_bytes: &[u8], expected_isr_addr: u64) -> Vec<String> {
+    const SYSTEM_SLOTS: [(usize, &str); 9] = [
+        (1, "Reset"),
+        (2, "NMI"),
+        (3, "HardFault"),
+        (4, "MemManage"),
+        (5, "BusFault"),
+        (6, "UsageFault"),
+        (11, "SVCall"),
+        (14, "PendSV"),
+        (15, "SysTick"),
+    ];
+    const TIM1_UP_SLOT: usize = 16 + 25;
+
+    let mut hits = Vec::new();
+    let needed = (TIM1_UP_SLOT + 1) * 4;
+    if vec_bytes.len() < needed {
+        hits.push(format!(
+            "`.vector_table` 仅 {} B，不足 IRQ25 槽位（需 >= {needed} B）",
+            vec_bytes.len()
+        ));
+        return hits;
+    }
+
+    let read_slot = |slot: usize| -> u64 {
+        let off = slot * 4;
+        u64::from(u32::from_le_bytes([
+            vec_bytes[off],
+            vec_bytes[off + 1],
+            vec_bytes[off + 2],
+            vec_bytes[off + 3],
+        ]))
+    };
+
+    for (slot, name) in SYSTEM_SLOTS {
+        let raw = read_slot(slot);
+        let addr = raw & !1;
+        if (raw & 1) == 0 || !(FLASH_BANK1_START..FLASH_BANK1_END).contains(&addr) {
+            hits.push(format!(
+                "向量表槽位 {slot} ({name}) = 0x{raw:08x} 非合法 Flash bank 1 Thumb 入口"
+            ));
+        }
+    }
+
+    let isr_raw = read_slot(TIM1_UP_SLOT);
+    let expected_raw = expected_isr_addr | 1;
+    let isr_addr = isr_raw & !1;
+    if isr_raw != expected_raw || !(CCMRAM_START..CCMRAM_END).contains(&isr_addr) {
+        hits.push(format!(
+            "向量表 IRQ25 (TIM1_UP_TIM16) = 0x{isr_raw:08x}，期望 CCM-SRAM 入口 0x{expected_raw:08x}"
+        ));
+    }
+
+    hits
+}
+
+/// 核验 `TIM1_UP_TIM16` 在进入 ADC 采样前执行 `sin_cos` 浮点多项式（与 592 cyc 转换窗重叠）。
+fn check_sincos_before_adc(isr_disasm: &str) -> Vec<String> {
+    let mut enc_addr: Option<u64> = None;
+    let mut fpu_addr: Option<u64> = None;
+    let mut adc_addr: Option<u64> = None;
+
+    for line in isr_disasm.lines() {
+        let Some((addr, _, mnemonic, operands)) = parse_insn_line(line) else {
+            continue;
+        };
+        if enc_addr.is_none() && operands.contains("update_encoder_view") {
+            enc_addr = Some(addr);
+        }
+        if adc_addr.is_none()
+            && (operands.contains("take_sample") || operands.contains("take_sample_bounded"))
+        {
+            adc_addr = Some(addr);
+        }
+        if enc_addr.is_some()
+            && adc_addr.is_none()
+            && fpu_addr.is_none()
+            && matches!(mnemonic_base(mnemonic), "vmla" | "vfma" | "vfnma" | "vmls")
+        {
+            fpu_addr = Some(addr);
+        }
+    }
+
+    match (enc_addr, fpu_addr, adc_addr) {
+        (Some(e), Some(f), Some(a)) if e < f && f < a => Vec::new(),
+        _ => vec![format!(
+            "TIM1_UP_TIM16 反汇编未满足 `update_encoder_view < sin_cos(FPU) < take_sample` 顺序（enc={enc_addr:?}, fpu={fpu_addr:?}, adc={adc_addr:?}）"
+        )],
+    }
+}
+
 fn parse_reloc_call_target(line: &str) -> Option<String> {
     let trimmed = line.trim();
     let (_, after_colon) = trimmed.split_once(':')?;
@@ -1664,7 +1856,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        banned_symbol_reason, check_symbol_audit_quota, check_symbol_stack_quota,
+        banned_symbol_reason, check_memory_placement, check_sincos_before_adc,
+        check_symbol_audit_quota, check_symbol_stack_quota, check_vector_table,
         parse_objdump_functions, parse_objdump_object, parse_stack_sizes, reachable_paths,
         sha256_hex, unresolved_veneers, worst_case_stack,
     };
@@ -1863,5 +2056,89 @@ StackSizes [
         let worst = worst_case_stack(&graph, &frames, "TIM1_UP_TIM16").expect("acyclic");
         assert_eq!(worst.total_bytes, 104 + 472);
         assert_eq!(worst.path, vec!["TIM1_UP_TIM16", "gain_step"]);
+    }
+
+    #[test]
+    fn memory_placement_and_vector_table_and_sincos_order_catch_regressions() {
+        let good_disasm = "\
+080001d8 <Reset>:
+ 80001d8: 4770         \tbx\tlr
+
+08002708 <init_ccmram>:
+ 8002708: 4770         \tbx\tlr
+
+08006cbe <rust_begin_unwind>:
+ 8006cbe: 4770         \tbx\tlr
+
+08008ff2 <HardFault>:
+ 8008ff2: 4770         \tbx\tlr
+
+10000100 <TIM1_UP_TIM16>:
+10000100: f000 f800    \tbl\t0x10000300 <update_encoder_view>
+10000104: ee06 1a03    \tvmla.f32\ts2, s12, s6
+10000108: f000 f800    \tbl\t0x10000200 <take_sample_bounded>
+1000010c: f000 f800    \tbl\t0x10000400 <run_fast_step>
+10000110: 4770         \tbx\tlr
+
+10000200 <take_sample_bounded>:
+10000200: 4770         \tbx\tlr
+
+10000300 <update_encoder_view>:
+10000300: 4770         \tbx\tlr
+
+10000400 <run_fast_step>:
+10000400: f000 f800    \tbl\t0x10000500 <clamp_vq_saturated>
+10000404: 4770         \tbx\tlr
+
+10000500 <clamp_vq_saturated>:
+10000500: 4770         \tbx\tlr
+";
+        let graph = parse_objdump_functions(
+            good_disasm,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
+        let paths = reachable_paths(&graph, "TIM1_UP_TIM16");
+        assert!(check_memory_placement(&graph, &paths).is_empty());
+        assert!(check_sincos_before_adc(&graph["TIM1_UP_TIM16"].disasm).is_empty());
+
+        // Regression 1: HardFault accidentally moved to CCM-SRAM and run_fast_step dropped to Flash.
+        let bad_disasm = good_disasm
+            .replace("08008ff2 <HardFault>:", "10000600 <HardFault>:")
+            .replace(" 8008ff2:", "10000600:")
+            .replace("10000400 <run_fast_step>:", "08004000 <run_fast_step>:")
+            .replace("10000400:", " 8004000:")
+            .replace("10000404:", " 8004004:");
+        let bad_graph = parse_objdump_functions(
+            &bad_disasm,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
+        let bad_paths = reachable_paths(&bad_graph, "TIM1_UP_TIM16");
+        let hits = check_memory_placement(&bad_graph, &bad_paths);
+        assert!(hits.iter().any(|h| h.contains("HardFault")));
+        assert!(hits.iter().any(|h| h.contains("run_fast_step")));
+
+        // Regression 2: sin_cos FPU instruction missing before take_sample_bounded.
+        let no_sincos = "\
+10000100: f000 f800    \tbl\t0x10000300 <update_encoder_view>
+10000104: f000 f800    \tbl\t0x10000200 <take_sample_bounded>
+";
+        assert!(!check_sincos_before_adc(no_sincos).is_empty());
+
+        // Regression 3: Vector table check catches HardFault in CCM or TIM1_UP in Flash.
+        let mut vt = vec![0u8; 42 * 4];
+        for slot in [1, 2, 3, 4, 5, 6, 11, 14, 15] {
+            vt[slot * 4..slot * 4 + 4].copy_from_slice(&0x0800_01d9u32.to_le_bytes());
+        }
+        vt[41 * 4..41 * 4 + 4].copy_from_slice(&0x1000_0101u32.to_le_bytes());
+        assert!(check_vector_table(&vt, 0x1000_0100).is_empty());
+
+        vt[3 * 4..3 * 4 + 4].copy_from_slice(&0x1000_0601u32.to_le_bytes());
+        vt[41 * 4..41 * 4 + 4].copy_from_slice(&0x0800_1001u32.to_le_bytes());
+        let vt_hits = check_vector_table(&vt, 0x1000_0100);
+        assert_eq!(vt_hits.len(), 2);
     }
 }

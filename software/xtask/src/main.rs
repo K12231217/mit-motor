@@ -513,7 +513,12 @@ fn size() -> Result<(), String> {
 
     let (flash_origin, flash) = memory_region("FLASH")?;
     let (ccm_origin, ccm_len) = memory_region("CCMRAM")?;
-    let (ccm_vma, ccm_lma, ccm_size) = ccmram.unwrap_or((ccm_origin, flash_origin, 0));
+    let Some((ccm_vma, ccm_lma, ccm_size)) = ccmram else {
+        return Err(
+            "missing `.ccmram` section in release ELF (20 kHz hot path regressed out of CCM-SRAM)"
+                .to_string(),
+        );
+    };
     let pct = |n: u64| 100.0 * n as f64 / flash as f64;
     let ccm_pct = 100.0 * ccm_size as f64 / ccm_len as f64;
 
@@ -540,6 +545,14 @@ fn size() -> Result<(), String> {
             group(image - flash)
         ));
     }
+    // 20 kHz 快环 + ISR 热路径必须落入 `.ccmram`（空段或仅剩 4 B 占位即说明热路径回退到 Flash）。
+    const CCM_MIN_HOT_BYTES: u64 = 2_000;
+    if ccm_size < CCM_MIN_HOT_BYTES {
+        return Err(format!(
+            ".ccmram ({} B) is smaller than {CCM_MIN_HOT_BYTES} B floor (hot path regressed to Flash)",
+            group(ccm_size)
+        ));
+    }
     if ccm_size > ccm_len {
         return Err(format!(
             ".ccmram ({} B) exceeds the {} CCM-SRAM region by {} B",
@@ -548,29 +561,37 @@ fn size() -> Result<(), String> {
             group(ccm_size - ccm_len)
         ));
     }
-    if ccm_size > 0 {
-        if ccm_vma < ccm_origin || ccm_vma + ccm_size > ccm_origin + ccm_len {
-            return Err(format!(
-                ".ccmram vma 0x{ccm_vma:08x}+{} B is outside CCM-SRAM 0x{ccm_origin:08x}+{} B",
-                group(ccm_size),
-                group(ccm_len)
-            ));
-        }
-        if ccm_lma < flash_origin || ccm_lma + ccm_size > flash_origin + flash {
-            return Err(format!(
-                ".ccmram lma 0x{ccm_lma:08x}+{} B is outside FLASH 0x{flash_origin:08x}+{} B",
-                group(ccm_size),
-                group(flash)
-            ));
-        }
-        let covered = ccm_lma - flash_origin + ccm_size;
-        if image < covered {
-            return Err(format!(
-                "flash image {} B does not cover .ccmram LMA payload ending at +{} B (objcopy -O binary omitted it)",
-                group(image),
-                group(covered)
-            ));
-        }
+    if ccm_vma != ccm_origin {
+        return Err(format!(
+            ".ccmram vma 0x{ccm_vma:08x} must start at CCMRAM origin 0x{ccm_origin:08x}"
+        ));
+    }
+    if ccm_vma % 4 != 0 || ccm_lma % 4 != 0 || ccm_size % 4 != 0 {
+        return Err(format!(
+            ".ccmram vma=0x{ccm_vma:08x} lma=0x{ccm_lma:08x} size={ccm_size} must be 4-byte aligned for word copy"
+        ));
+    }
+    if ccm_vma + ccm_size > ccm_origin + ccm_len {
+        return Err(format!(
+            ".ccmram vma 0x{ccm_vma:08x}+{} B is outside CCM-SRAM 0x{ccm_origin:08x}+{} B",
+            group(ccm_size),
+            group(ccm_len)
+        ));
+    }
+    if ccm_lma < flash_origin || ccm_lma + ccm_size > flash_origin + flash {
+        return Err(format!(
+            ".ccmram lma 0x{ccm_lma:08x}+{} B is outside FLASH 0x{flash_origin:08x}+{} B",
+            group(ccm_size),
+            group(flash)
+        ));
+    }
+    let covered = ccm_lma - flash_origin + ccm_size;
+    if image < covered {
+        return Err(format!(
+            "flash image {} B does not cover .ccmram LMA payload ending at +{} B (objcopy -O binary omitted it)",
+            group(image),
+            group(covered)
+        ));
     }
     Ok(())
 }
