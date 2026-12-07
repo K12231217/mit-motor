@@ -1,22 +1,22 @@
 {
-  "git_head": "b4257dda3740b0551dc2a69b7dfaea40a86002f3",
+  "git_head": "4db253ffba0010da67bb64c2839c3815128d6d87",
   "mode": "enable-zero",
-  "elf_sha256": "a2cfa5ebef38f7d3",
+  "elf_sha256": "6774fa2d032b5399",
   "pass": true,
-  "timestamp_utc": 1796650839,
+  "timestamp_utc": 1796654271,
   "max_cycles_cap": null,
   "zero_vector_ccr": [2125, 2125, 2125],
-  "zero_chk": {"n": 20007, "d_milli": [571, 718, 848]},
+  "zero_chk": {"n": 20007, "d_milli": [353, 408, 653]},
   "dwt": {
-    "isr_last": 2374,
-    "isr_max": 3098,
+    "isr_last": 2370,
+    "isr_max": 3090,
     "isr_overruns": 0,
     "isr_budget": 4250,
-    "isr_count": 20008,
+    "isr_count": 20007,
     "adc_errors": 0,
     "ovp": 0,
     "calib_steps": 19992,
     "calib_dropped": 0
   },
-  "log": "D:/AI/ocra/mit-motor/isr-enc-fsm/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/ccm-foc-fast/.scratch/hil/bench.log"
 }
