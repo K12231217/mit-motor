@@ -4,7 +4,7 @@
 //! PLLN/PLLR/VOS/SWS；不一致进 fault dump，不静默继续（PRE-05）。
 
 use embassy_stm32::pac::rcc::vals::{Pllsrc, Sw};
-use embassy_stm32::pac::{PWR, RCC};
+use embassy_stm32::pac::{FLASH, PWR, RCC};
 use embassy_stm32::rcc::{
     AHBPrescaler, APBPrescaler, AdcClockSource, ClockSrc, Pll, PllM, PllN, PllP, PllR, PllSource,
 };
@@ -45,9 +45,24 @@ pub fn config() -> embassy_stm32::Config {
     config
 }
 
-/// 读回时钟树：PLL 源/倍频/分频、SWS、AHB/APB 分频与 boost 模式全部匹配才返回 `true`。
+/// 使能 Flash 预取（`FLASH_ACR.PRFTEN=1`）。
 ///
-/// 调用方在 `embassy_stm32::init(config())` 之后调用；失败进 fault dump，不继续跑。
+/// 170 MHz / Range 1 Boost 下 Flash 为 4 等待周期（`LATENCY=0b100`，由 embassy 按频率设定）；
+/// 预取缓冲把顺序取指的前一行提前装入，使 20 kHz 与 1 kHz 路径上的取指停顿收敛。
+/// RM0440 Rev 9 §3.3.3 要求改 `ACR` 后同步流水线，故随后 `dsb` + `isb`。
+///
+/// 必须在 `embassy_stm32::init(config())` 之后调用：embassy 在切 PLL 前后写
+/// `FLASH_ACR.LATENCY`，此处只追加 `PRFTEN`，不改等待周期。
+pub fn enable_flash_prefetch() {
+    FLASH.acr().modify(|w| w.set_prften(true));
+    cortex_m::asm::dsb();
+    cortex_m::asm::isb();
+}
+
+/// 读回时钟树：PLL 源/倍频/分频、SWS、AHB/APB 分频、boost 模式与 Flash 预取全部匹配才返回 `true`。
+///
+/// 调用方在 `embassy_stm32::init(config())` + [`enable_flash_prefetch`] 之后调用；
+/// 失败进 fault dump，不继续跑。
 pub fn verify() -> bool {
     let cfgr = RCC.cfgr().read();
     let pll = RCC.pllcfgr().read();
@@ -63,4 +78,5 @@ pub fn verify() -> bool {
         && pll.pllren()
         && RCC.cr().read().pllrdy()
         && !PWR.cr5().read().r1mode()
+        && FLASH.acr().read().prften()
 }

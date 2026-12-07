@@ -2,8 +2,8 @@
 //!
 //! 当前板：`SOC→OPAMP1→ADC1_IN13`、`SOB→OPAMP2→ADC2_IN16`、
 //! `SOA→OPAMP3→ADC3_IN13`（A/C 交叉）。三路 ADC 注入组各仅排 1 个电流通道（`JL = 0`），
-//! 采样时间 `SampleTime::CYCLES64_5`（`0b101`，STM32G474 硅片实为 **`92.5 cycles`**，
-//! 单通道转换 `2.47 µs`），由 TIM1_TRGO2 硬件同拍触发。
+//! 采样时间 `SMP = 0b011`（RM0440 §21.7.6 在 STM32G474 上为 **`24.5 cycles`**，加
+//! `12.5 cycles` SAR 共 `37 cycles @ 10.625 MHz` = **`3.48 µs`**），由 TIM1_TRGO2 硬件同拍触发。
 //!
 //! `VBUS_ADC`（`PB11 / ADC2_IN14`）已从 ADC2 注入组移出到 ADC2 规则组慢扫（每 16 拍非阻塞
 //! 触发一次，1.25 kHz），消除原先双 rank 串行 `4.94 µs` 逼近 `5.0 µs` 低边窗极限的风险。
@@ -34,7 +34,7 @@ pub const VALID_MASK_ALL: u8 = 0b111;
 const CYCLES_PER_US: u32 = SYS_CLK_HZ / 1_000_000;
 /// ISR 时间预算（CPU 周期）：25 µs × 170 = 4250。
 const ISR_BUDGET_CYCLES: u32 = ISR_BUDGET_US * CYCLES_PER_US;
-/// ISR 内三路 ADC 共享的等待预算：6 µs（1020 cycles），覆盖 2.47 µs 转换 + 裕量。
+/// ISR 内三路 ADC 共享的等待预算：6 µs（1020 cycles），覆盖 `3.48 µs` 转换 + 裕量。
 const ISR_ADC_WAIT_MAX_CYCLES: u32 = 6 * CYCLES_PER_US;
 /// ISR 内每路 ADC 的兜底迭代上限：`CYCCNT` 冻结为 0 时仍必须退出。
 const ISR_ADC_WAIT_MAX_ITERS: u32 = 256;
@@ -148,6 +148,8 @@ impl Adc {
             w.set_adc12en(true);
             w.set_adc345en(true);
         });
+        // RM0440 §7.2.17：回读 RCC 确保 AHB2 时钟门在写 ADCx_CCR 前已稳定。
+        let _ = pac::RCC.ahb2enr().read();
         cortex_m::asm::dsb();
 
         // 必须在 ADC 仍处于禁用态（ADEN=0/ADCAL=0）时配置 ADC12/ADC345 公共预分频：
@@ -220,6 +222,11 @@ impl Adc {
     /// 等待受**共享 DWT 周期预算**约束：三路 ADC 从入口起合计不超过
     /// `ISR_ADC_WAIT_MAX_CYCLES`；`CYCCNT` 冻结时由 `ISR_ADC_WAIT_MAX_ITERS`
     /// 兜底退出，绝不依赖单一循环计数。
+    ///
+    /// 本函数与 `take_sample_bounded` 同落 `.ccmram.text`：既让 20 kHz
+    /// 采样段 0 等待取指，也避免 Flash↔CCM 的 ±16 MB 极端跨区调用链多一层长跳。
+    /// 唯一调用方是 `TIM1_UP` 中断（搬移完成后才使能）。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     pub fn take_sample(&mut self) -> Result<Sample, AdcError> {
         self.take_sample_bounded(ISR_ADC_WAIT_MAX_CYCLES, ISR_ADC_WAIT_MAX_ITERS)
     }
@@ -232,6 +239,12 @@ impl Adc {
         self.take_sample_bounded(INIT_ADC_WAIT_MAX_CYCLES, INIT_ADC_WAIT_MAX_ITERS)
     }
 
+    /// 20 kHz 每拍入口：落在 CCM-SRAM（`0x1000_xxxx`，0 等待）以免 4-WS 取指。
+    ///
+    /// 调用前置条件：`service_ccm::init_ccmram()` 已完成。`Adc::init` 只走
+    /// `read_vbus_blocking`（Flash），首次 `take_sample_init` 在 `main::init` 第 7 步之后，
+    /// 严格晚于第 0b 步的搬移。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn take_sample_bounded(
         &mut self,
@@ -368,7 +381,9 @@ fn configure_adc(adc: &pac::adc::Adc, inj_channel: u8, reg_channel: Option<u8>) 
         w.set_deeppwd(false);
         w.set_advregen(true);
     });
-    cortex_m::asm::delay(1_700);
+    // DS12288 t_ADCVREG_STUP = 20 µs（3,400 cyc @ 170 MHz）；开启 PRFTEN 后 `asm::delay`
+    // 接近标称周期数，给 6,800 cyc（≥40 µs，2× 余量）确保稳压器就绪后再跑 ADCAL。
+    cortex_m::asm::delay(6_800);
 
     adc.difsel().modify(|w| {
         for n in 0..20 {
@@ -385,8 +400,8 @@ fn configure_adc(adc: &pac::adc::Adc, inj_channel: u8, reg_channel: Option<u8>) 
         return false;
     }
     // RM0440 §21.4.9 (p.607)：ADCAL 清零后至少等待 4 个 ADC 时钟周期才允许置位 ADEN；
-    // 10.625 MHz 下 4 cyc = 64 CPU cyc，留 170 cyc (1 µs) 余量。
-    cortex_m::asm::delay(170);
+    // 10.625 MHz 下 4 cyc = 64 CPU cyc，留 340 cyc（≥2 µs）余量。
+    cortex_m::asm::delay(340);
 
     adc.cr().modify(|w| w.set_aden(false));
     if !wait_until(|| !adc.cr().read().aden(), 100_000) {

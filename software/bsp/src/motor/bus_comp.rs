@@ -68,7 +68,11 @@ pub fn init_ovp(ovp_code_12bit: u16) -> CompOvpState {
 
     RCC.apb2enr().modify(|w| w.set_syscfgen(true));
     RCC.ahb2enr().modify(|w| w.0 |= RCC_AHB2ENR_DAC4EN);
+    // RM0440 §7.2.17：使能外设时钟后必须回读 RCC 并等待 ≥2 个 AHB 周期，
+    // 否则开启 PRFTEN 后紧随其后的 `DAC4_MCR` 写入会被未就绪的时钟门静默丢弃。
+    let _ = RCC.ahb2enr().read();
     cortex_m::asm::dsb();
+    cortex_m::asm::delay(16);
 
     // SAFETY: RM0440 §22.7 DAC4 基址 0x5000_1400；时钟已使能，单写者初始化路径。
     unsafe {
@@ -81,8 +85,9 @@ pub fn init_ovp(ovp_code_12bit: u16) -> CompOvpState {
         write_volatile(DAC4_CR_ADDR as *mut u32, (cr & !DAC4_CR_TEN2) | DAC4_CR_EN2);
         write_volatile(DAC4_DHR12R2_ADDR as *mut u32, u32::from(code));
     }
-    // 等 DAC4 内部输出建立（>10 µs @ 170 MHz）。
-    cortex_m::asm::delay(2_000);
+    // DS12288 DAC t_WAKEUP 最大 12 µs（2,040 cyc @ 170 MHz）；开启 PRFTEN 后
+    // `asm::delay` 按标称周期执行，给 6,800 cyc（≥40 µs，3.3× 余量）避免误触 COMP6。
+    cortex_m::asm::delay(6_800);
 
     // SAFETY: RM0440 §23.6.1 COMP6_CSR 位于 0x4001_0214；INPSEL=0 (PB11), INMSEL=100 (DAC4_CH2)。
     unsafe {
@@ -91,7 +96,8 @@ pub fn init_ovp(ovp_code_12bit: u16) -> CompOvpState {
             COMP6_CSR_EN | COMP6_CSR_INMSEL_DAC4_CH2 | COMP6_CSR_HYST_20MV,
         );
     }
-    cortex_m::asm::delay(500);
+    // DS12288 COMP t_START 最大 5 µs（850 cyc @ 170 MHz）；留 ≥11.8 µs 余量。
+    cortex_m::asm::delay(2_000);
 
     // SAFETY: RM0440 §29.3.26 TIM1_AF1 位于 0x4001_2C60；只开 BKCMP6E，关闭外部 BKINE。
     unsafe {

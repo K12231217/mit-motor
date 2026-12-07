@@ -275,7 +275,7 @@ impl Pwm {
         // 先在输出关闭时写入 50 % 零矢量，再开通道与 MOE。
         self.set_duty(Duty::zero_modulation());
         self.n_sleep.set_high();
-        cortex_m::asm::delay(SYS_CLK_HZ / 1_000);
+        cortex_m::asm::delay(SYS_CLK_HZ / 500);
         r.ccer().modify(|w| {
             for n in 0..3 {
                 w.set_cce(n, true);

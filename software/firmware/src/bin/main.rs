@@ -972,6 +972,7 @@ mod app {
         let prev_bb = trace::BLACKBOX.init_or_recover(reset_cause);
 
         let p = embassy_stm32::init(service_clock::config());
+        service_clock::enable_flash_prefetch();
         if !service_clock::verify() {
             emergency_moe_off();
             defmt::error!("clock verify failed");
