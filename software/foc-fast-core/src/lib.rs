@@ -24,7 +24,7 @@
 pub mod motor;
 
 pub use crate::motor::chain_current::{CurrentLoop, MotorParams};
-pub use crate::motor::chain_fast::{FastInput, FastLoop, FastOutput};
+pub use crate::motor::chain_fast::{AngleLeadConfig, FastInput, FastLoop, FastOutput};
 pub use crate::motor::chain_foc::{AlphaBeta, AlphaBetaVolts, Dq, SinCos};
 pub use crate::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits, MitOutput};
 pub use crate::motor::chain_pid::{Pi, PiOutput};
