@@ -27,22 +27,22 @@ pub struct SenseParams {
 }
 
 impl SenseParams {
-    /// 标定缺失时的复位值：`ADC_MIDSCALE_CODE` + HR-203 标度 + 单位增益。
+    /// 标定缺失时的复位值：`ADC_MIDSCALE_CODE` + HR-203 有符号标度 + 单位增益。
     pub const fn nominal() -> Self {
         Self {
             offset_code: [hw::ADC_MIDSCALE_CODE; 3],
-            amps_per_count: hw::SOX_AMPS_PER_LSB,
+            amps_per_count: hw::SOX_CURRENT_SIGN * hw::SOX_AMPS_PER_LSB,
             gain: [1.0; 3],
         }
     }
 
-    /// 从 S-Plane 发布的标定快照取零位与增益校正因子；标度仍来自器件事实。
+    /// 从 S-Plane 发布的标定快照取零位与增益校正因子；标度与极性仍来自器件事实。
     ///
     /// 契约方向唯一：`ActiveCalibration.gain = c ∝ 1/S`，`currents()` 直接相乘。
     pub const fn from_active_calibration(cal: &ActiveCalibration) -> Self {
         Self {
             offset_code: cal.offset_lsb,
-            amps_per_count: hw::SOX_AMPS_PER_LSB,
+            amps_per_count: hw::SOX_CURRENT_SIGN * hw::SOX_AMPS_PER_LSB,
             gain: cal.gain,
         }
     }
@@ -57,8 +57,8 @@ impl Default for SenseParams {
 /// 一拍原始码 → 三相电流，单位 安培。
 ///
 /// 只接收码数组，不接收 `RawSample3`：拍号与时效判据由采集端负责，归算只做线性换算。
-/// 三相独立换算，不做零和修正：共模分量必须留给 `gate` 看见。正电流方向（`SOx` 极性）
-/// 尚未上台架验证，见 `docs/INDEX.md` 的未决项。
+/// 三相独立换算，不做零和修正：共模分量必须留给 `gate` 看见。正电流方向（流入电机）由
+/// `hw::SOX_CURRENT_SIGN = -1.0` 折进 `amps_per_count`（MP6540HA 手册 Figure 2 与实板闭环实锤）。
 #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn currents(params: &SenseParams, code: [u16; 3]) -> PhaseCurrent {
