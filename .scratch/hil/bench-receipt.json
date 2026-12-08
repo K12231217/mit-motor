@@ -1,12 +1,12 @@
 {
-  "git_head": "e708f02eb1579bb9a081f6c4783f9120563fa3f2",
+  "git_head": "87b0bea1cb08744aec8dbf057f3d82d04a7fc76a",
   "mode": "enable-zero",
-  "elf_sha256": "eb6f41b5ee44b987",
+  "elf_sha256": "5541ab57a8810de5",
   "pass": true,
-  "timestamp_utc": 1796730032,
+  "timestamp_utc": 1796730919,
   "max_cycles_cap": null,
   "zero_vector_ccr": [2125, 2125, 2125],
-  "zero_chk": {"n": 20021, "d_milli": [263, 328, 414]},
+  "zero_chk": {"n": 20021, "d_milli": [223, 342, 445]},
   "dwt": {
     "isr_last": 1583,
     "isr_max": 1804,
