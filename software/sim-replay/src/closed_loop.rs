@@ -578,11 +578,11 @@ fn sensitivity_at(config: &ClosedLoopConfig, tick: u32) -> [f64; 3] {
     values
 }
 
-/// 12 bit ADC 量化：模拟电流加噪声后按每码安培数取整，返回码与贴轨标记。
+/// 12 bit ADC 量化：按 `SOX_CURRENT_SIGN` 极性把模拟电流加噪声换算为码，返回码与贴轨标记。
 pub fn quantize(analog: Amps, noise: Amps, base_code: u16) -> (u16, bool) {
     let scale = AmpsPerLsb::new(crate::amps_per_lsb());
     let offset: Lsb = (analog + noise) / scale;
-    let value = f64::from(base_code) + offset.raw();
+    let value = f64::from(base_code) + f64::from(hw::SOX_CURRENT_SIGN) * offset.raw();
     let rounded = value.round().clamp(0.0, ADC_MAX_CODE);
     let code = rounded as u16;
     let rail = !(policy::TLS_RAIL_LOW_CODE..=policy::TLS_RAIL_HIGH_CODE).contains(&code);

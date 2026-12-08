@@ -84,10 +84,17 @@ pub const SOX_LOAD_OHMS: f32 = 2_495.0;
 /// 电流采样标度，单位 V/A：`SOX_RATIO_PER_AMP × SOX_LOAD_OHMS ≈ 0.2712`。
 pub const SOX_VOLTS_PER_AMP: f32 = SOX_RATIO_PER_AMP * SOX_LOAD_OHMS;
 
-/// 每 LSB 对应的相电流，单位 A/LSB：`VREF_V / ADC_FULL_SCALE_CODE / SOX_VOLTS_PER_AMP`。
+/// 每 LSB 对应的相电流幅值，单位 A/LSB：`VREF_V / ADC_FULL_SCALE_CODE / SOX_VOLTS_PER_AMP`。
 ///
-/// 数值约 2.25 mA/LSB（HR-203）。2.5 V 基准下电气满量程约 ±4.61 A。
+/// 数值约 2.25 mA/LSB（HR-203），恒为正标量。方向符号由 [`SOX_CURRENT_SIGN`] 给出。
 pub const SOX_AMPS_PER_LSB: f32 = VREF_V / ADC_FULL_SCALE_CODE / SOX_VOLTS_PER_AMP;
+
+/// `SOx` 电流检测极性（流入电机相线为正）：`-1.0`。
+///
+/// MP6540HA 手册 Figure 2 定义 `VSOUT = VREF + ILOAD·RTERM/9200`，其中 `ILOAD` 从 `Sx`
+/// 经低边流入 GND（流出电机）；故流入电机的正相电流对应 `code < offset`。
+/// 2026-12-08 WK4310 定子实板闭环实锤：正号形成正反馈，`-1.0` 稳锁目标电流。
+pub const SOX_CURRENT_SIGN: f32 = -1.0;
 
 /// 帧长，单位 bit（24）。
 ///
@@ -174,6 +181,7 @@ const _: () = assert!(ADC_PAIR_SKEW_MAX_NS > 0);
 // 改分压或改参考电压必须同时改这里，否则编译失败。
 const _: () = assert!(SOX_VOLTS_PER_AMP > 0.268 && SOX_VOLTS_PER_AMP < 0.274);
 const _: () = assert!(SOX_AMPS_PER_LSB > 0.002_23 && SOX_AMPS_PER_LSB < 0.002_28);
+const _: () = assert!(SOX_CURRENT_SIGN == -1.0);
 const _: () = assert!(ADC_MIDSCALE_CODE * 2.0 == ADC_FULL_SCALE_CODE);
 
 // 硬约束：半周期减去高边占用后必须仍容得下采样窗口。

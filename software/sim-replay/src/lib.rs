@@ -544,7 +544,9 @@ fn deadtime_term(current_amps: f64, deadtime_amps: f64) -> f64 {
 }
 
 fn quantize_code(amps: f64) -> u16 {
-    let value = (f64::from(hw::ADC_MIDSCALE_CODE) + amps / amps_per_lsb()).round();
+    let value = (f64::from(hw::ADC_MIDSCALE_CODE)
+        + f64::from(hw::SOX_CURRENT_SIGN) * amps / amps_per_lsb())
+    .round();
     if value <= 0.0 {
         0
     } else if value >= ADC_MAX_CODE {

@@ -20,10 +20,11 @@ fn nominal_offset_reads_zero_amps() {
 #[test]
 fn one_count_is_the_hardware_scale() {
     let mid = hw::ADC_MIDSCALE_CODE as u16;
+    let signed = hw::SOX_CURRENT_SIGN * hw::SOX_AMPS_PER_LSB;
     let c = currents(&SenseParams::nominal(), [mid + 1, mid, mid - 1]);
-    assert!(close(c.a_amps, hw::SOX_AMPS_PER_LSB));
+    assert!(close(c.a_amps, signed));
     assert_eq!(c.b_amps, 0.0);
-    assert!(close(c.c_amps, -hw::SOX_AMPS_PER_LSB));
+    assert!(close(c.c_amps, -signed));
 }
 
 #[test]
@@ -58,15 +59,16 @@ fn relative_gain_scales_each_phase_independently() {
 fn active_calibration_supplies_offsets_and_gain() {
     let cal = contracts::ActiveCalibration::new(1, [1.0, 0.95, 1.05], [hw::ADC_MIDSCALE_CODE; 3]);
     let params = SenseParams::from_active_calibration(&cal);
+    let signed = hw::SOX_CURRENT_SIGN * hw::SOX_AMPS_PER_LSB;
     assert_eq!(params.gain, cal.gain);
     assert_eq!(params.offset_code, cal.offset_lsb);
-    assert_eq!(params.amps_per_count, hw::SOX_AMPS_PER_LSB);
+    assert_eq!(params.amps_per_count, signed);
 
     let mid = hw::ADC_MIDSCALE_CODE as u16;
     let c = currents(&params, [mid + 1, mid + 1, mid + 1]);
-    assert!(close(c.a_amps, hw::SOX_AMPS_PER_LSB));
-    assert!(close(c.b_amps, 0.95 * hw::SOX_AMPS_PER_LSB));
-    assert!(close(c.c_amps, 1.05 * hw::SOX_AMPS_PER_LSB));
+    assert!(close(c.a_amps, signed));
+    assert!(close(c.b_amps, 0.95 * signed));
+    assert!(close(c.c_amps, 1.05 * signed));
 }
 
 #[test]
