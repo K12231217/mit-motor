@@ -45,7 +45,7 @@ cargo xtask tier          # H3 动态固件依赖 Tier B 门禁 + 结构化 benc
 ### 一键多智能编排（`cargo xtask orchestrate`）
 
 - `cargo xtask orchestrate probe --task @task.md`：只读影响面探针，产出 `.scratch/orchestrate/<run>/impact-probe.json`；任何 tracked/untracked 改动即 `scope-check --mode probe` 退出 `42`，不启动任何 explorer。
-- `cargo xtask orchestrate full --task @task.md`：Stage 0 只读探针 → 并行盲探 → Adjudicator 冻结 `orchestrate/<run>/contract` 与配额 → 干净 `prod` 沙盒 → 确定性集成 + `verify --tier-base <contract>` → `orchestrate/<run>/verified`（`--apply` 且当前 checkout 无 tracked 改动时自动合并；`--with-bench` 才跑实板 bench）。
+- `cargo xtask orchestrate full --task @task.md`：Stage 0 只读探针 → 并行盲探 → Adjudicator 冻结 `orchestrate/<run>/contract` 与配额 → 干净 `prod` 沙盒 → 确定性集成 + `verify <contract>` → `orchestrate/<run>/verified`（`--apply` 且当前 checkout 无 tracked 改动时自动合并；`--with-bench` 才跑实板 bench）。
 - `cargo xtask orchestrate explore --task @task.md`：Stage 0 只读探针 → 只交付探索结论与冻结契约，不写业务代码。
 - `cargo xtask orchestrate green --slice "<allow_csv>::<crate|none>::<spec>"`：既有契约不变的 Fast Green Lane。
 - 探针 / 探索 / Adjudicator 的 prompt 都引用 `MIT_MOTOR_REF_ROOT`（`docs/ref/` 只读；linked worktree 不检出该 gitignored 目录）；分歧与裁决沉淀到 [`docs/oss-constraint-map.md`](docs/oss-constraint-map.md)。
