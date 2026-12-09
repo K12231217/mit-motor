@@ -82,13 +82,14 @@ pub(crate) fn round_half_away_from_zero(x: f32) -> f32 {
 /// 三相调制量上限：`d ≤ D_MAX ⇒ |m| ≤ 2 · D_MAX - 1`。
 pub const MODULATION_MAX: f32 = 2.0 * config_hw::D_MAX - 1.0;
 
-/// [`MODULATION_MAX`] 的定点表示（四舍五入到最近的码），派生值，不引入新门限。
+/// [`MODULATION_MAX`] 的定点表示：向零截断的派生码，不引入新门限。
 ///
-/// `D_MAX = 0.80 ⇒ m = 0.6 ⇒ 0.6 × 32768 = 19660.8 → 19661`。它是
-/// [`ClampedModulation`] 的量化边界：`Q15::from_ratio(MODULATION_MAX)` 恰好落在
-/// 这一码上，所以"恰好等于 `D_MAX`"不会因为最后一个 LSB 的舍入被判超限，再大一个码
-/// 就算超限。
-pub const MODULATION_MAX_RAW: i16 = (MODULATION_MAX * Q15_FULL_SCALE + 0.5) as i16;
+/// `D_MAX = 0.80 ⇒ m = 0.6 ⇒ 0.6 × 32768 = 19660.8 → 19660`（向零截断）。截断保证每个
+/// 合法码反解出的占空比严格不超过 `D_MAX`：`0.5 + 19660 / 65536 ≈ 0.7999878`。
+/// [`Q15::from_ratio`] 把 `MODULATION_MAX` 舍入到 `19661`，比这里多一个 LSB，
+/// 因此该码被 [`ClampedModulation::try_new`] 拒绝、被 [`ClampedModulation::new_clamped`]
+/// 夹回 `19660`。
+pub const MODULATION_MAX_RAW: i16 = (MODULATION_MAX * Q15_FULL_SCALE) as i16;
 
 /// 保证满足 `|raw| <= MODULATION_MAX_RAW` 的合法调制量。
 ///
@@ -355,6 +356,11 @@ const _: () = assert!(core::mem::size_of::<CalibStep>() == 1);
 const _: () = assert!(MODULATION_MAX < 1.0);
 const _: () = assert!(MODULATION_MAX_RAW > 0);
 const _: () = assert!(MODULATION_MAX_RAW < i16::MAX);
+// 定点边界反解出的占空比必须严格落在 `[1 - D_MAX, D_MAX]` 内。
+const _: () =
+    assert!(0.5 + (MODULATION_MAX_RAW as f32) / (2.0 * Q15_FULL_SCALE) <= config_hw::D_MAX);
+const _: () =
+    assert!(0.5 - (MODULATION_MAX_RAW as f32) / (2.0 * Q15_FULL_SCALE) >= 1.0 - config_hw::D_MAX);
 
 #[cfg(test)]
 mod tests {
@@ -386,23 +392,41 @@ mod tests {
     /// 每个 `i16` 原始码 → 比值 → 原始码必须回来（除以/乘以 `2^15` 在 f32 里精确）。
     #[test]
     fn q15_ratio_roundtrip_is_lossless() {
-        for raw in [i16::MIN, -19_661, -1, 0, 1, 19_661, i16::MAX] {
+        for raw in [
+            i16::MIN,
+            -19_661,
+            -19_660,
+            -MODULATION_MAX_RAW,
+            -1,
+            0,
+            1,
+            MODULATION_MAX_RAW,
+            19_660,
+            19_661,
+            i16::MAX,
+        ] {
             let q = Q15::from_raw(raw);
             assert_eq!(Q15::from_ratio(q.to_ratio()).raw(), raw, "raw = {raw}");
         }
     }
 
-    /// 边界：恰好 `D_MAX`（量化码 19661）合法，任一方向多一个 LSB 即构造失败。
+    /// 边界：合法码上限向零截断到 `19660`，反解占空比严格不超过 `D_MAX`。
     #[test]
     fn clamped_modulation_boundary_matches_d_max() {
-        // 0.6 × 32768 = 19660.8 → 四舍五入 19661。
-        assert_eq!(MODULATION_MAX_RAW, 19_661);
-        let max = Q15::from_ratio(MODULATION_MAX);
-        assert_eq!(max.raw(), MODULATION_MAX_RAW);
+        // 0.6 × 32768 = 19660.8 → 向零截断 19660。
+        assert_eq!(MODULATION_MAX_RAW, 19_660);
+
+        // `Q15::from_ratio` 舍入到 19661，恰好越过一个 LSB：拒绝并夹回。
+        let rounded = Q15::from_ratio(MODULATION_MAX);
+        assert_eq!(rounded.raw(), 19_661);
+        assert_eq!(ClampedModulation::try_new(rounded), Err(rounded));
+        let clamped = ClampedModulation::new_clamped(rounded);
+        assert_eq!(clamped.get().raw(), MODULATION_MAX_RAW);
         assert_eq!(
-            ClampedModulation::try_new(max),
-            Ok(ClampedModulation::new_clamped(max))
+            ClampedModulation::try_new(Q15::from_raw(MODULATION_MAX_RAW)),
+            Ok(clamped)
         );
+        assert!(0.5 + f32::from(MODULATION_MAX_RAW) / (2.0 * Q15_FULL_SCALE) <= config_hw::D_MAX);
 
         for raw in [0, 1, -1, MODULATION_MAX_RAW, -MODULATION_MAX_RAW] {
             let q = Q15::from_raw(raw);

@@ -341,3 +341,182 @@ fn crc6_table_matches_bitwise_over_all_payloads() {
         assert!(parse([hi, mid, lo]).is_err(), "payload = {payload}");
     }
 }
+
+/// 确定性 `SplitMix64`：零外部依赖、可复现。
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        if bound == 0 {
+            0
+        } else {
+            self.next_u64() % bound
+        }
+    }
+}
+
+/// 逐位长除法 CRC-6（`x^6 + x + 1`，初值 0，覆盖 18 bit），与查表实现独立。
+fn crc6_reference(payload: u32) -> u8 {
+    let poly = u32::from(hw::ENC_CRC_POLY);
+    let shift = u32::from(hw::ENC_CRC_BITS);
+    let bits = u32::from(hw::ENC_FRAME_BITS);
+    let mut reg = (payload & ((1 << bits) - 1)) << shift;
+    let mut i = bits;
+    while i > shift {
+        i -= 1;
+        if (reg >> i) & 1 != 0 {
+            reg ^= poly << (i - shift);
+        }
+    }
+    (reg & ((1 << shift) - 1)) as u8
+}
+
+/// 合法帧翻 1 bit：模拟 SPI 误码。
+fn flip_frame_bit(rng: &mut SplitMix64, angle: u16, mag: u8) -> [u8; 3] {
+    let [hi, mid, lo] = encode(angle, mag);
+    let word = (u32::from(hi) << 16) | (u32::from(mid) << 8) | u32::from(lo);
+    let bit = rng.below(u64::from(hw::ENC_FRAME_BITS)) as u32;
+    bytes_of(word ^ (1_u32 << bit))
+}
+
+#[test]
+fn prop_random_24bit_frames_100k() {
+    let mut rng = SplitMix64::new(0x00E4_1CE0_0001);
+    let frame_mask = (1_u64 << hw::ENC_FRAME_BITS) - 1;
+    let payload_bits = hw::ENC_FRAME_BITS - hw::ENC_CRC_BITS;
+    let payload_mask = (1_u64 << payload_bits) - 1;
+    let crc_mask = (1_u32 << hw::ENC_CRC_BITS) - 1;
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+
+    for case in 0..100_000u32 {
+        // 20% 纯随机字（绝大多数 CRC 不通过），80% 由参考 CRC 构造的合法帧。
+        let word = if rng.below(5) == 0 {
+            (rng.next_u64() & frame_mask) as u32
+        } else {
+            let payload = (rng.next_u64() & payload_mask) as u32;
+            (payload << hw::ENC_CRC_BITS) | u32::from(crc6_reference(payload))
+        };
+        let crc_field = (word & crc_mask) as u8;
+        let crc_ok = crc6_reference(word >> hw::ENC_CRC_BITS) == crc_field;
+
+        match parse(bytes_of(word)) {
+            Ok(frame) => {
+                accepted += 1;
+                assert!(crc_ok, "case {case}: accepted a frame with a bad CRC");
+                assert_eq!(
+                    frame.angle_raw,
+                    (word >> (hw::ENC_MAG_BITS + hw::ENC_CRC_BITS)) as u16
+                );
+                assert!(frame.angle_raw < hw::ENC_COUNTS_PER_REV);
+                assert_eq!(frame.mag, ((word >> hw::ENC_CRC_BITS) & 0x0F) as u8);
+                assert_eq!(frame.crc, crc_field);
+                assert_eq!(frame.field_code(), frame.mag & 0b11);
+                assert_eq!(frame.is_locked(), frame.mag & 0b1000 != 0);
+            }
+            Err(FrameError::Crc) => {
+                rejected += 1;
+                assert!(!crc_ok, "case {case}: rejected a frame with a good CRC");
+            }
+        }
+    }
+
+    assert!(accepted > 50_000, "accepted={accepted}");
+    assert!(rejected > 5_000, "rejected={rejected}");
+}
+
+#[test]
+fn prop_encoder_monitor_smooth_and_adversarial_trajectories() {
+    let mut rng = SplitMix64::new(0x00E4_1CE0_0002);
+    let params = EncoderParams::default();
+    let jump = u64::from(params.jump_limit_lsb);
+    let counts = u64::from(hw::ENC_COUNTS_PER_REV);
+    let tau = core::f32::consts::TAU;
+    let mut latched_runs = 0usize;
+    let mut smooth_steps = 0usize;
+
+    for run in 0..64 {
+        let mut monitor = EncoderMonitor::new(params);
+        let mut angle = rng.below(counts);
+
+        // 平滑段：单拍位移 ≤ B（含 0/16383 回绕），监控器绝不误报。
+        for step in 0..200 {
+            let delta = rng.below(jump + 1);
+            angle = if rng.below(2) == 0 {
+                (angle + delta) % counts
+            } else {
+                (angle + counts - delta) % counts
+            };
+            let out = monitor.update(encode(angle as u16, 0));
+            assert_eq!(
+                out.health,
+                Health::Ok,
+                "run {run} step {step} angle {angle}"
+            );
+            assert!(!monitor.is_latched());
+            assert!(out.theta_rad.is_finite());
+            assert!((0.0..tau).contains(&out.theta_rad), "run {run} step {step}");
+            smooth_steps += 1;
+        }
+
+        // 对抗段：CRC 错、全 0、磁锁、半圈跳变轮番注入；锁存后角度冻结、状态单调。
+        let mut latched: Option<Fault> = None;
+        let mut frozen = 0.0_f32;
+        for step in 0..400 {
+            let raw = match rng.below(4) {
+                0 => flip_frame_bit(&mut rng, angle as u16, 0),
+                1 => [0, 0, 0],
+                2 => encode(angle as u16, 0b1000),
+                _ => encode(((angle + counts / 2) % counts) as u16, 0),
+            };
+            let out = monitor.update(raw);
+            match latched {
+                Some(reason) => {
+                    assert_eq!(
+                        out.health,
+                        Health::Latched(reason),
+                        "run {run} step {step}: latch must be sticky"
+                    );
+                    assert_eq!(out.theta_rad, frozen, "run {run} step {step}: angle frozen");
+                    assert_eq!(monitor.latched_fault(), Some(reason));
+                }
+                None => match out.health {
+                    Health::Latched(reason) => {
+                        latched = Some(reason);
+                        frozen = out.theta_rad;
+                        assert!(out.theta_rad.is_finite());
+                        assert_eq!(monitor.latched_fault(), Some(reason));
+                    }
+                    other => {
+                        assert!(!other.is_latched());
+                        assert!(!monitor.is_latched());
+                        assert!(out.theta_rad.is_finite());
+                    }
+                },
+            }
+        }
+
+        if latched.is_some() {
+            latched_runs += 1;
+            monitor.reset();
+            assert!(!monitor.is_latched());
+            assert_eq!(monitor.latched_fault(), None);
+            assert_eq!(monitor.update(encode(1_000, 0)).health, Health::Ok);
+        }
+    }
+
+    assert_eq!(smooth_steps, 64 * 200);
+    assert!(latched_runs > 40, "latch coverage: {latched_runs}");
+}

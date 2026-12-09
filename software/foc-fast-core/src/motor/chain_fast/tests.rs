@@ -10,6 +10,8 @@ use contracts::motor::protocol_types::{DqTarget, PhaseCurrent};
 use super::{FastInput, FastLoop};
 use crate::motor::chain_current::{CurrentLoop, MotorParams};
 use crate::motor::chain_foc::{clarke, inverse_park_with, park_with, sin_cos, Dq, SinCos};
+use crate::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits};
+use crate::motor::chain_sampling::{classify_windows, reconstruct_ctl, SampleClass};
 use crate::motor::chain_sense::SenseParams;
 use crate::motor::chain_svpwm::{normalize_volts_with_inv, space_vector_pwm};
 
@@ -143,8 +145,8 @@ fn oracle_f64_svpwm_100k_and_boundaries() {
             let ratio = f64::from(modulation_to_duty_norm(cm));
             assert!(ratio.is_finite(), "non-finite duty at case {i}");
             assert!(
-                ratio >= -1e-4 && ratio <= d_max_64 + 1e-4,
-                "duty out of [0, D_MAX]: ratio={ratio} d_max={d_max_64}"
+                ratio >= 1.0 - d_max_64 && ratio <= d_max_64,
+                "duty out of [1 - D_MAX, D_MAX]: ratio={ratio} d_max={d_max_64}"
             );
             ratio
         });
@@ -287,4 +289,396 @@ fn oracle_f64_current_loop_and_fast_loop_100k() {
         dt_s: dt,
     });
     assert!(bad.is_none());
+}
+
+/// `f64` 参考实现的对称夹紧；`lim >= 0` 由调用方保证。
+fn clamp_symmetric_f64(x: f64, lim: f64) -> f64 {
+    x.clamp(-lim, lim)
+}
+
+/// 8 种三相窗口掩码对应的 `SampleClass`；掩码位 0/1/2 对应 A/B/C 有效。
+fn class_of_mask(mask: u8) -> SampleClass {
+    match mask {
+        0b111 => SampleClass::ThreeOfThree,
+        0b011 => SampleClass::TwoOfThree { missing_phase: 2 },
+        0b101 => SampleClass::TwoOfThree { missing_phase: 1 },
+        0b110 => SampleClass::TwoOfThree { missing_phase: 0 },
+        _ => SampleClass::Invalid,
+    }
+}
+
+#[test]
+fn oracle_f64_mit_impedance_100k() {
+    let mut rng = Rng::new(0xF0C0_2026_1201_0004);
+    let mut max_tau_err = 0.0_f64;
+    let mut max_iq_err = 0.0_f64;
+    let mut tau_saturated = 0usize;
+    let mut iq_saturated = 0usize;
+
+    for i in 0..CASES {
+        let theta_d = rng.range_f64(-1.0, 1.0);
+        let theta = rng.range_f64(-1.0, 1.0);
+        let omega_d = rng.range_f64(-5.0, 5.0);
+        let omega = rng.range_f64(-5.0, 5.0);
+        let kp = rng.range_f64(0.0, 50.0);
+        let kd = rng.range_f64(0.0, 10.0);
+        let tau_ff = rng.range_f64(-5.0, 5.0);
+        let tau_max = rng.range_f64(0.5, 20.0);
+        let iq_max = rng.range_f64(0.5, 50.0);
+        let kt = rng.range_f64(0.2, 2.0);
+
+        let cmd = MitCommand {
+            theta_des_rad: theta_d as f32,
+            omega_des_rad_s: omega_d as f32,
+            kp_nm_per_rad: kp as f32,
+            kd_nm_s_per_rad: kd as f32,
+            tau_ff_nm: tau_ff as f32,
+        };
+        let fb = MitFeedback {
+            theta_rad: theta as f32,
+            omega_rad_s: omega as f32,
+        };
+        let lim = MitLimits {
+            max_torque_nm: tau_max as f32,
+            kt_nm_per_a: kt as f32,
+            max_iq_amps: iq_max as f32,
+        };
+        let Some(out) = mit_impedance(cmd, fb, lim) else {
+            panic!("finite physical inputs rejected at case {i}");
+        };
+
+        // 独立无损 f64 参考：力矩夹紧 → 除以 kt → 电流夹紧。
+        let tau_raw = kp * (theta_d - theta) + kd * (omega_d - omega) + tau_ff;
+        let tau_ref = clamp_symmetric_f64(tau_raw, tau_max);
+        let iq_ref = clamp_symmetric_f64(tau_ref / kt, iq_max);
+
+        let tau = f64::from(out.tau_nm);
+        let iq = f64::from(out.iq_ref_amps);
+        assert!(
+            tau.abs() <= tau_max + 1e-5,
+            "case {i}: |tau|={} > tau_max={tau_max}",
+            tau.abs()
+        );
+        assert!(
+            iq.abs() <= iq_max + 1e-5,
+            "case {i}: |iq|={} > iq_max={iq_max}",
+            iq.abs()
+        );
+        if tau_raw.abs() > tau_max {
+            tau_saturated += 1;
+        }
+        if (tau_ref / kt).abs() > iq_max {
+            iq_saturated += 1;
+        }
+        max_tau_err = max_tau_err.max((tau - tau_ref).abs());
+        max_iq_err = max_iq_err.max((iq - iq_ref).abs());
+    }
+
+    // f32 单拍误差上界：项和 ≤ 155 N·m，4 次舍入 ≈ 4e-5。
+    assert!(max_tau_err <= 2e-4, "max_tau_err={max_tau_err}");
+    assert!(max_iq_err <= 2e-3, "max_iq_err={max_iq_err}");
+    assert!(tau_saturated > CASES / 10, "tau saturation coverage");
+    assert!(iq_saturated > 0, "iq saturation coverage");
+
+    // 非法限幅、负刚度/阻尼与非有限输入必须全部返回 None，且不 panic。
+    let base_cmd = MitCommand {
+        theta_des_rad: 0.5,
+        omega_des_rad_s: 1.0,
+        kp_nm_per_rad: 10.0,
+        kd_nm_s_per_rad: 0.5,
+        tau_ff_nm: 0.2,
+    };
+    let base_fb = MitFeedback {
+        theta_rad: 0.1,
+        omega_rad_s: 0.0,
+    };
+    let base_lim = MitLimits {
+        max_torque_nm: 5.0,
+        kt_nm_per_a: 0.5,
+        max_iq_amps: 10.0,
+    };
+    let bad = [
+        (
+            MitCommand {
+                kp_nm_per_rad: -1.0,
+                ..base_cmd
+            },
+            base_fb,
+            base_lim,
+        ),
+        (
+            MitCommand {
+                kd_nm_s_per_rad: -0.1,
+                ..base_cmd
+            },
+            base_fb,
+            base_lim,
+        ),
+        (
+            MitCommand {
+                theta_des_rad: f32::NAN,
+                ..base_cmd
+            },
+            base_fb,
+            base_lim,
+        ),
+        (
+            MitCommand {
+                omega_des_rad_s: f32::INFINITY,
+                ..base_cmd
+            },
+            base_fb,
+            base_lim,
+        ),
+        (
+            MitCommand {
+                tau_ff_nm: f32::NEG_INFINITY,
+                ..base_cmd
+            },
+            base_fb,
+            base_lim,
+        ),
+        (
+            base_cmd,
+            MitFeedback {
+                theta_rad: f32::NAN,
+                ..base_fb
+            },
+            base_lim,
+        ),
+        (
+            base_cmd,
+            MitFeedback {
+                omega_rad_s: f32::INFINITY,
+                ..base_fb
+            },
+            base_lim,
+        ),
+        (
+            base_cmd,
+            base_fb,
+            MitLimits {
+                max_torque_nm: -1.0,
+                ..base_lim
+            },
+        ),
+        (
+            base_cmd,
+            base_fb,
+            MitLimits {
+                max_iq_amps: -2.0,
+                ..base_lim
+            },
+        ),
+        (
+            base_cmd,
+            base_fb,
+            MitLimits {
+                kt_nm_per_a: 0.0,
+                ..base_lim
+            },
+        ),
+        (
+            base_cmd,
+            base_fb,
+            MitLimits {
+                kt_nm_per_a: f32::NAN,
+                ..base_lim
+            },
+        ),
+        (
+            base_cmd,
+            base_fb,
+            MitLimits {
+                max_torque_nm: f32::INFINITY,
+                ..base_lim
+            },
+        ),
+    ];
+    for (case, (cmd, fb, lim)) in bad.iter().enumerate() {
+        assert!(
+            mit_impedance(*cmd, *fb, *lim).is_none(),
+            "illegal input accepted at bad case {case}"
+        );
+    }
+}
+
+#[test]
+fn oracle_f64_sampling_projection_100k() {
+    let mut rng = Rng::new(0xF0C0_2026_1201_0005);
+    let d_gate = hw::D_MAX;
+    let d_gate_64 = f64::from(d_gate);
+    let mut max_proj_err = 0.0_f64;
+    let mut max_kcl_err = 0.0_f64;
+
+    for i in 0..CASES {
+        let ia = rng.range_f64(-50.0, 50.0) as f32;
+        let ib = rng.range_f64(-50.0, 50.0) as f32;
+        let ic = -(ia + ib);
+        let measured = PhaseCurrent {
+            a_amps: ia,
+            b_amps: ib,
+            c_amps: ic,
+        };
+
+        // 3-of-3：零和 KCL 最小 L2 投影，可与 f64 真值逐相比较，且可标定。
+        let Some(projected) = reconstruct_ctl(measured, SampleClass::ThreeOfThree) else {
+            panic!("3-of-3 rejected at case {i}");
+        };
+        assert_eq!(projected.class, SampleClass::ThreeOfThree);
+        assert!(projected.is_calibratable());
+        let common = (f64::from(ia) + f64::from(ib) + f64::from(ic)) / 3.0;
+        let pairs = [
+            (projected.current.a_amps, ia),
+            (projected.current.b_amps, ib),
+            (projected.current.c_amps, ic),
+        ];
+        for (got, src) in pairs {
+            let err = (f64::from(got) - (f64::from(src) - common)).abs();
+            max_proj_err = max_proj_err.max(err);
+        }
+
+        // 三个 2-of-3 掩码：缺失相由 KCL 补齐，三相和为零，且不可标定。
+        for missing in 0_u8..3 {
+            let class = SampleClass::TwoOfThree {
+                missing_phase: missing,
+            };
+            let Some(rebuilt) = reconstruct_ctl(measured, class) else {
+                panic!("2-of-3 (missing {missing}) rejected at case {i}");
+            };
+            assert!(!rebuilt.is_calibratable());
+            let sum = rebuilt.current.a_amps + rebuilt.current.b_amps + rebuilt.current.c_amps;
+            max_kcl_err = max_kcl_err.max(f64::from(sum).abs());
+            let (got, expected) = match missing {
+                0 => (rebuilt.current.a_amps, -(f64::from(ib) + f64::from(ic))),
+                1 => (rebuilt.current.b_amps, -(f64::from(ia) + f64::from(ic))),
+                _ => (rebuilt.current.c_amps, -(f64::from(ia) + f64::from(ib))),
+            };
+            assert!(
+                (f64::from(got) - expected).abs() <= 1e-4,
+                "case {i} missing {missing}: got {got} expected {expected}"
+            );
+        }
+        assert!(reconstruct_ctl(measured, SampleClass::Invalid).is_none());
+
+        // 8 种窗口掩码全覆盖：有效相 duty ≤ D_MAX，无效相 > D_MAX。
+        for mask in 0_u8..8 {
+            let mut duty = [0.0_f32; 3];
+            for (k, slot) in duty.iter_mut().enumerate() {
+                let valid = mask & (1_u8 << k) != 0;
+                let value = if valid {
+                    rng.range_f64(0.0, d_gate_64)
+                } else {
+                    rng.range_f64(d_gate_64 + 1e-3, 1.0)
+                };
+                *slot = value as f32;
+            }
+            let class = classify_windows(duty, d_gate);
+            assert_eq!(
+                class,
+                class_of_mask(mask),
+                "case {i} mask {mask:b}: duty {duty:?}"
+            );
+            if duty[0].max(duty[1]).max(duty[2]) <= d_gate {
+                assert_eq!(class, SampleClass::ThreeOfThree);
+            }
+        }
+    }
+
+    assert!(max_proj_err <= 1e-4, "max_proj_err={max_proj_err}");
+    assert!(max_kcl_err <= 1e-4, "max_kcl_err={max_kcl_err}");
+}
+
+#[test]
+fn oracle_f64_voltage_circle_d_priority_100k() {
+    let mut rng = Rng::new(0xF0C0_2026_1201_0006);
+    let motor = MotorParams {
+        r_ohm: 0.45,
+        ld_h: 2.2e-4,
+        lq_h: 2.5e-4,
+        flux_wb: 0.012,
+    };
+    let bw = 1_000.0_f32;
+    let dt = 50e-6_f32;
+    let inv_sqrt3_64 = 1.0_f64 / 3.0_f64.sqrt();
+    let max_v_per_vbus_64 = (2.0 * f64::from(hw::D_MAX) - 1.0) * inv_sqrt3_64;
+    let mut saturated = 0usize;
+    let mut d_preserved = 0usize;
+    let mut max_vq_err = 0.0_f64;
+
+    for i in 0..CASES {
+        let Some(mut loop_dut) = CurrentLoop::new(motor, bw) else {
+            panic!("valid motor rejected at case {i}");
+        };
+        let i_d = rng.range_f64(-20.0, 20.0) as f32;
+        let i_q = rng.range_f64(-20.0, 20.0) as f32;
+        let t_d = rng.range_f64(-20.0, 20.0) as f32;
+        let t_q = rng.range_f64(-20.0, 20.0) as f32;
+        let omega = rng.range_f64(-3000.0, 3000.0) as f32;
+        // 低母线电压让电压圆频繁饱和，覆盖 d 轴优先与 q 轴夹紧两支。
+        let vbus = rng.range_f64(8.0, 24.0) as f32;
+
+        let out = loop_dut.current_loop(
+            Dq {
+                d_amps: i_d,
+                q_amps: i_q,
+            },
+            DqTarget {
+                d_amps: t_d,
+                q_amps: t_q,
+            },
+            omega,
+            vbus,
+            dt,
+        );
+
+        let ed = f64::from(t_d) - f64::from(i_d);
+        let eq = f64::from(t_q) - f64::from(i_q);
+        let ki = f64::from(motor.r_ohm) * f64::from(bw);
+        let pi_d = f64::from(motor.ld_h) * f64::from(bw) * ed + ki * ed * f64::from(dt);
+        let pi_q = f64::from(motor.lq_h) * f64::from(bw) * eq + ki * eq * f64::from(dt);
+        let vd_raw = pi_d - f64::from(i_q) * f64::from(omega) * f64::from(motor.lq_h);
+        let vq_raw = pi_q
+            + f64::from(i_d) * f64::from(omega) * f64::from(motor.ld_h)
+            + f64::from(omega) * f64::from(motor.flux_wb);
+
+        let max_v = max_v_per_vbus_64 * f64::from(vbus);
+        let vd_ref = clamp_symmetric_f64(vd_raw, max_v);
+        let remaining = (max_v * max_v - vd_ref * vd_ref).max(0.0);
+        let vq_ref = clamp_symmetric_f64(vq_raw, remaining.sqrt());
+
+        let vd = f64::from(out.d_v);
+        let vq = f64::from(out.q_v);
+
+        // 电压圆硬约束：|v| ≤ max_v，且 |vd| ≤ max_v。
+        assert!(
+            vd.hypot(vq) <= max_v + 1e-3,
+            "case {i}: |v|={} > max_v={max_v}",
+            vd.hypot(vq)
+        );
+        assert!(vd.abs() <= max_v + 1e-3, "case {i}: |vd| exceeds max_v");
+
+        if vd_raw.hypot(vq_raw) > max_v {
+            saturated += 1;
+        }
+        // d 轴优先：d 轴本身装得下而合成电压超标时，d 轴必须原样保留，只夹 q 轴。
+        if vd_raw.abs() <= max_v - 1e-3 && vd_raw.hypot(vq_raw) > max_v {
+            d_preserved += 1;
+            assert!(
+                (vd - vd_raw).abs() <= 2e-3,
+                "case {i}: d-axis scaled down: vd={vd} raw={vd_raw} max_v={max_v}"
+            );
+        }
+        max_vq_err = max_vq_err.max((vq - vq_ref).abs());
+    }
+
+    assert!(max_vq_err <= 2e-3, "max_vq_err={max_vq_err}");
+    assert!(
+        saturated > CASES / 4,
+        "saturation coverage too low: {saturated}"
+    );
+    assert!(
+        d_preserved > CASES / 50,
+        "d-priority branch uncovered: {d_preserved}"
+    );
 }

@@ -99,8 +99,9 @@ fn duties_stay_within_the_register_and_dmax_range() {
 /// `duty_norm` 与 `ClampedModulation` 必须按 `Q15` 量化往返，误差不超过 1 个计数。
 #[test]
 fn duty_norm_and_clamped_modulation_round_trip() {
-    let max_duty = (f32::from(hw::PWM_ARR) * hw::D_MAX) as i32;
-    let min_duty = (f32::from(hw::PWM_ARR) * (1.0 - hw::D_MAX)) as i32;
+    // 夹紧边界按最近整数取整：`ARR·(1 − D_MAX)` 的 f32 值略小于 850。
+    let max_duty = (f32::from(hw::PWM_ARR) * hw::D_MAX).round() as i32;
+    let min_duty = (f32::from(hw::PWM_ARR) * (1.0 - hw::D_MAX)).round() as i32;
     for duty in [min_duty, 0, 1_000, 2_125, 3_000, max_duty] {
         let expected = duty.clamp(min_duty, max_duty);
         let ratio = expected as f32 / ARR;

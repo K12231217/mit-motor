@@ -633,4 +633,153 @@ mod tests {
         assert_eq!(pick(Some(b), None), Some(b));
         assert_eq!(pick(None, None), None);
     }
+
+    /// 确定性 `SplitMix64`：零外部依赖、可复现。
+    struct PropRng(u64);
+
+    impl PropRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn u16(&mut self) -> u16 {
+            (self.next_u64() >> 48) as u16
+        }
+
+        fn u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+
+        fn i16(&mut self) -> i16 {
+            self.u16() as i16
+        }
+
+        fn record(&mut self) -> CalibRecord {
+            CalibRecord {
+                seq: self.u32(),
+                board_uid: [self.u32(), self.u32(), self.u32()],
+                offset_enable_lsb: [self.i16(), self.i16(), self.i16()],
+                offset_safe_off_lsb: [self.i16(), self.i16(), self.i16()],
+                gain_q14: [self.u16(), self.u16()],
+                ovp_mv: self.u16(),
+            }
+        }
+    }
+
+    /// 在随机字节位置翻转 1 bit，模拟写一半掉电或位翻转。
+    fn corrupt(bytes: [u8; CALIB_RECORD_BYTES], rng: &mut PropRng) -> [u8; CALIB_RECORD_BYTES] {
+        let mut out = bytes;
+        let at = (rng.next_u64() % CALIB_RECORD_BYTES as u64) as usize;
+        let bit = (rng.next_u64() % 8) as u32;
+        if let Some(cell) = out.get_mut(at) {
+            *cell ^= 1 << bit;
+        }
+        out
+    }
+
+    #[test]
+    fn prop_record_roundtrip_and_single_bit_flips_10k() {
+        let mut rng = PropRng::new(0x00CA_11B0_0001);
+        for case in 0..10_000 {
+            let rec = rng.record();
+            let raw = rec.encode();
+            assert_eq!(CalibRecord::decode(&raw), Ok(rec), "roundtrip case {case}");
+        }
+
+        // 512 个位位置逐一翻转：魔数/版本/CRC 或 CRC 覆盖字节必然拒绝，绝不静默接受。
+        for case in 0..32 {
+            let rec = rng.record();
+            let raw = rec.encode();
+            assert_eq!(CalibRecord::decode(&raw), Ok(rec));
+            for byte in 0..CALIB_RECORD_BYTES {
+                for bit in 0..8 {
+                    let mut bad = raw;
+                    let Some(cell) = bad.get_mut(byte) else {
+                        panic!("record byte {byte} out of range");
+                    };
+                    *cell ^= 1 << bit;
+                    assert!(
+                        CalibRecord::decode(&bad).is_err(),
+                        "bit flip accepted: case {case} byte {byte} bit {bit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_dual_slot_selection_10k() {
+        let mut rng = PropRng::new(0x00CA_11B0_0002);
+        let uid = [rng.u32(), rng.u32(), rng.u32()];
+        let foreign = [rng.u32(), rng.u32(), rng.u32()];
+        let mut both_valid = 0usize;
+        let mut corrupted = 0usize;
+
+        for _ in 0..10_000 {
+            let seq_a = rng.u32();
+            let seq_b = rng.u32();
+            let mut rec_a = rng.record();
+            rec_a.seq = seq_a;
+            rec_a.board_uid = uid;
+            let mut rec_b = rng.record();
+            rec_b.seq = seq_b;
+            rec_b.board_uid = uid;
+
+            let raw_a = match rng.next_u64() % 6 {
+                0 => corrupt(rng.record().encode(), &mut rng),
+                1 => {
+                    let mut foreign_rec = rec_a;
+                    foreign_rec.board_uid = foreign;
+                    foreign_rec.encode()
+                }
+                2 => corrupt(rec_a.encode(), &mut rng),
+                _ => rec_a.encode(),
+            };
+            let raw_b = match rng.next_u64() % 6 {
+                0 => corrupt(rng.record().encode(), &mut rng),
+                1 => {
+                    let mut foreign_rec = rec_b;
+                    foreign_rec.board_uid = foreign;
+                    foreign_rec.encode()
+                }
+                3 => corrupt(rec_b.encode(), &mut rng),
+                _ => rec_b.encode(),
+            };
+
+            // 只有 CRC/魔数/版本通过且 UID 匹配本板的槽才进入选择。
+            let slot_a = CalibRecord::decode(&raw_a)
+                .ok()
+                .filter(|rec| rec.board_uid == uid);
+            let slot_b = CalibRecord::decode(&raw_b)
+                .ok()
+                .filter(|rec| rec.board_uid == uid);
+            if CalibRecord::decode(&raw_a).is_err() || CalibRecord::decode(&raw_b).is_err() {
+                corrupted += 1;
+            }
+            let picked = pick(slot_a, slot_b);
+
+            match (slot_a, slot_b) {
+                (None, None) => assert!(picked.is_none()),
+                (Some(a), None) => assert_eq!(picked, Some(a)),
+                (None, Some(b)) => assert_eq!(picked, Some(b)),
+                (Some(a), Some(b)) => {
+                    both_valid += 1;
+                    let want = if b.seq > a.seq { b } else { a };
+                    assert_eq!(picked, Some(want), "seq a={} b={}", a.seq, b.seq);
+                    assert_eq!(picked.map(|rec| rec.board_uid), Some(uid));
+                }
+            }
+        }
+
+        assert!(both_valid > 100, "both-valid coverage: {both_valid}");
+        assert!(corrupted > 100, "corrupt-slot coverage: {corrupted}");
+    }
 }

@@ -235,14 +235,15 @@ mod tests {
 
     #[test]
     fn duty_norm_and_clamped_modulation_round_trip() {
-        let min = (f32::from(hw::PWM_ARR) * (1.0 - hw::D_MAX)) as u16;
-        let max = (f32::from(hw::PWM_ARR) * hw::D_MAX) as u16;
+        // 夹紧真值用 f32 比较：整数截断会在 `1 - D_MAX` 边界引入半个码的假误差。
+        let min = f32::from(hw::PWM_ARR) * (1.0 - hw::D_MAX);
+        let max = f32::from(hw::PWM_ARR) * hw::D_MAX;
         for duty in [0, 850, 2_125, 3_400, hw::PWM_ARR] {
-            let expected = duty.clamp(min, max);
+            let expected = f32::from(duty).clamp(min, max);
             let m = duty_to_modulation(duty);
             let back = modulation_to_duty_norm(m) * f32::from(hw::PWM_ARR);
             assert!(
-                (back - f32::from(expected)).abs() <= 1.0,
+                (back - expected).abs() <= 0.5,
                 "duty {duty} clamped {expected} -> {back}"
             );
             assert!(m.get().raw().abs() <= crate::motor::protocol_types::MODULATION_MAX_RAW);
@@ -350,5 +351,158 @@ mod tests {
         assert_eq!(target.i_dq_amps, [0.1, -0.2]);
         assert_eq!(target.bench_phase, 0xFF);
         assert_eq!(target.bench_amps_10ma, 0);
+    }
+
+    /// 确定性 `SplitMix64`：零外部依赖、可复现。
+    struct PropRng(u64);
+
+    impl PropRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn range64(&mut self, lo: f64, hi: f64) -> f64 {
+            let unit = ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+            lo + unit * (hi - lo)
+        }
+    }
+
+    #[test]
+    fn wire_ma_scaling_roundtrips_over_every_i16() {
+        let mut prev = f32::NEG_INFINITY;
+        let mut raw = i16::MIN;
+        loop {
+            let amps = ma_to_amps(raw);
+            assert!(amps >= prev, "ma_to_amps not monotonic at {raw}");
+            prev = amps;
+            assert_eq!(amps_to_ma(amps), raw, "roundtrip failed at {raw}");
+            if raw == i16::MAX {
+                break;
+            }
+            raw += 1;
+        }
+    }
+
+    #[test]
+    fn wire_scaling_properties_50k() {
+        const PROPS: usize = 50_000;
+        let mut rng = PropRng::new(0x0057_1CE0_0001);
+        let tau32 = core::f32::consts::TAU;
+        let tau64 = f64::from(tau32);
+        let lsb_theta = f64::from(LSB_THETA_RAD);
+        let lsb_amps = f64::from(LSB_AMPS);
+        let q14_one = f64::from(crate::joint::protocol_icd::GAIN_Q14_ONE);
+
+        assert_eq!(amps_to_ma(f32::NAN), 0);
+        assert_eq!(amps_to_ma(f32::INFINITY), i16::MAX);
+        assert_eq!(amps_to_ma(f32::NEG_INFINITY), i16::MIN);
+        assert_eq!(amps_to_ma(40.0), i16::MAX);
+        assert_eq!(amps_to_ma(-40.0), i16::MIN);
+        assert_eq!(rad_to_theta_u16(f32::NAN), 0);
+        assert_eq!(rad_to_theta_u16(f32::INFINITY), 0);
+        assert_eq!(gain_to_q14(-0.5), 0);
+        assert_eq!(gain_to_q14(f32::NAN), 0);
+        assert_eq!(gain_to_q14(f32::INFINITY), u16::MAX);
+        assert_eq!(gain_to_q14(1.0), 16_384);
+        assert_eq!(det_to_1e5(-1.0), 0);
+        assert_eq!(det_to_1e5(f32::NAN), 0);
+        assert_eq!(det_to_1e5(f32::INFINITY), u16::MAX);
+        assert_eq!(z_to_1e4(-1e-9), 0);
+        assert_eq!(z_to_1e4(f32::NAN), 0);
+
+        for _ in 0..PROPS {
+            // 安培 ↔ 毫安：单调、往返、饱和（线量程 ±32.767 A）。
+            let amps = rng.range64(-31.0, 31.0) as f32;
+            let hi = rng.range64(-31.0, 31.0) as f32;
+            let ma = amps_to_ma(amps);
+            assert!(
+                (f64::from(ma) * lsb_amps - f64::from(amps)).abs() <= 1.5 * lsb_amps,
+                "amps→ma error: amps={amps} ma={ma}"
+            );
+            let (lo_v, hi_v) = if amps <= hi { (amps, hi) } else { (hi, amps) };
+            assert!(
+                amps_to_ma(lo_v) <= amps_to_ma(hi_v),
+                "amps_to_ma not monotonic: {lo_v} → {hi_v}"
+            );
+
+            // 弧度 → 16 bit 电角度：量化误差 ≤ 1 LSB，且 ±2π 平移不产生码跳变。
+            let rad = rng.range64(-20.0 * tau64, 20.0 * tau64) as f32;
+            let code = rad_to_theta_u16(rad);
+            let rec = f64::from(code) * lsb_theta;
+            let mut err = (rec - f64::from(rad)).abs() % tau64;
+            if err > tau64 * 0.5 {
+                err = tau64 - err;
+            }
+            assert!(err <= 2.0 * lsb_theta, "theta error: rad={rad} code={code}");
+            let shifted = rad_to_theta_u16(rad + tau32);
+            let mut jump = (i32::from(code) - i32::from(shifted)).abs();
+            if jump > 32_768 {
+                jump = 65_536 - jump;
+            }
+            assert!(jump <= 2, "theta wrap jump: rad={rad} {code} vs {shifted}");
+
+            // 相对增益 → Q1.14：舍入误差 ≤ 1 LSB。
+            let gain = rng.range64(0.0, 3.9) as f32;
+            let q_code = gain_to_q14(gain);
+            assert!(
+                (f64::from(q_code) / q14_one - f64::from(gain)).abs() <= 2.0 / q14_one,
+                "gain→q14 error: gain={gain} code={q_code}"
+            );
+
+            // d = det/tr² → 1e-5/LSB；z → 1e-4/LSB。负值与非数一律落到 0。
+            let det = rng.range64(0.0, 0.6) as f32;
+            let det_code = det_to_1e5(det);
+            assert!(
+                (f64::from(det_code) / 1e5 - f64::from(det)).abs() <= 2.0 / 1e5,
+                "det→1e5 error: det={det} code={det_code}"
+            );
+            let z = rng.range64(0.0, 6.5) as f32;
+            let z_code = z_to_1e4(z);
+            assert!(
+                (f64::from(z_code) / 1e4 - f64::from(z)).abs() <= 2.0 / 1e4,
+                "z→1e4 error: z={z} code={z_code}"
+            );
+        }
+
+        // 占空比 → 调制量：全 ARR 域穷举，单调、严格落在 `[1 - D_MAX, D_MAX]`。
+        let arr = f32::from(hw::PWM_ARR);
+        let min_duty = arr * (1.0 - hw::D_MAX);
+        let max_duty = arr * hw::D_MAX;
+        let mut prev_norm = f32::NEG_INFINITY;
+        for duty in 0..=hw::PWM_ARR {
+            let norm = modulation_to_duty_norm(duty_to_modulation(duty));
+            assert!(norm.is_finite(), "non-finite duty norm at {duty}");
+            assert!(
+                (1.0 - hw::D_MAX..=hw::D_MAX).contains(&norm),
+                "duty norm out of envelope at {duty}: {norm}"
+            );
+            assert!(
+                norm >= prev_norm - 1e-6,
+                "duty→norm not monotonic at {duty}: {norm} < {prev_norm}"
+            );
+            prev_norm = norm;
+            let expected = f32::from(duty).clamp(min_duty, max_duty);
+            assert!(
+                (norm * arr - expected).abs() <= 1.5,
+                "duty {duty} clamped {expected} → {}",
+                norm * arr
+            );
+        }
+        for duty in [hw::PWM_ARR + 1, u16::MAX] {
+            let norm = modulation_to_duty_norm(duty_to_modulation(duty));
+            assert!(norm <= hw::D_MAX, "overshoot duty {duty}: {norm}");
+            assert!(norm >= hw::D_MAX - 2e-4, "overshoot duty {duty}: {norm}");
+        }
+        let words = duty_words_to_modulations([0, hw::PWM_ARR / 2, hw::PWM_ARR]);
+        let norms = words.map(modulation_to_duty_norm);
+        assert!(norms[0] <= norms[1] && norms[1] <= norms[2]);
     }
 }
