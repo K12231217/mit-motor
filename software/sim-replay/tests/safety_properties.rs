@@ -9,6 +9,7 @@ use contracts::motor::protocol_types::{ClampedModulation, DqTarget, Q15};
 use contracts::Duty;
 use foc_fast_core::motor::chain_current::MotorParams;
 use foc_fast_core::motor::chain_sense::SenseParams;
+use foc_fast_core::motor::chain_svpwm::space_vector_pwm;
 use foc_fast_core::{FastInput, FastLoop};
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
 
@@ -137,16 +138,6 @@ fn random_calibration(rng: &mut SplitMix64) -> ActiveCalibration {
         cal.crc ^= 1;
     }
     cal
-}
-
-/// Q1.15 量化边界反解出的占空比上限；`ClampedModulation` 的硬上界。
-///
-/// `MODULATION_MAX_RAW` 是 `2·D_MAX − 1` 向上取整的码，反解值比 `D_MAX` 高 1 LSB 量级。
-fn duty_ceiling() -> f32 {
-    let boundary = ClampedModulation::new_clamped(Q15::from_ratio(
-        contracts::motor::protocol_types::MODULATION_MAX,
-    ));
-    modulation_to_duty_norm(boundary)
 }
 
 #[test]
@@ -345,9 +336,26 @@ fn prop_fast_loop_extreme_inputs_never_panic_or_exceed_d_max() {
     let Some(mut fast) = FastLoop::new(SenseParams::nominal(), motor, 1_000.0) else {
         panic!("nominal fast loop rejected");
     };
-    let ceiling = duty_ceiling();
+    // 20 kHz 通路在过调制时必须放行：饱和占空比不得触发 `CtrlInvalid` 锁存。
+    let mut gate = SafetySupervisor::new();
     let mut outputs = 0usize;
     let mut rejects = 0usize;
+
+    // 正轨过调制回归：`space_vector_pwm` 饱和到 `D_MAX` 的码必须通过占空比门。
+    let [a, b, c] = space_vector_pwm(20.0, 0.0);
+    for modulation in [a, b, c] {
+        let norm = modulation_to_duty_norm(modulation);
+        assert!(
+            (1.0 - hw::D_MAX..=hw::D_MAX).contains(&norm),
+            "overmodulation rail duty {norm} outside [1 - D_MAX, D_MAX]"
+        );
+    }
+    assert!(
+        gate.validate_duty(Duty::Pwm { a, b, c }).is_ok(),
+        "overmodulation rail tripped the duty gate"
+    );
+    assert_eq!(gate.state(), SafetyState::Armed);
+    assert_eq!(gate.reason(), None);
 
     for case in 0..20_000 {
         let extreme = rng.below(2) == 0;
@@ -407,12 +415,24 @@ fn prop_fast_loop_extreme_inputs_never_panic_or_exceed_d_max() {
                     let norm = modulation_to_duty_norm(modulation);
                     assert!(norm.is_finite(), "case {case}: non-finite duty");
                     assert!(
-                        (0.0..=ceiling).contains(&norm),
-                        "case {case}: duty {norm} outside [0, {ceiling}]"
+                        (1.0 - hw::D_MAX..=hw::D_MAX).contains(&norm),
+                        "case {case}: duty {norm} outside [1 - D_MAX, D_MAX]"
                     );
                 }
                 assert!(out.i_dq.d_amps.is_finite() && out.i_dq.q_amps.is_finite());
                 assert!(out.v_dq.d_v.is_finite() && out.v_dq.q_v.is_finite());
+                let [duty_a, duty_b, duty_c] = out.duty;
+                assert!(
+                    gate.validate_duty(Duty::Pwm {
+                        a: duty_a,
+                        b: duty_b,
+                        c: duty_c,
+                    })
+                    .is_ok(),
+                    "case {case}: fast-loop duty tripped the safety gate"
+                );
+                assert_eq!(gate.state(), SafetyState::Armed);
+                assert_eq!(gate.reason(), None);
             }
             None => rejects += 1,
         }

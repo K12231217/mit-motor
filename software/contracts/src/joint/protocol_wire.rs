@@ -235,14 +235,15 @@ mod tests {
 
     #[test]
     fn duty_norm_and_clamped_modulation_round_trip() {
-        let min = (f32::from(hw::PWM_ARR) * (1.0 - hw::D_MAX)) as u16;
-        let max = (f32::from(hw::PWM_ARR) * hw::D_MAX) as u16;
+        // 夹紧真值用 f32 比较：整数截断会在 `1 - D_MAX` 边界引入半个码的假误差。
+        let min = f32::from(hw::PWM_ARR) * (1.0 - hw::D_MAX);
+        let max = f32::from(hw::PWM_ARR) * hw::D_MAX;
         for duty in [0, 850, 2_125, 3_400, hw::PWM_ARR] {
-            let expected = duty.clamp(min, max);
+            let expected = f32::from(duty).clamp(min, max);
             let m = duty_to_modulation(duty);
             let back = modulation_to_duty_norm(m) * f32::from(hw::PWM_ARR);
             assert!(
-                (back - f32::from(expected)).abs() <= 1.0,
+                (back - expected).abs() <= 0.5,
                 "duty {duty} clamped {expected} -> {back}"
             );
             assert!(m.get().raw().abs() <= crate::motor::protocol_types::MODULATION_MAX_RAW);
@@ -471,7 +472,7 @@ mod tests {
             );
         }
 
-        // 占空比 → 调制量：全 ARR 域穷举，单调且与夹紧真值相差 ≤ 1.5 码。
+        // 占空比 → 调制量：全 ARR 域穷举，单调、严格落在 `[1 - D_MAX, D_MAX]`。
         let arr = f32::from(hw::PWM_ARR);
         let min_duty = arr * (1.0 - hw::D_MAX);
         let max_duty = arr * hw::D_MAX;
@@ -480,7 +481,7 @@ mod tests {
             let norm = modulation_to_duty_norm(duty_to_modulation(duty));
             assert!(norm.is_finite(), "non-finite duty norm at {duty}");
             assert!(
-                (0.0..=hw::D_MAX + 1e-5).contains(&norm),
+                (1.0 - hw::D_MAX..=hw::D_MAX).contains(&norm),
                 "duty norm out of envelope at {duty}: {norm}"
             );
             assert!(
@@ -497,7 +498,8 @@ mod tests {
         }
         for duty in [hw::PWM_ARR + 1, u16::MAX] {
             let norm = modulation_to_duty_norm(duty_to_modulation(duty));
-            assert!((norm - hw::D_MAX).abs() <= 1e-4, "overshoot duty {duty}");
+            assert!(norm <= hw::D_MAX, "overshoot duty {duty}: {norm}");
+            assert!(norm >= hw::D_MAX - 2e-4, "overshoot duty {duty}: {norm}");
         }
         let words = duty_words_to_modulations([0, hw::PWM_ARR / 2, hw::PWM_ARR]);
         let norms = words.map(modulation_to_duty_norm);

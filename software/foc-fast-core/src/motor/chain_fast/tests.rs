@@ -145,8 +145,8 @@ fn oracle_f64_svpwm_100k_and_boundaries() {
             let ratio = f64::from(modulation_to_duty_norm(cm));
             assert!(ratio.is_finite(), "non-finite duty at case {i}");
             assert!(
-                ratio >= -1e-4 && ratio <= d_max_64 + 1e-4,
-                "duty out of [0, D_MAX]: ratio={ratio} d_max={d_max_64}"
+                ratio >= 1.0 - d_max_64 && ratio <= d_max_64,
+                "duty out of [1 - D_MAX, D_MAX]: ratio={ratio} d_max={d_max_64}"
             );
             ratio
         });
