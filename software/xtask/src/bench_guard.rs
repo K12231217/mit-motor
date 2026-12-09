@@ -1,35 +1,25 @@
-//! Machine-wide single-board hardware mutex & sandbox role gate.
+//! Machine-wide single-board hardware mutex and sandbox role gate.
 //!
-//! Every `xtask` command that touches J-Link / STM32G474 hardware (`flash`, `rtt`, `hil`,
-//! `hil-bench`, `bench`, `recover`, `dac`) MUST acquire [`BenchGuard`] first:
-//! 1. Rejects `MIT_MOTOR_ROLE=sandbox*` with exit 42 (sandbox agents never touch real hardware).
-//! 2. Acquires an OS-level exclusive lock on the machine-wide lockfile via `File::try_lock()`
-//!    so parallel worktrees/agents can never collide on the single bench board; kernel auto-unlocks
-//!    even on crash or hard kill.
-//!
-//! Note: KA3005P bench power is operated manually by the owner (no serial PSU automation).
+//! Every hardware-touching command acquires [`BenchGuard`]: sandbox roles are rejected
+//! (exit 42) and an OS exclusive lock on one lockfile serializes parallel worktrees.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::{TaskError, EXIT_CIRCUIT_SCOPE};
 
-/// RAII handle holding the machine-wide exclusive hardware board lock.
 pub struct BenchGuard {
     file: File,
     path: PathBuf,
 }
 
 impl BenchGuard {
-    /// Enforce caller role and acquire the machine-wide board lockfile (waiting up to `wait_secs`).
     pub fn acquire(wait_secs: u64) -> Result<Self, TaskError> {
-        let role = crate::policy::runtime_role();
-        check_hardware_role(&role)?;
-        let path = default_lock_path();
-        Self::acquire_at(&path, wait_secs)
+        check_hardware_role(&crate::policy::runtime_role())?;
+        Self::acquire_at(&default_lock_path(), wait_secs)
     }
 
     fn acquire_at(path: &Path, wait_secs: u64) -> Result<Self, TaskError> {
@@ -38,7 +28,6 @@ impl BenchGuard {
                 TaskError::generic(format!("cannot create lock dir {}: {e}", parent.display()))
             })?;
         }
-
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -50,20 +39,19 @@ impl BenchGuard {
             })?;
 
         let start = Instant::now();
-        let deadline = Duration::from_secs(wait_secs);
         loop {
             match file.try_lock() {
                 Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if start.elapsed() >= deadline {
-                        let holder = read_holder_info(path);
-                        return Err(TaskError::generic(format!(
-                            "board mutex busy ({}): another bench process holds the hardware lock ({holder})",
-                            path.display()
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(200));
+                Err(std::fs::TryLockError::WouldBlock)
+                    if start.elapsed() >= Duration::from_secs(wait_secs) =>
+                {
+                    return Err(TaskError::generic(format!(
+                        "board mutex busy ({}): another bench process holds the hardware lock ({})",
+                        path.display(),
+                        holder_info(path)
+                    )));
                 }
+                Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(200)),
                 Err(std::fs::TryLockError::Error(e)) => {
                     return Err(TaskError::generic(format!(
                         "OS lock error on {}: {e}",
@@ -73,20 +61,21 @@ impl BenchGuard {
             }
         }
 
-        // Stamp owner metadata while holding the exclusive lock.
-        let pid = std::process::id();
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "?".to_string());
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let _ = file.set_len(0);
         let _ = file.seek(SeekFrom::Start(0));
-        let _ = writeln!(file, "pid={pid}\nworktree={cwd}\nsince_unix={ts}");
+        let _ = writeln!(
+            file,
+            "pid={}\nworktree={cwd}\nsince_unix={since}",
+            std::process::id()
+        );
         let _ = file.flush();
-
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -106,15 +95,11 @@ impl Drop for BenchGuard {
     }
 }
 
-/// Reject sandbox roles from any real hardware access (exit 42).
 fn check_hardware_role(role: &str) -> Result<(), TaskError> {
     if role.starts_with("sandbox") {
         return Err(TaskError::with_code(
             EXIT_CIRCUIT_SCOPE,
-            format!(
-                "CIRCUIT_BREAK: SANDBOX_HW_FORBIDDEN (MIT_MOTOR_ROLE=`{role}` cannot access \
-                 J-Link/STM32 hardware; hardware bench is Adjudicator/human only)"
-            ),
+            format!("CIRCUIT_BREAK: SANDBOX_HW_FORBIDDEN (MIT_MOTOR_ROLE=`{role}` cannot access J-Link/STM32 hardware; hardware bench is Adjudicator/human only)"),
         ));
     }
     Ok(())
@@ -127,18 +112,16 @@ fn default_lock_path() -> PathBuf {
         }
     }
     if cfg!(windows) {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local_app_data)
-                .join("mit-motor")
-                .join("bench.lock");
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("mit-motor").join("bench.lock");
         }
-    } else if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime_dir).join("mit-motor-bench.lock");
+    } else if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime).join("mit-motor-bench.lock");
     }
     std::env::temp_dir().join("mit-motor-bench.lock")
 }
 
-fn read_holder_info(path: &Path) -> String {
+fn holder_info(path: &Path) -> String {
     let mut text = String::new();
     if let Ok(mut f) = File::open(path) {
         let _ = f.read_to_string(&mut text);
@@ -164,8 +147,12 @@ mod tests {
     #[test]
     fn sandbox_role_is_blocked_from_hardware_access() {
         for role in ["sandbox", "sandbox-prod", "sandbox-explore"] {
-            let err = check_hardware_role(role).expect_err("sandbox must be blocked");
-            assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
+            assert_eq!(
+                check_hardware_role(role)
+                    .expect_err("sandbox must be blocked")
+                    .code,
+                EXIT_CIRCUIT_SCOPE
+            );
         }
         assert!(check_hardware_role("adjudicator").is_ok());
         assert!(check_hardware_role("").is_ok());
@@ -176,15 +163,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mit-motor-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lock_path = dir.join("bench.lock");
-
         {
             let guard = BenchGuard::acquire_at(&lock_path, 0).expect("first lock succeeds");
             assert_eq!(guard.path(), lock_path.as_path());
-            let second = BenchGuard::acquire_at(&lock_path, 0);
-            assert!(second.is_err(), "second concurrent lock must fail");
+            assert!(
+                BenchGuard::acquire_at(&lock_path, 0).is_err(),
+                "second concurrent lock must fail"
+            );
         }
-
-        // After drop, acquiring again must succeed.
         let _reacquired =
             BenchGuard::acquire_at(&lock_path, 0).expect("re-acquire after drop succeeds");
         let _ = std::fs::remove_dir_all(&dir);

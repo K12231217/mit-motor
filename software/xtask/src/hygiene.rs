@@ -1,13 +1,13 @@
-//! 协作卫生检查：docs/archive/agent-guardrails.md 的 H2 / H4 / H5 / H6 / H7 / H8。
+//! Collaboration hygiene: H2 / H4 / H5 / H6 / H7 / H8.
 //!
-//! 扫描随固件发布的三个源码树，`xtask` 自身不扫（检查器里的标记字符串会被自己命中）。
-//! 注释识别是行级的：`//` 之后到行尾算注释文本，字符串字面量里出现 `//` 会误判；
-//! 三个源码树当前没有这种写法。任何命中一律 FAIL，不降级成警告。
+//! Scans the three shipped source trees (`xtask` itself is excluded: checker literals would
+//! self-match). Comment parsing is line-level; any hit is FAIL, never a warning.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::fs::{collect_rs, rel};
+use crate::support::{fail, read, report, CheckResult};
 
 const COMMENT_EXTRA_ROOTS: [&str; 2] = ["software/sim-replay/src", "software/sim-replay/tests"];
 const ARCH_DOC: &str = "docs/software-architecture.md";
@@ -16,11 +16,8 @@ const REGISTRY_END: &str = "<!-- module-registry:end -->";
 const LAYERS: [&str; 4] = ["app", "dev", "bsp", "lib"];
 const DOMAINS: [&str; 4] = ["joint", "motor", "rc", "imu"];
 const ROLES: [&str; 6] = ["task", "service", "protocol", "bus", "config", "chain"];
-/// 必须带 owner 与触发条件的标记。
 const OWNED_MARKERS: [&str; 2] = ["TODO", "FIXME"];
-/// 无条件禁止的捷径标记：它们本身就是"先这样，以后再说"。
 const FORBIDDEN_MARKERS: [&str; 2] = ["XXX", "HACK"];
-/// 禁止出现在源码注释中的历史叙事、补丁辩词、过程工单号与 AI 背景废话。
 const FORBIDDEN_COMMENT_PHRASES: [&str; 60] = [
     "旧实现",
     "旧版本",
@@ -83,60 +80,71 @@ const FORBIDDEN_COMMENT_PHRASES: [&str; 60] = [
     "quick fix",
     "band-aid",
 ];
-/// 实现内 `//` 连续注释块最大行数（只准写 1–5 行精炼不变量，禁止长篇背景墙）。
 const MAX_INLINE_COMMENT_LINES: usize = 5;
-/// 项级 `///` 连续文档块最大纯散文行数（不含标题、列表、表格、代码围栏）。
 const MAX_ITEM_DOC_PROSE_LINES: usize = 10;
-/// 模块头 `//!` 连续文档块最大纯散文行数（不含标题、列表、表格、代码围栏）。
 const MAX_MODULE_DOC_PROSE_LINES: usize = 14;
 
-type CheckResult = Result<String, (String, Vec<String>)>;
+const IGNORED_DOC_DIRS: [&str; 10] = [
+    ".git",
+    ".idea",
+    ".vscode",
+    ".embeddedskills",
+    "docs/archive",
+    "docs/paper",
+    "docs/ref",
+    "docs/DS_stm32g474rb",
+    "hardware",
+    "target",
+];
+const GITIGNORED_DOC_TARGETS: [&str; 2] = ["docs/ref", "docs/DS_stm32g474rb"];
+const REQUIRED_AGENTS_REFS: [&str; 5] = [
+    "docs/FOC_CONTRACT.md",
+    "docs/INDEX.md",
+    ".scratch/handoff.md",
+    ".agents/skills/mit-motor-governance/SKILL.md",
+    "governance/policy.json",
+];
+const BIN_FILES: [&str; 2] = [
+    "software/firmware/src/bin/main.rs",
+    "software/firmware/src/bin/trace/mod.rs",
+];
 
-/// 跑 H2 / H5 / H4 / H6 / H7 / H8 并打印报告；有 FAIL 则返回错误（main 映射成退出码 1）。
 pub fn run() -> Result<(), String> {
-    let checks: [(&str, CheckResult); 6] = [
-        ("H2", check_todo_ownership()),
-        ("H5", check_comment_markers()),
-        ("H4", check_module_docs()),
-        ("H6", check_module_registry()),
-        ("H7", check_control_docs()),
-        ("H8", crate::anchors::check_iron_plates()),
-    ];
-
-    let mut failed = false;
-    for (id, outcome) in checks {
-        match outcome {
-            Ok(summary) => println!("PASS  {id}  {summary}"),
-            Err((summary, hits)) => {
-                failed = true;
-                println!("FAIL  {id}  {summary}");
-                for hit in hits {
-                    println!("          {hit}");
-                }
-            }
-        }
-    }
-
-    println!();
-    if failed {
-        println!("hygiene: FAIL —— 见上面 FAIL 行");
-        Err(String::new())
-    } else {
-        println!("hygiene: PASS —— H2/H4/H5/H6/H7/H8 全部通过");
-        Ok(())
-    }
+    report(
+        "hygiene",
+        "H2/H4/H5/H6/H7/H8",
+        &[
+            ("H2", check_todo_ownership()),
+            ("H5", check_comment_markers()),
+            ("H4", check_module_docs()),
+            ("H6", check_module_registry()),
+            ("H7", check_control_docs()),
+            ("H8", crate::anchors::check_iron_plates()),
+        ],
+    )
 }
 
-/// H2 —— `TODO` / `FIXME` 只能是 `TODO(owner, trigger): 说明`；`XXX` / `HACK` 一律禁止。
+fn rust_files() -> Result<Vec<PathBuf>, (String, Vec<String>)> {
+    let mut files = Vec::new();
+    for root in crate::fs::FIRMWARE_SRC_ROOTS {
+        collect_rs(Path::new(root), &mut files)
+            .map_err(|e| fail(format!("无法扫描 {root}"), vec![e.to_string()]))?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn locate(path: &str, idx: usize, line: &str, why: &str) -> String {
+    format!("{path}:{}: {why}\n            {}", idx + 1, line.trim())
+}
+
+/// H2: `TODO(owner, trigger): ...` only; `XXX` / `HACK` are forbidden outright.
 fn check_todo_ownership() -> CheckResult {
     let files = rust_files()?;
     let mut hits = Vec::new();
-    let mut scanned = 0usize;
-
     for file in &files {
         let path = rel(file);
         let src = read(file)?;
-        scanned += 1;
         for (idx, raw) in src.lines().enumerate() {
             let Some(comment) = comment_text(raw) else {
                 continue;
@@ -160,45 +168,38 @@ fn check_todo_ownership() -> CheckResult {
             }
         }
     }
-
     if hits.is_empty() {
         Ok(format!(
-            "{scanned} 个文件：TODO/FIXME 均带 owner 与触发条件"
+            "{} 个文件：TODO/FIXME 均带 owner 与触发条件",
+            files.len()
         ))
     } else {
-        Err(("以下标记没有责任人、触发条件或本身被禁：".to_string(), hits))
+        Err(fail("以下标记没有责任人、触发条件或本身被禁：", hits))
     }
 }
 
-/// H5 —— 注释只允许 // / /// / //!，禁止历史/补丁辩词、ASCII 分隔线与长篇背景散文墙。
+/// H5: only `//`, `///`, `//!`; no history/patch prose, separators, or prose walls.
 fn check_comment_markers() -> CheckResult {
     let mut files = rust_files()?;
     for root in COMMENT_EXTRA_ROOTS {
-        let dir = Path::new(root);
-        if dir.exists() {
-            collect_rs(dir, &mut files)
-                .map_err(|e| (format!("无法扫描 {root}"), vec![e.to_string()]))?;
+        if Path::new(root).exists() {
+            collect_rs(Path::new(root), &mut files)
+                .map_err(|e| fail(format!("无法扫描 {root}"), vec![e.to_string()]))?;
         }
     }
     files.sort();
     files.dedup();
-
     let mut hits = Vec::new();
-    let mut scanned = 0usize;
-
     for file in &files {
-        let path = rel(file);
-        let src = read(file)?;
-        scanned += 1;
-        scan_comment_source(&path, &src, &mut hits);
+        scan_comment_source(&rel(file), &read(file)?, &mut hits);
     }
-
     if hits.is_empty() {
         Ok(format!(
-            "{scanned} 个文件：注释无块注释/分隔线/补丁历史辩词，且无超长散文墙"
+            "{} 个文件：注释无块注释/分隔线/补丁历史辩词，且无超长散文墙",
+            files.len()
         ))
     } else {
-        Err(("以下注释违反注释结构与精简门禁：".to_string(), hits))
+        Err(fail("以下注释违反注释结构与精简门禁：", hits))
     }
 }
 
@@ -209,15 +210,15 @@ enum CommentKind {
     Inline,
 }
 
-fn classify_comment_line(trimmed: &str) -> Option<(CommentKind, &str)> {
+fn classify(trimmed: &str) -> Option<(CommentKind, &str)> {
     if let Some(rest) = trimmed.strip_prefix("//!") {
         Some((CommentKind::ModuleDoc, rest.trim()))
     } else if let Some(rest) = trimmed.strip_prefix("///") {
         Some((CommentKind::ItemDoc, rest.trim()))
-    } else if let Some(rest) = trimmed.strip_prefix("//") {
-        Some((CommentKind::Inline, rest.trim()))
     } else {
-        None
+        trimmed
+            .strip_prefix("//")
+            .map(|rest| (CommentKind::Inline, rest.trim()))
     }
 }
 
@@ -233,59 +234,53 @@ fn is_structured_doc_line(text: &str) -> bool {
             .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn flush_comment_block(
-    path: &str,
+struct Block<'a> {
     kind: CommentKind,
-    start_idx: usize,
-    first_line: &str,
-    raw_lines: usize,
-    prose_lines: usize,
-    hits: &mut Vec<String>,
-) {
-    match kind {
-        CommentKind::Inline if raw_lines > MAX_INLINE_COMMENT_LINES => {
+    start: usize,
+    first: &'a str,
+    raw: usize,
+    prose: usize,
+    fence: bool,
+}
+
+impl Block<'_> {
+    fn flush(self, path: &str, hits: &mut Vec<String>) {
+        let (limit, what) = match self.kind {
+            CommentKind::Inline => (
+                MAX_INLINE_COMMENT_LINES,
+                format!("连续 `//` 注释 {} 行", self.raw),
+            ),
+            CommentKind::ItemDoc => (
+                MAX_ITEM_DOC_PROSE_LINES,
+                format!("`///` 纯散文 {} 行", self.prose),
+            ),
+            CommentKind::ModuleDoc => (
+                MAX_MODULE_DOC_PROSE_LINES,
+                format!("`//!` 纯散文 {} 行", self.prose),
+            ),
+        };
+        let measured = match self.kind {
+            CommentKind::Inline => self.raw,
+            _ => self.prose,
+        };
+        if measured > limit {
             hits.push(locate(
                 path,
-                start_idx,
-                first_line,
-                &format!(
-                    "连续 `//` 注释 {raw_lines} 行 > {MAX_INLINE_COMMENT_LINES} 行（禁背景废话墙，改用代码自解释）"
-                ),
+                self.start,
+                self.first,
+                &format!("{what} > {limit} 行（注释只写当前物理模型与契约，改由代码结构自解释）"),
             ));
         }
-        CommentKind::ItemDoc if prose_lines > MAX_ITEM_DOC_PROSE_LINES => {
-            hits.push(locate(
-                path,
-                start_idx,
-                first_line,
-                &format!(
-                    "`///` 纯散文 {prose_lines} 行 > {MAX_ITEM_DOC_PROSE_LINES} 行（只写契约/公式/量纲）"
-                ),
-            ));
-        }
-        CommentKind::ModuleDoc if prose_lines > MAX_MODULE_DOC_PROSE_LINES => {
-            hits.push(locate(
-                path,
-                start_idx,
-                first_line,
-                &format!(
-                    "`//!` 纯散文 {prose_lines} 行 > {MAX_MODULE_DOC_PROSE_LINES} 行（只写模块边界与不变量）"
-                ),
-            ));
-        }
-        _ => {}
     }
 }
 
 fn scan_comment_source(path: &str, src: &str, hits: &mut Vec<String>) {
-    let mut active: Option<(CommentKind, usize, &str, usize, usize, bool)> = None;
-
+    let mut active: Option<Block<'_>> = None;
     for (idx, raw) in src.lines().enumerate() {
         let trimmed = raw.trim_start();
         if trimmed.starts_with("/*") {
             hits.push(locate(path, idx, raw, "块注释：只允许 // / /// / //!"));
         }
-
         if let Some(comment) = comment_text(raw) {
             let text = comment.trim();
             if text.starts_with("SAFETY") && !path.starts_with("software/bsp/src/") {
@@ -307,91 +302,65 @@ fn scan_comment_source(path: &str, src: &str, hits: &mut Vec<String>) {
                     "旧 crate 名 `user::`：已改名 contracts / algorithms",
                 ));
             }
-            for phrase in FORBIDDEN_COMMENT_PHRASES {
-                if text.contains(phrase) {
-                    hits.push(locate(
-                        path,
-                        idx,
-                        raw,
-                        &format!("禁止历史/补丁辩词注释 `{phrase}`（注释只写当前物理模型与契约）"),
-                    ));
-                    break;
-                }
+            if let Some(phrase) = FORBIDDEN_COMMENT_PHRASES.iter().find(|p| text.contains(*p)) {
+                hits.push(locate(
+                    path,
+                    idx,
+                    raw,
+                    &format!("禁止历史/补丁辩词注释 `{phrase}`（注释只写当前物理模型与契约）"),
+                ));
             }
         }
-
-        match classify_comment_line(trimmed) {
+        match classify(trimmed) {
             Some((kind, body)) => {
-                let is_fence = body.starts_with("```");
-                if let Some((cur_kind, start_idx, first_line, raw_lines, prose_lines, in_fence)) =
-                    active
-                {
-                    if cur_kind == kind {
-                        let next_fence = if is_fence { !in_fence } else { in_fence };
-                        let add_prose =
-                            usize::from(!in_fence && !is_fence && !is_structured_doc_line(body));
-                        active = Some((
-                            cur_kind,
-                            start_idx,
-                            first_line,
-                            raw_lines + 1,
-                            prose_lines + add_prose,
-                            next_fence,
-                        ));
-                        continue;
+                let fence = body.starts_with("```");
+                match active.take() {
+                    Some(mut block) if block.kind == kind => {
+                        block.raw += 1;
+                        block.prose +=
+                            usize::from(!block.fence && !fence && !is_structured_doc_line(body));
+                        block.fence ^= fence;
+                        active = Some(block);
                     }
-                    flush_comment_block(
-                        path,
-                        cur_kind,
-                        start_idx,
-                        first_line,
-                        raw_lines,
-                        prose_lines,
-                        hits,
-                    );
+                    Some(block) => {
+                        block.flush(path, hits);
+                        active = Some(Block {
+                            kind,
+                            start: idx,
+                            first: raw,
+                            raw: 1,
+                            prose: usize::from(!fence && !is_structured_doc_line(body)),
+                            fence,
+                        });
+                    }
+                    None => {
+                        active = Some(Block {
+                            kind,
+                            start: idx,
+                            first: raw,
+                            raw: 1,
+                            prose: usize::from(!fence && !is_structured_doc_line(body)),
+                            fence,
+                        });
+                    }
                 }
-                let add_prose = usize::from(!is_fence && !is_structured_doc_line(body));
-                active = Some((kind, idx, raw, 1, add_prose, is_fence));
             }
             None => {
-                if let Some((cur_kind, start_idx, first_line, raw_lines, prose_lines, _)) =
-                    active.take()
-                {
-                    flush_comment_block(
-                        path,
-                        cur_kind,
-                        start_idx,
-                        first_line,
-                        raw_lines,
-                        prose_lines,
-                        hits,
-                    );
+                if let Some(block) = active.take() {
+                    block.flush(path, hits);
                 }
             }
         }
     }
-
-    if let Some((cur_kind, start_idx, first_line, raw_lines, prose_lines, _)) = active {
-        flush_comment_block(
-            path,
-            cur_kind,
-            start_idx,
-            first_line,
-            raw_lines,
-            prose_lines,
-            hits,
-        );
+    if let Some(block) = active {
+        block.flush(path, hits);
     }
 }
 
-/// H4 —— 每个模块文件都必须出现在 docs/software-architecture.md 对应 crate 的文件树里。
-///
-/// 不做"自动生成 FEATURE_MAP"：那会造出第二份架构真源（PRE-10）。这里只查
-/// "新文件是否写进了唯一真源"，文档腐烂在新增文件那一刻就报错。
+/// H4: every module file appears in its crate's file tree in the single architecture doc.
 fn check_module_docs() -> CheckResult {
     let doc = read(Path::new(ARCH_DOC))?;
     let files = rust_files()?;
-
     let mut dirs: Vec<String> = files
         .iter()
         .filter_map(|file| {
@@ -422,11 +391,10 @@ fn check_module_docs() -> CheckResult {
             None => hits.push(format!("{path}：{ARCH_DOC} 没有 `{dir}/` 文件树块")),
         }
     }
-
     if hits.is_empty() {
         Ok(format!("{scanned} 个模块文件都能在 {ARCH_DOC} 找到"))
     } else {
-        Err(("以下模块没有写进文件架构：".to_string(), hits))
+        Err(fail("以下模块没有写进文件架构：", hits))
     }
 }
 
@@ -438,18 +406,14 @@ struct ModuleRow {
     contract: String,
 }
 
-/// H6 —— 模块注册表：每个源码文件恰好归一个模块，模块 ID 唯一且四轴合法。
-///
-/// 模块名不是文件名，而是 `<layer>.<domain>.<role>[.<qualifier>]`；path 只是存储位置。
-/// 这条检查把"名字没有第二种选择"变成机器判据：重复 ID、非法角色、两个模块抢同一文件
-/// 都直接 FAIL。
+/// H6: each source file belongs to exactly one module; IDs unique and four-axis legal.
 fn check_module_registry() -> CheckResult {
     let doc = read(Path::new(ARCH_DOC))?;
     let rows = parse_module_registry(&doc)?;
     let files = rust_files()?;
-
     let mut hits = Vec::new();
     let mut ids = BTreeSet::new();
+
     for row in &rows {
         if !valid_module_id(&row.id) {
             hits.push(format!(
@@ -507,9 +471,7 @@ fn check_module_registry() -> CheckResult {
         }
         scanned += 1;
         let mut matches = rows.iter().filter(|row| path_covered(&path, &row.path));
-        let first = matches.next();
-        let second = matches.next();
-        match (first, second) {
+        match (matches.next(), matches.next()) {
             (Some(_), None) => {}
             (None, _) => hits.push(format!(
                 "{path}：没有模块注册项（{ARCH_DOC} 的 module-registry 表）"
@@ -528,63 +490,58 @@ fn check_module_registry() -> CheckResult {
             rows.len()
         ))
     } else {
-        Err(("模块注册表不成立：".to_string(), hits))
+        Err(fail("模块注册表不成立：", hits))
     }
 }
 
 fn parse_module_registry(doc: &str) -> Result<Vec<ModuleRow>, (String, Vec<String>)> {
-    let Some(start) = doc.find(REGISTRY_START) else {
-        return Err((
+    let start = doc.find(REGISTRY_START).ok_or_else(|| {
+        fail(
             format!("{ARCH_DOC} 缺 {REGISTRY_START}"),
             vec!["模块注册表必须带 start/end 标记".to_string()],
-        ));
-    };
+        )
+    })?;
     let rest = &doc[start + REGISTRY_START.len()..];
-    let Some(end) = rest.find(REGISTRY_END) else {
-        return Err((
+    let end = rest.find(REGISTRY_END).ok_or_else(|| {
+        fail(
             format!("{ARCH_DOC} 缺 {REGISTRY_END}"),
             vec!["模块注册表必须带 start/end 标记".to_string()],
-        ));
-    };
+        )
+    })?;
 
     let mut rows = Vec::new();
     let mut hits = Vec::new();
     for (idx, raw) in rest[..end].lines().enumerate() {
         let line = raw.trim();
-        if !line.starts_with('|')
-            || line.starts_with("|---")
-            || line.contains("module id")
-            || line.is_empty()
-        {
+        if !line.starts_with('|') || line.starts_with("|---") || line.contains("module id") {
             continue;
         }
-        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(strip_ticks).collect();
         if cells.len() != 5 {
             hits.push(format!("注册表第 {} 行：需要 5 列", idx + 1));
             continue;
         }
         rows.push(ModuleRow {
-            id: strip_ticks(cells[0]).to_string(),
-            path: strip_ticks(cells[1]).to_string(),
-            owner: strip_ticks(cells[2]).to_string(),
-            state: strip_ticks(cells[3]).to_string(),
-            contract: strip_ticks(cells[4]).to_string(),
+            id: cells[0].to_string(),
+            path: cells[1].to_string(),
+            owner: cells[2].to_string(),
+            state: cells[3].to_string(),
+            contract: cells[4].to_string(),
         });
     }
-
     if !hits.is_empty() {
-        return Err(("模块注册表格式错误：".to_string(), hits));
+        return Err(fail("模块注册表格式错误：", hits));
     }
     if rows.is_empty() {
-        return Err((
-            "模块注册表为空".to_string(),
+        return Err(fail(
+            "模块注册表为空",
             vec!["在 start/end 之间至少登记一个模块".to_string()],
         ));
     }
     Ok(rows)
 }
 
-/// 注册表 path（文件或目录）里是否有真正的 `todo!()`：文档注释里提到它不算。
+/// True when the registry path (file or directory) holds a real `todo!()` (not a doc mention).
 fn todo_state(path: &str) -> std::io::Result<bool> {
     let root = Path::new(path);
     let mut files = Vec::new();
@@ -594,12 +551,10 @@ fn todo_state(path: &str) -> std::io::Result<bool> {
         files.push(root.to_path_buf());
     }
     for file in files {
-        let src = std::fs::read_to_string(&file)?;
-        let hit = src
-            .lines()
-            .any(|line| crate::fs::code_only(line).contains("todo!("));
-        if hit {
-            return Ok(true);
+        for line in std::fs::read_to_string(&file)?.lines() {
+            if crate::fs::code_only(line).contains("todo!(") {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -620,10 +575,10 @@ fn valid_owner(owner: &str) -> bool {
 
 fn valid_module_id(id: &str) -> bool {
     let parts: Vec<&str> = id.split('.').collect();
-    if parts.len() != 3 {
-        return false;
-    }
-    LAYERS.contains(&parts[0]) && DOMAINS.contains(&parts[1]) && valid_role_qualifier(parts[2])
+    parts.len() == 3
+        && LAYERS.contains(&parts[0])
+        && DOMAINS.contains(&parts[1])
+        && valid_role_qualifier(parts[2])
 }
 
 fn valid_role_qualifier(part: &str) -> bool {
@@ -632,17 +587,15 @@ fn valid_role_qualifier(part: &str) -> bool {
             || part
                 .strip_prefix(role)
                 .and_then(|rest| rest.strip_prefix('_'))
-                .is_some_and(valid_qualifier)
+                .is_some_and(|q| {
+                    !q.is_empty()
+                        && q.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                })
     })
 }
 
-fn valid_qualifier(q: &str) -> bool {
-    !q.is_empty()
-        && q.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-/// path 是存储位置：`foo` 覆盖 `foo.rs` 与 `foo/**`，也覆盖精确的 `foo` 文件。
+/// A registry path covers `foo.rs` and `foo/**`.
 fn path_covered(file: &str, prefix: &str) -> bool {
     match file.strip_prefix(prefix) {
         Some("") | Some(".rs") => true,
@@ -651,15 +604,6 @@ fn path_covered(file: &str, prefix: &str) -> bool {
     }
 }
 
-/// `src/bin/` 下不参与 `<crate>/src/<domain>/<role>` 投影的文件：bin 入口与 bin 内子模块
-/// 的路径形状由 cargo 决定，不是模块 ID 的机械投影。逐条列出，新增必须显式加行并登记
-/// 模块 ID；不许再按前缀整片豁免。
-const BIN_FILES: [&str; 2] = [
-    "software/firmware/src/bin/main.rs",
-    "software/firmware/src/bin/trace/mod.rs",
-];
-
-/// crate 根、模块树 `mod.rs` 与 `BIN_FILES` 是公共头，不是模块目录。
 fn is_module_tree_file(path: &str) -> bool {
     if path.contains("/src/bin/") {
         return BIN_FILES.contains(&path);
@@ -686,12 +630,14 @@ fn path_matches_id(path: &str, id: &str) -> bool {
 
 fn layer_matches(path: &str, layer: &str) -> bool {
     match layer {
-        "lib" => {
-            path.starts_with("software/contracts/src/")
-                || path.starts_with("software/foc-fast-core/src/")
-                || path.starts_with("software/algorithms/src/")
-                || path.starts_with("software/motor-safety/src/")
-        }
+        "lib" => [
+            "software/contracts/src/",
+            "software/foc-fast-core/src/",
+            "software/algorithms/src/",
+            "software/motor-safety/src/",
+        ]
+        .iter()
+        .any(|p| path.starts_with(p)),
         "bsp" => path.starts_with("software/bsp/src/"),
         "app" => path.starts_with("software/firmware/src/"),
         "dev" => true,
@@ -699,15 +645,13 @@ fn layer_matches(path: &str, layer: &str) -> bool {
     }
 }
 
-/// 按 crate 目录头把文档切成块：以 `<dir>/` 起首的行开新块，直到下一个这样的行。
+/// Split the doc into crate blocks: a line starting with `<dir>/` opens a block.
 fn crate_sections(doc: &str, dirs: &[String]) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
     for line in doc.lines() {
         if let Some(dir) = dirs.iter().find(|dir| line.starts_with(&format!("{dir}/"))) {
             sections.push((dir.clone(), String::new()));
-            continue;
-        }
-        if let Some((_, body)) = sections.last_mut() {
+        } else if let Some((_, body)) = sections.last_mut() {
             body.push_str(line);
             body.push('\n');
         }
@@ -715,7 +659,7 @@ fn crate_sections(doc: &str, dirs: &[String]) -> Vec<(String, String)> {
     sections
 }
 
-/// `TODO(owner, trigger):` 的形态判据：两个非空字段，`(` 前紧贴标记，`:` 紧贴 `)`。
+/// `TODO(owner, trigger):` shape.
 fn owned_form(rest: &str) -> bool {
     let Some(rest) = rest.strip_prefix('(') else {
         return false;
@@ -729,14 +673,11 @@ fn owned_form(rest: &str) -> bool {
     let mut parts = rest[..end].split(',');
     let owner = parts.next().unwrap_or("").trim();
     let trigger = parts.next().unwrap_or("").trim();
-    let extra = parts.next().is_some();
-    !owner.is_empty() && !trigger.is_empty() && !extra
+    !owner.is_empty() && !trigger.is_empty() && parts.next().is_none()
 }
 
-/// 行内注释文本：`//` 之后到行尾；没有注释返回 `None`。
 fn comment_text(line: &str) -> Option<&str> {
-    let idx = line.find("//")?;
-    Some(&line[idx + 2..])
+    line.find("//").map(|idx| &line[idx + 2..])
 }
 
 fn is_separator(text: &str) -> bool {
@@ -746,65 +687,20 @@ fn is_separator(text: &str) -> bool {
             .all(|c| matches!(c, '-' | '=' | '*' | '#' | '+' | '~'))
 }
 
-fn rust_files() -> Result<Vec<PathBuf>, (String, Vec<String>)> {
-    let mut files = Vec::new();
-    for root in crate::fs::FIRMWARE_SRC_ROOTS {
-        collect_rs(Path::new(root), &mut files)
-            .map_err(|e| (format!("无法扫描 {root}"), vec![e.to_string()]))?;
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn read(file: &Path) -> Result<String, (String, Vec<String>)> {
-    std::fs::read_to_string(file)
-        .map_err(|e| (format!("无法读取 {}", rel(file)), vec![e.to_string()]))
-}
-
-fn locate(path: &str, idx: usize, line: &str, why: &str) -> String {
-    format!("{path}:{}: {why}\n            {}", idx + 1, line.trim())
-}
-
-const IGNORED_DOC_DIRS: [&str; 10] = [
-    ".git",
-    ".idea",
-    ".vscode",
-    ".embeddedskills",
-    "docs/archive",
-    "docs/paper",
-    "docs/ref",
-    "docs/DS_stm32g474rb",
-    "hardware",
-    "target",
-];
-const GITIGNORED_DOC_TARGETS: [&str; 2] = ["docs/ref", "docs/DS_stm32g474rb"];
-const REQUIRED_AGENTS_REFS: [&str; 5] = [
-    "docs/FOC_CONTRACT.md",
-    "docs/INDEX.md",
-    ".scratch/handoff.md",
-    ".agents/skills/mit-motor-governance/SKILL.md",
-    "governance/policy.json",
-];
-
-/// H7 —— 活跃控制文档无本机盘符路径、无断链、AGENTS 门禁表与 xtask 一致、四 workspace lock 齐全。
+/// H7: active control docs have no drive-letter paths or broken links; AGENTS gate table and
+/// the four `Cargo.lock` files stay in sync.
 fn check_control_docs() -> CheckResult {
     let mut docs = Vec::new();
-    collect_active_md(Path::new("."), &mut docs).map_err(|e| {
-        (
-            "无法扫描活跃 Markdown 文档".to_string(),
-            vec![e.to_string()],
-        )
-    })?;
+    collect_active_md(Path::new("."), &mut docs)
+        .map_err(|e| fail("无法扫描活跃 Markdown 文档", vec![e.to_string()]))?;
     docs.sort();
 
     let mut hits = Vec::new();
     let mut link_count = 0usize;
-
     for file in &docs {
         let path = clean_rel(file);
         let src = read(file)?;
         let parent = Path::new(&path).parent().map(clean_rel).unwrap_or_default();
-
         let mut in_fence = false;
         for (idx, raw) in src.lines().enumerate() {
             let trimmed = raw.trim_start();
@@ -836,7 +732,6 @@ fn check_control_docs() -> CheckResult {
             hits.push(format!("AGENTS.md 缺少必读真源/技能指针 `{req}`"));
         }
     }
-
     let doc_cmds = parse_agents_gate_commands(&agents);
     let expected: BTreeSet<&str> = crate::GATE_COMMANDS.iter().copied().collect();
     let actual: BTreeSet<&str> = doc_cmds.iter().map(String::as_str).collect();
@@ -853,8 +748,7 @@ fn check_control_docs() -> CheckResult {
 
     for ws in crate::WORKSPACES {
         let dir = ws.dir;
-        let lock = Path::new(dir).join("Cargo.lock");
-        if !lock.is_file() {
+        if !Path::new(dir).join("Cargo.lock").is_file() {
             hits.push(format!(
                 "workspace `{dir}` 缺少 Cargo.lock（`--locked` 无法可复现构建）"
             ));
@@ -879,7 +773,7 @@ fn check_control_docs() -> CheckResult {
             docs.len()
         ))
     } else {
-        Err(("控制文档或可复现性契约漂移：".to_string(), hits))
+        Err(fail("控制文档或可复现性契约漂移：", hits))
     }
 }
 
@@ -912,34 +806,26 @@ fn clean_rel(path: &Path) -> String {
     raw.strip_prefix("./").unwrap_or(&raw).to_string()
 }
 
-/// 识别 `C:\...`、`D:/...` 等盘符路径；排除 `https://` 等 URI scheme（冒号前有多个字母）。
+/// Detect `C:\...` / `D:/...`; URI schemes (multiple letters before `:`) are allowed.
 fn has_drive_path(line: &str) -> bool {
     let bytes = line.as_bytes();
-    for i in 0..bytes.len().saturating_sub(2) {
-        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if !prev_is_ident
+    (0..bytes.len().saturating_sub(2)).any(|i| {
+        let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        !prev_ident
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
             && matches!(bytes[i + 2], b'/' | b'\\')
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
-/// 提取一行内（排除反引号代码片段）全部 Markdown 行内链接 `[label](target)` 的 `target`。
 fn extract_md_links(line: &str) -> Vec<String> {
     let stripped = strip_inline_code(line);
     let mut links = Vec::new();
     let mut rest = stripped.as_str();
     while let Some(idx) = rest.find("](") {
         let after = &rest[idx + 2..];
-        let Some(end) = after.find(')') else {
-            break;
-        };
-        let inner = after[..end].trim();
-        let token = inner.split_whitespace().next().unwrap_or("");
+        let Some(end) = after.find(')') else { break };
+        let token = after[..end].split_whitespace().next().unwrap_or("");
         let token = token.trim_start_matches('<').trim_end_matches('>');
         if !token.is_empty() {
             links.push(token.to_string());
@@ -1014,9 +900,7 @@ fn check_md_target(
             raw,
             &format!("链接 `{target}` 指向被 gitignore 的目录 `{resolved}`"),
         ));
-        return;
-    }
-    if !Path::new(&resolved).exists() {
+    } else if !Path::new(&resolved).exists() {
         hits.push(locate(
             doc_path,
             idx,
@@ -1041,12 +925,8 @@ fn normalize_rel_path(path: &str) -> Option<String> {
     Some(stack.join("/"))
 }
 
-/// 解析 `AGENTS.md` §2 代码块里的 `cargo xtask <subcmd>` 子命令名。
 fn parse_agents_gate_commands(agents_md: &str) -> Vec<String> {
-    let mut in_sec2 = false;
-    let mut in_fence = false;
-    let mut cmds = Vec::new();
-
+    let (mut in_sec2, mut in_fence, mut cmds) = (false, false, Vec::new());
     for line in agents_md.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("## 2.") {
@@ -1064,13 +944,12 @@ fn parse_agents_gate_commands(agents_md: &str) -> Vec<String> {
                 break;
             }
             in_fence = true;
-            continue;
-        }
-        if in_fence {
-            if let Some(rest) = trimmed.strip_prefix("cargo xtask ") {
-                if let Some(sub) = rest.split_whitespace().next() {
-                    cmds.push(sub.to_string());
-                }
+        } else if in_fence {
+            if let Some(sub) = trimmed
+                .strip_prefix("cargo xtask ")
+                .and_then(|rest| rest.split_whitespace().next())
+            {
+                cmds.push(sub.to_string());
             }
         }
     }
@@ -1079,27 +958,29 @@ fn parse_agents_gate_commands(agents_md: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    //! H6/H7 的判据必须有反例：注册表与控制文档是唯一真源，解析器放宽一格，文档就能悄悄漂移。
-
     use super::{
         extract_md_links, has_drive_path, normalize_rel_path, parse_agents_gate_commands,
         parse_module_registry, scan_comment_source, todo_state, REGISTRY_END, REGISTRY_START,
     };
 
     fn doc(rows: &str) -> String {
-        format!(
-            "{REGISTRY_START}\n| module id | path | owner | state | contract |\n|---|---|---|---|---|\n{rows}\n{REGISTRY_END}\n"
-        )
+        format!("{REGISTRY_START}\n| module id | path | owner | state | contract |\n|---|---|---|---|---|\n{rows}\n{REGISTRY_END}\n")
+    }
+
+    fn hits(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        scan_comment_source("software/algorithms/src/demo.rs", src, &mut out);
+        out
     }
 
     #[test]
     fn registry_rows_need_five_columns() {
         let ok = doc("| `lib.motor.chain_pid` | `software/algorithms/src/motor/chain_pid.rs` | `current @8` | impl | PI |");
         let rows = parse_module_registry(&ok).expect("5 columns must parse");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].state, "impl");
-        assert_eq!(rows[0].owner, "current @8");
-
+        assert_eq!(
+            (rows.len(), rows[0].state.as_str(), rows[0].owner.as_str()),
+            (1, "impl", "current @8")
+        );
         let bad = doc("| `lib.motor.chain_pid` | `software/algorithms/src/motor/chain_pid.rs` | `current @8` | PI |");
         assert!(parse_module_registry(&bad).is_err());
     }
@@ -1109,20 +990,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mit-motor-hygiene-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-
-        let mention = dir.join("mention.rs");
-        std::fs::write(&mention, "//! still todo!() here\npub fn f() {}\n").expect("write");
-        assert!(!todo_state(mention.to_str().expect("utf-8 path")).expect("scan"));
-
-        // 行尾注释里的 `todo!()` 同样不算桩。
-        let trailing = dir.join("trailing.rs");
-        std::fs::write(&trailing, "pub fn f() {} // 曾用 todo!() 占位\n").expect("write");
-        assert!(!todo_state(trailing.to_str().expect("utf-8 path")).expect("scan"));
-
-        let stub = dir.join("stub.rs");
-        std::fs::write(&stub, "pub fn f() {\n    todo!()\n}\n").expect("write");
-        assert!(todo_state(stub.to_str().expect("utf-8 path")).expect("scan"));
-
+        for (name, src, want) in [
+            (
+                "mention.rs",
+                "//! still todo!() here\npub fn f() {}\n",
+                false,
+            ),
+            ("trailing.rs", "pub fn f() {} // 曾用 todo!() 占位\n", false),
+            ("stub.rs", "pub fn f() {\n    todo!()\n}\n", true),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, src).expect("write");
+            assert_eq!(
+                todo_state(path.to_str().expect("utf-8 path")).expect("scan"),
+                want,
+                "{name}"
+            );
+        }
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -1133,15 +1017,16 @@ mod tests {
         ));
         assert!(has_drive_path("上位法：`C:/Users/33696/.agents/AGENTS.md`"));
         assert!(has_drive_path("[x](file:///d:/foo/bar.md)"));
-
         assert!(!has_drive_path("见 <https://doc.rust-lang.org/rustdoc/>"));
         assert!(!has_drive_path("上位法：`~/.agents/AGENTS.md`"));
     }
 
     #[test]
     fn md_link_extractor_skips_inline_code_and_normalizes_paths() {
-        let line = "读 `[fake](nope.md)` 与 [`INDEX`](../docs/INDEX.md#s1)";
-        assert_eq!(extract_md_links(line), vec!["../docs/INDEX.md#s1"]);
+        assert_eq!(
+            extract_md_links("读 `[fake](nope.md)` 与 [`INDEX`](../docs/INDEX.md#s1)"),
+            vec!["../docs/INDEX.md#s1"]
+        );
         assert_eq!(
             normalize_rel_path("docs/../.scratch/handoff.md"),
             Some(".scratch/handoff.md".to_string())
@@ -1168,23 +1053,14 @@ cargo xtask hygiene     # H2-H7
 
     #[test]
     fn comment_gate_blocks_patch_history_and_prose_walls() {
-        let mut hits = Vec::new();
-        let bad_history =
-            "// 旧实现这里会把速度拉死\n/// 本次修复 P0-1 的方向问题\n// 需要注意的是，也就是说这里有背景知识\nfn f() {}\n";
-        scan_comment_source("software/algorithms/src/demo.rs", bad_history, &mut hits);
-        assert_eq!(hits.len(), 3, "expected 3 history/fluff hits, got {hits:?}");
-
-        hits.clear();
-        let bad_inline = "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\nfn g() {}\n";
-        scan_comment_source("software/algorithms/src/demo.rs", bad_inline, &mut hits);
-        assert_eq!(hits.len(), 1, "expected 1 inline wall hit, got {hits:?}");
-
-        hits.clear();
+        let bad_history = "// 旧实现这里会把速度拉死\n/// 本次修复 P0-1 的方向问题\n// 需要注意的是，也就是说这里有背景知识\nfn f() {}\n";
+        assert_eq!(hits(bad_history).len(), 3);
+        assert_eq!(
+            hits("// 1\n// 2\n// 3\n// 4\n// 5\n// 6\nfn g() {}\n").len(),
+            1
+        );
         let bad_doc = "/// 1\n/// 2\n/// 3\n/// 4\n/// 5\n/// 6\n/// 7\n/// 8\n/// 9\n/// 10\n/// 11\npub fn h() {}\n";
-        scan_comment_source("software/algorithms/src/demo.rs", bad_doc, &mut hits);
-        assert_eq!(hits.len(), 1, "expected 1 doc prose hit, got {hits:?}");
-
-        hits.clear();
+        assert_eq!(hits(bad_doc).len(), 1);
         let ok_doc = "\
 /// 状态迁移纯函数（避免下游看到陈旧值）。
 ///
@@ -1204,7 +1080,6 @@ pub fn ok() {
     // 单行物理公式：r = cᵀd。
 }
 ";
-        scan_comment_source("software/algorithms/src/demo.rs", ok_doc, &mut hits);
-        assert!(hits.is_empty(), "valid doc should pass, got {hits:?}");
+        assert!(hits(ok_doc).is_empty());
     }
 }

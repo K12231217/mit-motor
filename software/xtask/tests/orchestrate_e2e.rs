@@ -1,8 +1,7 @@
 //! End-to-end falsification for `cargo xtask orchestrate` and the on-disk role fallback.
 //!
-//! Every test builds a throwaway git repository, copies the real governance policy, and
-//! drives the real `xtask` binary with `--mock-runner tests/mock_runner.py`. No network,
-//! no tokens, no hardware.
+//! Every test builds a throwaway git repository, copies the real governance policy, and drives
+//! the real `xtask` binary with `--mock-runner tests/mock_runner.py`: no network, no tokens.
 
 use std::fs;
 use std::io::Write;
@@ -30,26 +29,26 @@ impl ToyRepo {
             fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir");
             fs::copy(root.join(rel), &dest).expect("copy governance file");
         }
-        write(
-            &dir,
-            "docs/FOC_CONTRACT.md",
-            "# FOC contract\n\n20 kHz physical spine.\n",
-        );
-        write(
-            &dir,
-            "software/contracts/src/lib.rs",
-            "pub const CONTRACT_REV: u32 = 0;\n",
-        );
-        write(
-            &dir,
-            "software/algorithms/src/lib.rs",
-            "pub const ALGORITHMS_REV: u32 = 0;\n",
-        );
-        write(
-            &dir,
-            "software/foc-fast-core/src/motor/allowed.rs",
-            "pub const ALLOWED_REV: u32 = 0;\n",
-        );
+        for (rel, body) in [
+            (
+                "docs/FOC_CONTRACT.md",
+                "# FOC contract\n\n20 kHz physical spine.\n",
+            ),
+            (
+                "software/contracts/src/lib.rs",
+                "pub const CONTRACT_REV: u32 = 0;\n",
+            ),
+            (
+                "software/algorithms/src/lib.rs",
+                "pub const ALGORITHMS_REV: u32 = 0;\n",
+            ),
+            (
+                "software/foc-fast-core/src/motor/allowed.rs",
+                "pub const ALLOWED_REV: u32 = 0;\n",
+            ),
+        ] {
+            write(&dir, rel, body);
+        }
         git(&dir, &["init", "-q"]);
         git(&dir, &["config", "user.name", "Orchestrate Test"]);
         git(
@@ -77,6 +76,22 @@ impl ToyRepo {
         cmd.output().expect("spawn xtask")
     }
 
+    fn run_code(&self, args: &[&str], envs: &[(&str, &str)]) -> i32 {
+        let out = self.run(args, envs);
+        out.status.code().expect("process exit code")
+    }
+
+    fn ok(&self, args: &[&str], envs: &[(&str, &str)]) {
+        let out = self.run(args, envs);
+        assert!(
+            out.status.success(),
+            "expected success, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     fn git(&self, args: &[&str]) -> Output {
         Command::new("git")
             .current_dir(&self.dir)
@@ -100,6 +115,18 @@ impl ToyRepo {
             .join(".scratch")
             .join("orchestrate")
             .join(&self.run_id)
+    }
+
+    fn branch(&self, pattern: &str) -> String {
+        self.git_ok(&[
+            "branch",
+            "--list",
+            &format!("orchestrate/{}/{}", self.run_id, pattern),
+        ])
+    }
+
+    fn worktrees(&self) -> String {
+        self.git_ok(&["worktree", "list"])
     }
 
     fn role_file(&self, role: &str, allow: &[&str]) {
@@ -148,10 +175,9 @@ fn write(dir: &Path, rel: &str, text: &str) {
 }
 
 fn append(dir: &Path, rel: &str, text: &str) {
-    let path = dir.join(rel);
     fs::OpenOptions::new()
         .append(true)
-        .open(path)
+        .open(dir.join(rel))
         .expect("open append")
         .write_all(text.as_bytes())
         .expect("append");
@@ -170,166 +196,18 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn code(out: &Output) -> i32 {
-    out.status.code().expect("process exit code")
-}
-
-fn assert_success(out: &Output) {
-    assert!(
-        out.status.success(),
-        "expected success, got {:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn assert_code(out: &Output, expected: i32) {
-    assert_eq!(
-        code(out),
-        expected,
-        "stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn python() -> String {
-    if Command::new("python")
+    let ok = Command::new("python")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok()
-    {
+        .is_ok();
+    if ok {
         "python".to_string()
     } else {
         "python3".to_string()
     }
-}
-
-#[test]
-fn xtask_scope_falls_back_to_sandbox_role_json_when_env_is_unset() {
-    let repo = ToyRepo::new("role-fallback");
-    repo.role_file(
-        "sandbox-prod",
-        &["software/foc-fast-core/src/motor/allowed.rs"],
-    );
-    append(
-        &repo.dir,
-        "software/foc-fast-core/src/motor/allowed.rs",
-        "// edit in allowlist\n",
-    );
-
-    let out = repo.run(&["scope-check", "--mode", "prod", "--base", "HEAD"], &[]);
-    assert_success(&out);
-
-    write(
-        &repo.dir,
-        "software/foc-fast-core/src/motor/outside.rs",
-        "pub const OUTSIDE: u32 = 1;\n",
-    );
-    let out = repo.run(&["scope-check", "--mode", "prod", "--base", "HEAD"], &[]);
-    assert_code(&out, 42);
-
-    git(&repo.dir, &["reset", "--hard", "-q", "HEAD"]);
-    let _ = fs::remove_file(repo.dir.join("software/foc-fast-core/src/motor/outside.rs"));
-
-    repo.role_file("adjudicator", &[]);
-    append(
-        &repo.dir,
-        "software/contracts/src/lib.rs",
-        "// adjudicator contract edit\n",
-    );
-    let out = repo.run(
-        &["scope-check", "--mode", "adjudicator", "--base", "HEAD"],
-        &[],
-    );
-    assert_success(&out);
-
-    append(
-        &repo.dir,
-        "software/foc-fast-core/src/motor/allowed.rs",
-        "// adjudicator business patch\n",
-    );
-    let out = repo.run(
-        &["scope-check", "--mode", "adjudicator", "--base", "HEAD"],
-        &[],
-    );
-    assert_code(&out, 42);
-}
-
-#[test]
-fn guardrails_hook_falls_back_to_sandbox_role_json_and_env_still_wins() {
-    let repo = ToyRepo::new("hook-role-fallback");
-    let hook_src = repo_root()
-        .join(".agents")
-        .join("hooks")
-        .join("guardrails_hook.py");
-    let hook_dst = repo.dir.join(".agents/hooks/guardrails_hook.py");
-    fs::create_dir_all(hook_dst.parent().expect("parent")).expect("mkdir");
-    fs::copy(hook_src, &hook_dst).expect("copy hook");
-
-    repo.role_file(
-        "sandbox-prod",
-        &["software/foc-fast-core/src/motor/allowed.rs"],
-    );
-    let allowed = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/allowed.rs"}}}"#;
-    assert!(run_hook(&repo, &hook_dst, allowed, &[]).contains("\"allow\""));
-
-    let outside = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/outside.rs"}}}"#;
-    assert!(run_hook(&repo, &hook_dst, outside, &[]).contains("\"deny\""));
-
-    repo.role_file("adjudicator", &[]);
-    let business = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/allowed.rs"}}}"#;
-    assert!(run_hook(&repo, &hook_dst, business, &[]).contains("\"deny\""));
-    let oracle = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/chain/tests.rs"}}}"#;
-    assert!(run_hook(&repo, &hook_dst, oracle, &[]).contains("\"allow\""));
-
-    // Environment wins over the file: explore allows contracts, prod denies them.
-    repo.role_file("sandbox-explore", &[]);
-    let contract = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/contracts/src/lib.rs"}}}"#;
-    assert!(run_hook(&repo, &hook_dst, contract, &[]).contains("\"allow\""));
-    assert!(run_hook(
-        &repo,
-        &hook_dst,
-        contract,
-        &[("MIT_MOTOR_ROLE", "sandbox-prod")]
-    )
-    .contains("\"deny\""));
-
-    // Read-only probe: only `.scratch/impact-probe.*` is writable.
-    repo.role_file("sandbox-probe", &[]);
-    let probe = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/impact-probe.json"}}}"#;
-    assert!(run_hook(&repo, &hook_dst, probe, &[]).contains("\"allow\""));
-    let tracked = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/allowed.rs"}}}"#;
-    assert!(run_hook(&repo, &hook_dst, tracked, &[]).contains("\"deny\""));
-
-    // Unknown sandbox roles fail closed, never falling through to human permissions.
-    assert!(run_hook(
-        &repo,
-        &hook_dst,
-        tracked,
-        &[("MIT_MOTOR_ROLE", "sandbox-rogue")]
-    )
-    .contains("\"deny\""));
-
-    // Agent roles can never rewrite the bench receipts.
-    let receipt = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"governance/bench-receipt.json"}}}"#;
-    for role in ["sandbox-prod", "sandbox-probe", "adjudicator"] {
-        assert!(
-            run_hook(&repo, &hook_dst, receipt, &[("MIT_MOTOR_ROLE", role)]).contains("\"deny\""),
-            "role={role} must deny governance/bench-receipt.json"
-        );
-    }
-    let hil_receipt = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/hil/bench-receipt.json"}}}"#;
-    assert!(run_hook(
-        &repo,
-        &hook_dst,
-        hil_receipt,
-        &[("MIT_MOTOR_ROLE", "adjudicator")]
-    )
-    .contains("\"deny\""));
 }
 
 fn run_hook(repo: &ToyRepo, hook: &Path, payload: &str, envs: &[(&str, &str)]) -> String {
@@ -355,10 +233,124 @@ fn run_hook(repo: &ToyRepo, hook: &Path, payload: &str, envs: &[(&str, &str)]) -
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn edit(path: &str) -> String {
+    format!(
+        r#"{{"hookEventName":"PreToolUse","toolCall":{{"name":"edit_file","args":{{"Path":"{path}"}}}}}}"#
+    )
+}
+
+#[test]
+fn xtask_scope_falls_back_to_sandbox_role_json_when_env_is_unset() {
+    let repo = ToyRepo::new("role-fallback");
+    let allowed = "software/foc-fast-core/src/motor/allowed.rs";
+    repo.role_file("sandbox-prod", &[allowed]);
+    append(&repo.dir, allowed, "// edit in allowlist\n");
+    repo.ok(&["scope-check", "--mode", "prod", "--base", "HEAD"], &[]);
+
+    write(
+        &repo.dir,
+        "software/foc-fast-core/src/motor/outside.rs",
+        "pub const OUTSIDE: u32 = 1;\n",
+    );
+    assert_eq!(
+        repo.run_code(&["scope-check", "--mode", "prod", "--base", "HEAD"], &[]),
+        42
+    );
+
+    git(&repo.dir, &["reset", "--hard", "-q", "HEAD"]);
+    let _ = fs::remove_file(repo.dir.join("software/foc-fast-core/src/motor/outside.rs"));
+    repo.role_file("adjudicator", &[]);
+    append(
+        &repo.dir,
+        "software/contracts/src/lib.rs",
+        "// adjudicator contract edit\n",
+    );
+    repo.ok(
+        &["scope-check", "--mode", "adjudicator", "--base", "HEAD"],
+        &[],
+    );
+    append(&repo.dir, allowed, "// adjudicator business patch\n");
+    assert_eq!(
+        repo.run_code(
+            &["scope-check", "--mode", "adjudicator", "--base", "HEAD"],
+            &[]
+        ),
+        42
+    );
+}
+
+#[test]
+fn guardrails_hook_falls_back_to_sandbox_role_json_and_env_still_wins() {
+    let repo = ToyRepo::new("hook-role-fallback");
+    let hook_src = repo_root().join(".agents/hooks/guardrails_hook.py");
+    let hook = repo.dir.join(".agents/hooks/guardrails_hook.py");
+    fs::create_dir_all(hook.parent().expect("parent")).expect("mkdir");
+    fs::copy(hook_src, &hook).expect("copy hook");
+    let allowed = edit("software/foc-fast-core/src/motor/allowed.rs");
+    let outside = edit("software/foc-fast-core/src/motor/outside.rs");
+
+    repo.role_file(
+        "sandbox-prod",
+        &["software/foc-fast-core/src/motor/allowed.rs"],
+    );
+    assert!(run_hook(&repo, &hook, &allowed, &[]).contains("\"allow\""));
+    assert!(run_hook(&repo, &hook, &outside, &[]).contains("\"deny\""));
+
+    repo.role_file("adjudicator", &[]);
+    assert!(run_hook(&repo, &hook, &allowed, &[]).contains("\"deny\""));
+    assert!(run_hook(
+        &repo,
+        &hook,
+        &edit("software/foc-fast-core/src/motor/chain/tests.rs"),
+        &[]
+    )
+    .contains("\"allow\""));
+
+    // Environment wins over the file: explore allows contracts, prod denies them.
+    repo.role_file("sandbox-explore", &[]);
+    let contract = edit("software/contracts/src/lib.rs");
+    assert!(run_hook(&repo, &hook, &contract, &[]).contains("\"allow\""));
+    assert!(run_hook(
+        &repo,
+        &hook,
+        &contract,
+        &[("MIT_MOTOR_ROLE", "sandbox-prod")]
+    )
+    .contains("\"deny\""));
+
+    // Read-only probe: only `.scratch/impact-probe.*` is writable.
+    repo.role_file("sandbox-probe", &[]);
+    assert!(run_hook(&repo, &hook, &edit(".scratch/impact-probe.json"), &[]).contains("\"allow\""));
+    assert!(run_hook(&repo, &hook, &allowed, &[]).contains("\"deny\""));
+    assert!(run_hook(
+        &repo,
+        &hook,
+        &allowed,
+        &[("MIT_MOTOR_ROLE", "sandbox-rogue")]
+    )
+    .contains("\"deny\""));
+
+    // Agent roles can never rewrite the bench receipts.
+    let receipt = edit("governance/bench-receipt.json");
+    for role in ["sandbox-prod", "sandbox-probe", "adjudicator"] {
+        assert!(
+            run_hook(&repo, &hook, &receipt, &[("MIT_MOTOR_ROLE", role)]).contains("\"deny\""),
+            "role={role}"
+        );
+    }
+    assert!(run_hook(
+        &repo,
+        &hook,
+        &edit(".scratch/hil/bench-receipt.json"),
+        &[("MIT_MOTOR_ROLE", "adjudicator")]
+    )
+    .contains("\"deny\""));
+}
+
 #[test]
 fn orchestrate_full_destroys_explorers_freezes_contract_and_verifies() {
     let repo = ToyRepo::new("full");
-    let out = repo.run(
+    repo.ok(
         &[
             "orchestrate",
             "full",
@@ -371,28 +363,21 @@ fn orchestrate_full_destroys_explorers_freezes_contract_and_verifies() {
         ],
         &[],
     );
-    assert_success(&out);
 
     let run_dir = repo.run_dir();
     assert!(run_dir.join("REPORT.md").is_file());
     let summary = fs::read_to_string(run_dir.join("summary.json")).expect("summary");
-    assert!(summary.contains("\"status\": \"PASS\""), "{summary}");
-    assert!(summary.contains("\"attempts\": 1"), "{summary}");
-
+    assert!(
+        summary.contains("\"status\": \"PASS\"") && summary.contains("\"attempts\": 1"),
+        "{summary}"
+    );
     let conclusions = fs::read_dir(run_dir.join("conclusions"))
         .expect("conclusions")
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .count();
     assert_eq!(conclusions, 3);
-
-    let explore_branches = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/tmp-explore-*", repo.run_id),
-    ]);
-    assert!(explore_branches.trim().is_empty(), "{explore_branches}");
-
+    assert!(repo.branch("tmp-explore-*").trim().is_empty());
     let verified = format!("orchestrate/{}/verified", repo.run_id);
     assert!(!repo
         .git_ok(&["branch", "--list", &verified])
@@ -403,8 +388,11 @@ fn orchestrate_full_destroys_explorers_freezes_contract_and_verifies() {
         "software/algorithms/src/motor/mock_slice_2.rs",
         "software/contracts/src/motor/mock_contract.rs",
     ] {
-        let blob = repo.git_ok(&["show", &format!("{verified}:{file}")]);
-        assert!(blob.contains("MOCK"), "{file}: {blob}");
+        assert!(
+            repo.git_ok(&["show", &format!("{verified}:{file}")])
+                .contains("MOCK"),
+            "{file}"
+        );
     }
     let prototype = repo.git(&[
         "cat-file",
@@ -415,18 +403,19 @@ fn orchestrate_full_destroys_explorers_freezes_contract_and_verifies() {
         !prototype.status.success(),
         "prototype leaked into verified"
     );
-
-    let sandboxes = run_dir.join("sandboxes");
-    let leftovers = fs::read_dir(&sandboxes)
-        .map(|entries| entries.count())
-        .unwrap_or(0);
-    assert_eq!(leftovers, 0, "sandbox worktrees must be removed");
+    assert_eq!(
+        fs::read_dir(run_dir.join("sandboxes"))
+            .map(|e| e.count())
+            .unwrap_or(0),
+        0,
+        "sandbox worktrees must be removed"
+    );
 }
 
 #[test]
 fn adjudicator_business_patch_is_blocked_with_exit_42() {
     let repo = ToyRepo::new("adjudicator-biz");
-    let out = repo.run(
+    let code = repo.run_code(
         &[
             "orchestrate",
             "explore",
@@ -437,24 +426,23 @@ fn adjudicator_business_patch_is_blocked_with_exit_42() {
         ],
         &[("MOCK_ADJ_BIZ_EDIT", "1")],
     );
-    assert_code(&out, 42);
-    let prod = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/prod-*", repo.run_id),
-    ]);
-    assert!(prod.trim().is_empty(), "prod must never start: {prod}");
-    let worktrees = repo.git_ok(&["worktree", "list"]);
+    assert_eq!(code, 42);
     assert!(
-        !worktrees.contains(&format!("{}/sandboxes/adjudicator", repo.run_id)),
-        "adjudicator worktree must be destroyed: {worktrees}"
+        repo.branch("prod-*").trim().is_empty(),
+        "prod must never start"
+    );
+    assert!(
+        !repo
+            .worktrees()
+            .contains(&format!("{}/sandboxes/adjudicator", repo.run_id)),
+        "adjudicator worktree must be destroyed"
     );
 }
 
 #[test]
 fn prod_gate_failure_redispatches_one_slice_and_passes_round_two() {
     let repo = ToyRepo::new("redispatch");
-    let out = repo.run(
+    repo.ok(
         &[
             "orchestrate",
             "full",
@@ -468,24 +456,24 @@ fn prod_gate_failure_redispatches_one_slice_and_passes_round_two() {
             ("MOCK_FAIL_GATE_ROUND", "1"),
         ],
     );
-    assert_success(&out);
-
-    let summary = fs::read_to_string(repo.run_dir().join("summary.json")).expect("summary");
-    assert!(summary.contains("\"attempts\": 2"), "{summary}");
-    let triage = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/triage-1", repo.run_id),
-    ]);
-    assert!(!triage.trim().is_empty(), "triage branch missing");
-    assert!(repo.run_dir().join("triage-1.json").is_file());
-    let log = fs::read_to_string(repo.run_dir().join("logs").join("prod-slice-1-round-1.log"))
+    let run_dir = repo.run_dir();
+    assert!(fs::read_to_string(run_dir.join("summary.json"))
+        .expect("summary")
+        .contains("\"attempts\": 2"));
+    assert!(
+        !repo.branch("triage-1").trim().is_empty(),
+        "triage branch missing"
+    );
+    assert!(run_dir.join("triage-1.json").is_file());
+    let log = fs::read_to_string(run_dir.join("logs").join("prod-slice-1-round-1.log"))
         .expect("prod round 1 log");
     assert!(log.contains("ORCHESTRATE FAILURE"), "{log}");
-    let verified = format!("orchestrate/{}/verified", repo.run_id);
     let blob = repo.git_ok(&[
         "show",
-        &format!("{verified}:software/foc-fast-core/src/motor/mock_slice_1.rs"),
+        &format!(
+            "orchestrate/{}/verified:software/foc-fast-core/src/motor/mock_slice_1.rs",
+            repo.run_id
+        ),
     ]);
     assert!(blob.contains("MOCK_SLICE"), "{blob}");
 }
@@ -493,7 +481,7 @@ fn prod_gate_failure_redispatches_one_slice_and_passes_round_two() {
 #[test]
 fn two_triage_rounds_without_closure_escalate_with_exit_44() {
     let repo = ToyRepo::new("two-round-escalate");
-    let out = repo.run(
+    let code = repo.run_code(
         &[
             "orchestrate",
             "green",
@@ -506,24 +494,20 @@ fn two_triage_rounds_without_closure_escalate_with_exit_44() {
         ],
         &[("MOCK_FAIL_VERIFY", "always")],
     );
-    assert_code(&out, 44);
-
+    assert_eq!(code, 44);
     let escalation = fs::read_to_string(repo.run_dir().join("ESCALATION.md")).expect("escalation");
     assert!(escalation.contains("RED_LINE_4"), "{escalation}");
-    assert!(repo.run_dir().join("triage-1.json").is_file());
-    assert!(repo.run_dir().join("triage-2.json").is_file());
-    let verified = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/verified", repo.run_id),
-    ]);
-    assert!(verified.trim().is_empty(), "must not verify: {verified}");
+    assert!(
+        repo.run_dir().join("triage-1.json").is_file()
+            && repo.run_dir().join("triage-2.json").is_file()
+    );
+    assert!(repo.branch("verified").trim().is_empty(), "must not verify");
 }
 
 #[test]
 fn adjudicator_escalate_verdict_stops_before_production() {
     let repo = ToyRepo::new("verdict-escalate");
-    let out = repo.run(
+    let code = repo.run_code(
         &[
             "orchestrate",
             "full",
@@ -534,21 +518,17 @@ fn adjudicator_escalate_verdict_stops_before_production() {
         ],
         &[("MOCK_VERDICT", "ESCALATE")],
     );
-    assert_code(&out, 44);
-    let escalation = fs::read_to_string(repo.run_dir().join("ESCALATION.md")).expect("escalation");
-    assert!(escalation.contains("RED_LINE_3"), "{escalation}");
-    let prod = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/prod-*", repo.run_id),
-    ]);
-    assert!(prod.trim().is_empty(), "{prod}");
+    assert_eq!(code, 44);
+    assert!(fs::read_to_string(repo.run_dir().join("ESCALATION.md"))
+        .expect("escalation")
+        .contains("RED_LINE_3"));
+    assert!(repo.branch("prod-*").trim().is_empty());
 }
 
 #[test]
 fn orchestrate_probe_mode_writes_impact_probe_and_destroys_worktree() {
     let repo = ToyRepo::new("probe");
-    let out = repo.run(
+    repo.ok(
         &[
             "orchestrate",
             "probe",
@@ -559,43 +539,31 @@ fn orchestrate_probe_mode_writes_impact_probe_and_destroys_worktree() {
         ],
         &[],
     );
-    assert_success(&out);
-
     let run_dir = repo.run_dir();
-    assert!(run_dir.join("impact-probe.json").is_file());
-    assert!(run_dir.join("REPORT.md").is_file());
-    let summary = fs::read_to_string(run_dir.join("summary.json")).expect("summary");
-    assert!(summary.contains("\"mode\": \"probe\""), "{summary}");
-
-    let branches = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/tmp-probe*", repo.run_id),
-    ]);
+    assert!(run_dir.join("impact-probe.json").is_file() && run_dir.join("REPORT.md").is_file());
+    assert!(fs::read_to_string(run_dir.join("summary.json"))
+        .expect("summary")
+        .contains("\"mode\": \"probe\""));
     assert!(
-        branches.trim().is_empty(),
-        "probe branch survived: {branches}"
+        repo.branch("tmp-probe*").trim().is_empty(),
+        "probe branch survived"
     );
-    let worktrees = repo.git_ok(&["worktree", "list"]);
     assert!(
-        !worktrees.contains(&format!("{}/sandboxes/probe", repo.run_id)),
-        "probe worktree survived: {worktrees}"
+        !repo
+            .worktrees()
+            .contains(&format!("{}/sandboxes/probe", repo.run_id)),
+        "probe worktree survived"
     );
-    let explorers = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/tmp-explore-*", repo.run_id),
-    ]);
     assert!(
-        explorers.trim().is_empty(),
-        "no explorer may launch: {explorers}"
+        repo.branch("tmp-explore-*").trim().is_empty(),
+        "no explorer may launch"
     );
 }
 
 #[test]
 fn probe_mutation_is_blocked_with_exit_42_before_explorers() {
     let repo = ToyRepo::new("probe-mutate");
-    let out = repo.run(
+    let code = repo.run_code(
         &[
             "orchestrate",
             "full",
@@ -606,58 +574,43 @@ fn probe_mutation_is_blocked_with_exit_42_before_explorers() {
         ],
         &[("MOCK_PROBE_MUTATE", "1")],
     );
-    assert_code(&out, 42);
-
-    let explorers = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/tmp-explore-*", repo.run_id),
-    ]);
+    assert_eq!(code, 42);
     assert!(
-        explorers.trim().is_empty(),
-        "explorers must never start: {explorers}"
+        repo.branch("tmp-explore-*").trim().is_empty(),
+        "explorers must never start"
     );
-    let probe = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/tmp-probe", repo.run_id),
-    ]);
     assert!(
-        probe.trim().is_empty(),
-        "probe branch must be destroyed: {probe}"
+        repo.branch("tmp-probe").trim().is_empty(),
+        "probe branch must be destroyed"
     );
 }
 
 #[test]
 fn probe_invalid_json_fails_before_explorers() {
     let repo = ToyRepo::new("probe-bad-json");
-    let out = repo.run(
-        &[
-            "orchestrate",
-            "full",
-            "--task",
-            "mock invalid probe",
-            "--mock-runner",
-            &mock_runner(),
-        ],
-        &[("MOCK_PROBE_BAD_JSON", "1")],
-    );
-    assert!(!out.status.success(), "invalid probe json must fail");
-    let explorers = repo.git_ok(&[
-        "branch",
-        "--list",
-        &format!("orchestrate/{}/tmp-explore-*", repo.run_id),
-    ]);
     assert!(
-        explorers.trim().is_empty(),
-        "explorers must never start: {explorers}"
+        repo.run_code(
+            &[
+                "orchestrate",
+                "full",
+                "--task",
+                "mock invalid probe",
+                "--mock-runner",
+                &mock_runner()
+            ],
+            &[("MOCK_PROBE_BAD_JSON", "1")]
+        ) != 0
+    );
+    assert!(
+        repo.branch("tmp-explore-*").trim().is_empty(),
+        "explorers must never start"
     );
 }
 
 #[test]
 fn prod_second_order_contradiction_flows_into_contract_flaw_handoff() {
     let repo = ToyRepo::new("contract-flaw");
-    let out = repo.run(
+    let code = repo.run_code(
         &[
             "orchestrate",
             "green",
@@ -671,22 +624,24 @@ fn prod_second_order_contradiction_flows_into_contract_flaw_handoff() {
             ("MOCK_TRIAGE", "CONTRACT_FLAW"),
         ],
     );
-    assert_code(&out, 44);
-
+    assert_eq!(code, 44);
     let run_dir = repo.run_dir();
-    let contradiction = run_dir
-        .join("logs")
-        .join("contradiction-slice-1-round-1.json");
-    assert!(contradiction.is_file(), "contradiction must be preserved");
+    assert!(
+        run_dir
+            .join("logs")
+            .join("contradiction-slice-1-round-1.json")
+            .is_file(),
+        "contradiction must be preserved"
+    );
     let bundle =
         fs::read_to_string(run_dir.join("logs").join("triage-1-failure.md")).expect("bundle");
     assert!(
-        bundle.contains("SECOND-ORDER CONTRADICTION"),
-        "bundle must surface the contradiction: {bundle}"
+        bundle.contains("SECOND-ORDER CONTRADICTION") && bundle.contains("boundary_hit"),
+        "{bundle}"
     );
-    assert!(bundle.contains("boundary_hit"), "{bundle}");
-    let flaw = fs::read_to_string(run_dir.join("CONTRACT_FLAW.md")).expect("contract flaw");
-    assert!(flaw.contains("CONTRACT_FLAW"), "{flaw}");
+    assert!(fs::read_to_string(run_dir.join("CONTRACT_FLAW.md"))
+        .expect("contract flaw")
+        .contains("CONTRACT_FLAW"));
     assert!(
         !run_dir.join("ESCALATION.md").is_file(),
         "contract flaws must not masquerade as generic escalations"
@@ -696,7 +651,7 @@ fn prod_second_order_contradiction_flows_into_contract_flaw_handoff() {
 #[test]
 fn triage_escalate_action_returns_exit_44() {
     let repo = ToyRepo::new("triage-escalate");
-    let out = repo.run(
+    let code = repo.run_code(
         &[
             "orchestrate",
             "green",
@@ -707,7 +662,8 @@ fn triage_escalate_action_returns_exit_44() {
         ],
         &[("MOCK_FAIL_VERIFY", "1"), ("MOCK_TRIAGE", "ESCALATE")],
     );
-    assert_code(&out, 44);
-    let escalation = fs::read_to_string(repo.run_dir().join("ESCALATION.md")).expect("escalation");
-    assert!(escalation.contains("mock contract flaw"), "{escalation}");
+    assert_eq!(code, 44);
+    assert!(fs::read_to_string(repo.run_dir().join("ESCALATION.md"))
+        .expect("escalation")
+        .contains("mock contract flaw"));
 }

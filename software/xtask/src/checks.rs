@@ -1,16 +1,15 @@
-//! 架构不变量检查（docs/software-architecture.md §9）。
+//! Architecture invariants I1/I2/I3/I4/I7/I8/I9/I10.
 //!
-//! I1 / I2 / I3 / I4 / I7 / I8 / I9 全部在本进程内实现，不经过 shell：检查没法执行时
-//! （命令失败、产物缺失或过期）一律 FAIL，不降级成 N/A —— N/A 不是通过。
+//! Any inability to execute a check (missing artifact, failed command) is FAIL, never N/A.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::SystemTime;
 
 use crate::fs::{code_only, collect_rs, rel, FIRMWARE_SRC_ROOTS};
+use crate::support::{fail, report, CheckResult};
 use crate::{elf_path, llvm_tool};
 
-/// I2/I7 只扫前四个纯 crate（bsp/firmware 由 I4/I10 直接检查）。
 const SCAN_ROOTS: [&str; 4] = [
     FIRMWARE_SRC_ROOTS[0],
     FIRMWARE_SRC_ROOTS[1],
@@ -28,7 +27,6 @@ const ELF_INPUT_FILES: [&str; 7] = [
     "software/firmware/memory.x",
 ];
 
-/// 单层依赖契约：直接依赖走白名单（防止悄悄挂新 crate），全传递树走黑名单（防止跨层反向穿透）。
 struct DepRule {
     dir: &'static str,
     pkg: &'static str,
@@ -36,8 +34,6 @@ struct DepRule {
     banned_transitive: &'static [&'static str],
 }
 
-/// I1 分层依赖矩阵（星形拓扑）：`contracts` 在中心，
-/// `foc-fast-core` / `algorithms` / `motor-safety` 三个纯 crate 互不依赖，`contracts ← bsp`。
 const DEP_RULES: [DepRule; 5] = [
     DepRule {
         dir: ".",
@@ -113,61 +109,45 @@ const DEP_RULES: [DepRule; 5] = [
     },
 ];
 
-enum Outcome {
-    Pass(String),
-    Fail {
-        summary: String,
-        details: Vec<String>,
-    },
+pub fn run() -> Result<(), String> {
+    report(
+        "arch_check",
+        "I1/I2/I3/I4/I7/I8/I9/I10",
+        &[
+            ("I1", check_deps()),
+            ("I2", check_unsafe()),
+            ("I3", check_no_heap()),
+            ("I4", check_isr_purity()),
+            ("I7", check_fsm_single_owner()),
+            ("I8", check_no_allow_attrs()),
+            ("I9", check_no_static_mut_or_dyn()),
+            ("I10", check_rt_silicon_guards()),
+        ],
+    )
 }
 
-struct Report {
-    id: &'static str,
-    outcome: Outcome,
-}
-
-/// 扫描若干根目录下的全部 `.rs` 并按路径排序（I2/I7/I8/I9 共用）。
-fn collect_sorted(roots: &[&str]) -> Result<Vec<PathBuf>, Outcome> {
+fn collect_sorted(roots: &[&str]) -> Result<Vec<PathBuf>, (String, Vec<String>)> {
     let mut files = Vec::new();
     for root in roots {
-        collect_rs(Path::new(root), &mut files).map_err(|e| Outcome::Fail {
-            summary: format!("无法扫描 {root}"),
-            details: vec![e.to_string()],
-        })?;
+        collect_rs(Path::new(root), &mut files)
+            .map_err(|e| fail(format!("无法扫描 {root}"), vec![e.to_string()]))?;
     }
     files.sort();
     Ok(files)
 }
 
-/// 读取源码；失败即 FAIL（不降级成 N/A）。
-fn read_source(file: &Path) -> Result<String, Outcome> {
-    std::fs::read_to_string(file).map_err(|e| Outcome::Fail {
-        summary: format!("无法读取 {}", rel(file)),
-        details: vec![e.to_string()],
-    })
-}
-
-/// 读取源码字节（lossy 解码用）；失败即 FAIL。
-fn read_bytes(file: &Path) -> Result<Vec<u8>, Outcome> {
-    std::fs::read(file).map_err(|e| Outcome::Fail {
-        summary: format!("无法读取 {}", rel(file)),
-        details: vec![e.to_string()],
-    })
-}
-
-/// 按字节逐行扫描（lossy 解码）：I2/I7 共用，非 UTF-8 行也不会中断门禁。
-fn scan_lines_lossy(
+fn scan(
     files: &[PathBuf],
-    mut check: impl FnMut(&str, usize, &str) -> Option<String>,
-) -> Result<Vec<String>, Outcome> {
+    check: impl Fn(&str, usize, &str) -> Option<String>,
+) -> Result<Vec<String>, (String, Vec<String>)> {
     let mut hits = Vec::new();
     for file in files {
-        let bytes = read_bytes(file)?;
+        let bytes = std::fs::read(file)
+            .map_err(|e| fail(format!("无法读取 {}", rel(file)), vec![e.to_string()]))?;
         let path = rel(file);
         for (idx, raw) in bytes.split(|b| *b == b'\n').enumerate() {
             let line = String::from_utf8_lossy(raw);
-            let line = line.trim_end_matches('\r');
-            if let Some(hit) = check(&path, idx + 1, line) {
+            if let Some(hit) = check(&path, idx + 1, line.trim_end_matches('\r')) {
                 hits.push(hit);
             }
         }
@@ -175,149 +155,66 @@ fn scan_lines_lossy(
     Ok(hits)
 }
 
-/// 对每个文件逐行运行 `check`，把非空结果收集成命中行（I8/I9 共用）。
-fn scan_lines(
-    files: &[PathBuf],
-    mut check: impl FnMut(&str, usize, &str) -> Option<String>,
-) -> Result<Vec<String>, Outcome> {
-    let mut hits = Vec::new();
-    for file in files {
-        let src = read_source(file)?;
-        let path = rel(file);
-        for (idx, line) in src.lines().enumerate() {
-            if let Some(hit) = check(&path, idx + 1, line.trim()) {
-                hits.push(hit);
-            }
-        }
-    }
-    Ok(hits)
-}
-
-/// 跑全部检查并打印报告；有 FAIL 则返回错误（main 映射成退出码 1）。
-pub fn run() -> Result<(), String> {
-    let reports = [
-        Report {
-            id: "I1",
-            outcome: check_deps(),
-        },
-        Report {
-            id: "I2",
-            outcome: check_unsafe(),
-        },
-        Report {
-            id: "I3",
-            outcome: check_no_heap(),
-        },
-        Report {
-            id: "I4",
-            outcome: check_isr_purity(),
-        },
-        Report {
-            id: "I7",
-            outcome: check_fsm_single_owner(),
-        },
-        Report {
-            id: "I8",
-            outcome: check_no_allow_attrs(),
-        },
-        Report {
-            id: "I9",
-            outcome: check_no_static_mut_or_dyn(),
-        },
-        Report {
-            id: "I10",
-            outcome: check_rt_silicon_guards(),
-        },
-    ];
-
-    let mut failed = false;
-    for report in &reports {
-        match &report.outcome {
-            Outcome::Pass(msg) => println!("PASS  {:<3} {msg}", report.id),
-            Outcome::Fail { summary, details } => {
-                failed = true;
-                println!("FAIL  {:<3} {summary}", report.id);
-                for line in details {
-                    println!("          {line}");
-                }
-            }
-        }
-    }
-
-    println!();
-    if failed {
-        println!("arch_check: FAIL —— 见上面 FAIL 行");
-        Err(String::new())
+fn done(hits: Vec<String>, pass: impl Into<String>, summary: impl Into<String>) -> CheckResult {
+    if hits.is_empty() {
+        Ok(pass.into())
     } else {
-        println!("arch_check: PASS —— I1/I2/I3/I4/I7/I8/I9/I10 全部通过");
-        Ok(())
+        Err(fail(summary, hits))
     }
 }
 
-/// I1 —— 分层依赖矩阵。
-fn check_deps() -> Outcome {
-    let mut violations = Vec::new();
+fn stderr_lines(out: &Output) -> Vec<String> {
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("exit status: {}", out.status));
+    lines
+}
 
+fn check_deps() -> CheckResult {
+    let mut violations = Vec::new();
     for rule in &DEP_RULES {
-        let direct = match cargo_tree(rule.dir, rule.pkg, &["--depth", "1"]) {
-            Ok(out) => out,
-            Err((summary, details)) => return Outcome::Fail { summary, details },
-        };
-        let full = match cargo_tree(rule.dir, rule.pkg, &[]) {
-            Ok(out) => out,
-            Err((summary, details)) => return Outcome::Fail { summary, details },
-        };
+        let direct = cargo_tree(rule.dir, rule.pkg, &["--depth", "1"])?;
+        let full = cargo_tree(rule.dir, rule.pkg, &[])?;
         violations.extend(evaluate_dep_rule(rule, &direct, &full));
     }
-
-    if violations.is_empty() {
-        Outcome::Pass(
-            "contracts 零依赖；foc-fast-core → {contracts}；algorithms → {contracts, foc-fast-core}；motor-safety → {contracts}；三个纯 crate 互不依赖；bsp → {contracts, cortex-m, embassy-stm32} 且无反向依赖"
-                .to_string(),
-        )
-    } else {
-        Outcome::Fail {
-            summary: "分层依赖矩阵违反 I1：".to_string(),
-            details: violations,
-        }
-    }
+    done(
+        violations,
+        "contracts 零依赖；foc-fast-core → {contracts}；algorithms → {contracts, foc-fast-core}；motor-safety → {contracts}；三个纯 crate 互不依赖；bsp → {contracts, cortex-m, embassy-stm32} 且无反向依赖",
+        "分层依赖矩阵违反 I1：",
+    )
 }
 
 fn cargo_tree(dir: &str, pkg: &str, extra: &[&str]) -> Result<String, (String, Vec<String>)> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(dir)
+    let out = Command::new("cargo")
+        .current_dir(dir)
         .args([
             "tree", "--locked", "-p", pkg, "--edges", "no-dev", "--prefix", "none",
         ])
-        .args(extra);
-    let output = cmd
+        .args(extra)
         .output()
         .map_err(|e| (format!("cargo tree -p {pkg} 无法启动"), vec![e.to_string()]))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut details: Vec<String> = stderr.lines().map(str::to_string).collect();
-        details.push(format!("exit status: {}", output.status));
-        return Err((format!("cargo tree -p {pkg} 失败"), details));
+    if !out.status.success() {
+        return Err((format!("cargo tree -p {pkg} 失败"), stderr_lines(&out)));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn evaluate_dep_rule(rule: &DepRule, direct_tree: &str, full_tree: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for line in direct_tree.lines() {
-        let Some(name) = tree_pkg_name(line) else {
-            continue;
-        };
-        if name != rule.pkg && !rule.allowed_direct.contains(&name) {
-            hits.push(format!("{} 未授权直接依赖：{line}", rule.pkg));
+        if let Some(name) = tree_pkg_name(line) {
+            if name != rule.pkg && !rule.allowed_direct.contains(&name) {
+                hits.push(format!("{} 未授权直接依赖：{line}", rule.pkg));
+            }
         }
     }
     for line in full_tree.lines() {
-        let Some(name) = tree_pkg_name(line) else {
-            continue;
-        };
-        if rule.banned_transitive.contains(&name) {
-            hits.push(format!("{} 传递树出现禁用包：{line}", rule.pkg));
+        if let Some(name) = tree_pkg_name(line) {
+            if rule.banned_transitive.contains(&name) {
+                hits.push(format!("{} 传递树出现禁用包：{line}", rule.pkg));
+            }
         }
     }
     hits
@@ -332,118 +229,72 @@ fn tree_pkg_name(line: &str) -> Option<&str> {
         .then_some(name)
 }
 
-/// I2 —— 禁止 `unsafe`，唯一豁免是 lint 名 `unsafe_code`。
-fn check_unsafe() -> Outcome {
-    let files = match collect_sorted(&SCAN_ROOTS) {
-        Ok(files) => files,
-        Err(outcome) => return outcome,
-    };
-
-    let hits = match scan_lines_lossy(&files, |path, line_no, line| {
+fn check_unsafe() -> CheckResult {
+    let files = collect_sorted(&SCAN_ROOTS)?;
+    let hits = scan(&files, |path, n, line| {
         (line.contains("unsafe") && !line.contains("unsafe_code"))
-            .then(|| format!("{path}:{line_no}:{}", line.trim_end()))
-    }) {
-        Ok(hits) => hits,
-        Err(outcome) => return outcome,
-    };
-
-    if hits.is_empty() {
-        Outcome::Pass(format!(
+            .then(|| format!("{path}:{n}:{}", line.trim_end()))
+    })?;
+    done(
+        hits,
+        format!(
             "{} 中 unsafe 零命中（已豁免 lint 名 unsafe_code）",
             SCAN_ROOTS.join(", ")
-        ))
-    } else {
-        Outcome::Fail {
-            summary: format!("以下位置出现 unsafe（扫描：{}）：", SCAN_ROOTS.join(", ")),
-            details: hits,
-        }
-    }
+        ),
+        format!("以下位置出现 unsafe（扫描：{}）：", SCAN_ROOTS.join(", ")),
+    )
 }
 
-/// I3 —— 无堆 + ELF 新鲜度校验：链接产物必须不旧于任何源码/清单/memory.x，且无分配器符号。
-fn check_no_heap() -> Outcome {
-    let elf = match elf_path() {
-        Ok(path) => path,
-        Err(e) => {
-            return Outcome::Fail {
-                summary: "无法从 cargo metadata 推出 ELF 路径".to_string(),
-                details: vec![e],
-            }
-        }
-    };
+/// I3: no heap symbols and the ELF must be newer than every source/manifest/memory.x input.
+fn check_no_heap() -> CheckResult {
+    let elf = elf_path().map_err(|e| fail("无法从 cargo metadata 推出 ELF 路径", vec![e]))?;
     if !elf.is_file() {
-        return Outcome::Fail {
-            summary: format!("release ELF 不存在：{}", elf.display()),
-            details: vec!["先跑 `cargo xtask rel` 生成 ELF（本检查不自动构建）".to_string()],
-        };
+        return Err(fail(
+            format!("release ELF 不存在：{}", elf.display()),
+            vec!["先跑 `cargo xtask rel` 生成 ELF（本检查不自动构建）".to_string()],
+        ));
     }
-
-    let elf_mtime = match std::fs::metadata(&elf).and_then(|m| m.modified()) {
-        Ok(t) => t,
-        Err(e) => {
-            return Outcome::Fail {
-                summary: format!("无法读取 ELF 时间戳：{}", elf.display()),
-                details: vec![e.to_string()],
-            }
-        }
-    };
-    if let Some((newer_path, _)) = newest_input_after(elf_mtime) {
-        return Outcome::Fail {
-            summary: format!("release ELF 过期：{} 晚于 ELF 构建时间", newer_path),
-            details: vec![
+    let mtime = std::fs::metadata(&elf)
+        .and_then(|m| m.modified())
+        .map_err(|e| {
+            fail(
+                format!("无法读取 ELF 时间戳：{}", elf.display()),
+                vec![e.to_string()],
+            )
+        })?;
+    if let Some((newer, _)) = newest_input_after(mtime) {
+        return Err(fail(
+            format!("release ELF 过期：{newer} 晚于 ELF 构建时间"),
+            vec![
                 "源码或构建输入已变更，禁止拿旧 ELF 报 PASS；请先运行 `cargo xtask rel`"
                     .to_string(),
             ],
-        };
+        ));
     }
-
-    let nm = match llvm_tool("llvm-nm") {
-        Ok(nm) => nm,
-        Err(e) => {
-            return Outcome::Fail {
-                summary: "找不到 llvm-nm".to_string(),
-                details: vec![e],
-            }
-        }
-    };
-
-    let output = match Command::new(&nm).arg(&elf).output() {
-        Ok(output) => output,
-        Err(e) => {
-            return Outcome::Fail {
-                summary: format!("无法运行 {}", nm.display()),
-                details: vec![e.to_string()],
-            }
-        }
-    };
-    if !output.status.success() {
-        let mut details: Vec<String> = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .map(str::to_string)
-            .collect();
-        details.push(format!("exit status: {}", output.status));
-        return Outcome::Fail {
-            summary: format!("llvm-nm {} 失败", elf.display()),
-            details,
-        };
+    let nm = llvm_tool("llvm-nm").map_err(|e| fail("找不到 llvm-nm", vec![e]))?;
+    let out = Command::new(&nm)
+        .arg(&elf)
+        .output()
+        .map_err(|e| fail(format!("无法运行 {}", nm.display()), vec![e.to_string()]))?;
+    if !out.status.success() {
+        return Err(fail(
+            format!("llvm-nm {} 失败", elf.display()),
+            stderr_lines(&out),
+        ));
     }
-
-    let hits: Vec<String> = String::from_utf8_lossy(&output.stdout)
+    let hits: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|line| line.contains("__rust_alloc") || line.contains("__rg_alloc"))
         .map(str::to_string)
         .collect();
-    if hits.is_empty() {
-        Outcome::Pass(format!(
+    done(
+        hits,
+        format!(
             "llvm-nm {}（新鲜）：无 __rust_alloc/__rg_alloc",
             elf.display()
-        ))
-    } else {
-        Outcome::Fail {
-            summary: format!("{} 含分配器符号：", elf.display()),
-            details: hits,
-        }
-    }
+        ),
+        format!("{} 含分配器符号：", elf.display()),
+    )
 }
 
 fn newest_input_after(elf_mtime: SystemTime) -> Option<(String, SystemTime)> {
@@ -451,80 +302,55 @@ fn newest_input_after(elf_mtime: SystemTime) -> Option<(String, SystemTime)> {
     for root in FIRMWARE_SRC_ROOTS {
         let _ = collect_rs(Path::new(root), &mut files);
     }
-    for extra in ELF_INPUT_FILES {
-        files.push(PathBuf::from(extra));
-    }
-    find_newer_file(elf_mtime, &files)
+    files.extend(ELF_INPUT_FILES.map(PathBuf::from));
+    newer_files(elf_mtime, &files)
 }
 
-fn find_newer_file(elf_mtime: SystemTime, inputs: &[PathBuf]) -> Option<(String, SystemTime)> {
-    let mut newest: Option<(String, SystemTime)> = None;
-    for path in inputs {
-        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-            continue;
-        };
-        if mtime > elf_mtime && newest.as_ref().is_none_or(|(_, t)| mtime > *t) {
-            newest = Some((rel(path), mtime));
-        }
-    }
-    newest
+fn newer_files(elf_mtime: SystemTime, inputs: &[PathBuf]) -> Option<(String, SystemTime)> {
+    inputs
+        .iter()
+        .filter_map(|path| {
+            let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+            (mtime > elf_mtime).then(|| (rel(path), mtime))
+        })
+        .max_by_key(|(_, t)| *t)
 }
 
-/// I4 —— 20 kHz 任务只由硬件事件驱动：ISR 函数体内无 `defmt`/`await`/锁/解包。
-fn check_isr_purity() -> Outcome {
+/// I4: the 20 kHz TIM1 ISR body has no defmt/await/lock/unwrap/expect.
+fn check_isr_purity() -> CheckResult {
     const SOURCE: &str = "software/firmware/src/bin/main.rs";
     const NEEDLES: [&str; 5] = ["defmt", ".await", ".lock(", "unwrap(", "expect("];
-
-    let text = match std::fs::read_to_string(SOURCE) {
-        Ok(text) => text,
-        Err(e) => {
-            return Outcome::Fail {
-                summary: format!("无法读取 {SOURCE}"),
-                details: vec![e.to_string()],
-            }
-        }
-    };
+    let text = std::fs::read_to_string(SOURCE)
+        .map_err(|e| fail(format!("无法读取 {SOURCE}"), vec![e.to_string()]))?;
     let lines: Vec<&str> = text.lines().collect();
     let Some((start, end)) = isr_body(&lines) else {
         let anchored = lines
             .iter()
             .any(|line| line.contains("#[task(binds = TIM1_UP"));
-        return Outcome::Fail {
-            summary: if anchored {
+        return Err(fail(
+            if anchored {
                 format!("{SOURCE}：TIM1 ISR 的花括号不配对，无法确定扫描区间")
             } else {
                 format!("{SOURCE} 里找不到 `#[task(binds = TIM1_UP…)] fn current`")
             },
-            details: vec!["锚点改名或函数体失衡时，本检查必须 FAIL，不能降级成 N/A".to_string()],
-        };
+            vec!["锚点改名或函数体失衡时，本检查必须 FAIL，不能降级成 N/A".to_string()],
+        ));
     };
-
-    let mut hits = Vec::new();
-    for (offset, line) in lines[start..=end].iter().enumerate() {
-        for needle in NEEDLES {
-            if line.contains(needle) {
-                hits.push(format!(
-                    "{SOURCE}:{}:{}",
-                    start + offset + 1,
-                    line.trim_end()
-                ));
-                break;
-            }
-        }
-    }
-
-    if hits.is_empty() {
-        Outcome::Pass(format!(
+    let hits = lines[start..=end]
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| NEEDLES.iter().any(|needle| line.contains(needle)))
+        .map(|(offset, line)| format!("{SOURCE}:{}:{}", start + offset + 1, line.trim_end()))
+        .collect();
+    done(
+        hits,
+        format!(
             "{SOURCE}:{}–{} 的 TIM1 更新 ISR 无 defmt/await/锁/解包",
             start + 1,
             end + 1
-        ))
-    } else {
-        Outcome::Fail {
-            summary: "20 kHz ISR 体内出现禁用构造：".to_string(),
-            details: hits,
-        }
-    }
+        ),
+        "20 kHz ISR 体内出现禁用构造：",
+    )
 }
 
 fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
@@ -535,7 +361,6 @@ fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
         + lines[anchor..]
             .iter()
             .position(|l| l.contains("fn current("))?;
-
     let mut depth = 0i32;
     let mut opened = false;
     for (offset, line) in lines[start..].iter().enumerate() {
@@ -556,8 +381,8 @@ fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
     None
 }
 
-/// I7 —— 状态迁移只有一处：`MotorState` 只允许在 `fsm.rs`、其测试模块与 crate 根出现。
-fn check_fsm_single_owner() -> Outcome {
+/// I7: `MotorState` may only appear in the migration matrix.
+fn check_fsm_single_owner() -> CheckResult {
     const ALLOWED: [&str; 5] = [
         "software/contracts/src/joint/protocol_fsm.rs",
         "software/contracts/src/lib.rs",
@@ -566,86 +391,47 @@ fn check_fsm_single_owner() -> Outcome {
         "software/algorithms/src/lib.rs",
     ];
     const NEEDLE: &str = "MotorState";
-
-    let files: Vec<PathBuf> = match collect_sorted(&SCAN_ROOTS) {
-        Ok(files) => files
-            .into_iter()
-            .filter(|file| !ALLOWED.contains(&rel(file).as_str()))
-            .collect(),
-        Err(outcome) => return outcome,
-    };
+    let files: Vec<PathBuf> = collect_sorted(&SCAN_ROOTS)?
+        .into_iter()
+        .filter(|file| !ALLOWED.contains(&rel(file).as_str()))
+        .collect();
     let scanned = files.len();
-    let hits = match scan_lines_lossy(&files, |path, line_no, line| {
+    let hits = scan(&files, |path, n, line| {
         line.contains(NEEDLE)
-            .then(|| format!("{path}:{line_no}:{}", line.trim_end()))
-    }) {
-        Ok(hits) => hits,
-        Err(outcome) => return outcome,
-    };
-
-    if hits.is_empty() {
-        Outcome::Pass(format!(
-            "{NEEDLE} 仅在 fsm.rs、其测试模块与 crate 根出现（扫描 {} 个文件）",
-            scanned
-        ))
-    } else {
-        Outcome::Fail {
-            summary: format!("{NEEDLE} 出现在迁移矩阵之外："),
-            details: hits,
-        }
-    }
+            .then(|| format!("{path}:{n}:{}", line.trim_end()))
+    })?;
+    done(
+        hits,
+        format!("{NEEDLE} 仅在 fsm.rs、其测试模块与 crate 根出现（扫描 {scanned} 个文件）"),
+        format!("{NEEDLE} 出现在迁移矩阵之外："),
+    )
 }
 
-/// I8 —— 禁止未授权 `#[allow(...)]` / `#![allow(...)]`（防止绕过 clippy/panic 门禁）。
-fn check_no_allow_attrs() -> Outcome {
-    let files = match collect_sorted(&FIRMWARE_SRC_ROOTS) {
-        Ok(files) => files,
-        Err(outcome) => return outcome,
-    };
-    let hits = match scan_lines(&files, |path, line_no, line| {
-        line_has_allow_attr(line).then(|| format!("{path}:{line_no}:{line}"))
-    }) {
-        Ok(hits) => hits,
-        Err(outcome) => return outcome,
-    };
-
-    if hits.is_empty() {
-        Outcome::Pass(format!(
-            "{} 个固件/算法源码文件零未授权 #[allow(...)]",
-            files.len()
-        ))
-    } else {
-        Outcome::Fail {
-            summary: "出现未授权 #[allow(...)] / #![allow(...)]：".to_string(),
-            details: hits,
-        }
-    }
+fn check_no_allow_attrs() -> CheckResult {
+    let files = collect_sorted(&FIRMWARE_SRC_ROOTS)?;
+    let hits = scan(&files, |path, n, line| {
+        line_has_allow_attr(line).then(|| format!("{path}:{n}:{line}"))
+    })?;
+    done(
+        hits,
+        format!("{} 个固件/算法源码文件零未授权 #[allow(...)]", files.len()),
+        "出现未授权 #[allow(...)] / #![allow(...)]：",
+    )
 }
 
-/// I9 —— MECH-01/02 静态禁止 `static mut` 与 `dyn `（零全局可变静态与动态分发）。
-fn check_no_static_mut_or_dyn() -> Outcome {
-    let files = match collect_sorted(&FIRMWARE_SRC_ROOTS) {
-        Ok(files) => files,
-        Err(outcome) => return outcome,
-    };
-    let hits = match scan_lines(&files, |path, line_no, line| {
-        line_has_static_mut_or_dyn(line).map(|reason| format!("{path}:{line_no}: {reason}: {line}"))
-    }) {
-        Ok(hits) => hits,
-        Err(outcome) => return outcome,
-    };
-
-    if hits.is_empty() {
-        Outcome::Pass(format!(
+fn check_no_static_mut_or_dyn() -> CheckResult {
+    let files = collect_sorted(&FIRMWARE_SRC_ROOTS)?;
+    let hits = scan(&files, |path, n, line| {
+        line_has_static_mut_or_dyn(line).map(|reason| format!("{path}:{n}: {reason}: {line}"))
+    })?;
+    done(
+        hits,
+        format!(
             "{} 个固件/算法源码文件零 `static mut`、零 `dyn`",
             files.len()
-        ))
-    } else {
-        Outcome::Fail {
-            summary: "违反 MECH-01/02（禁止 static mut 与 dyn）：".to_string(),
-            details: hits,
-        }
-    }
+        ),
+        "违反 MECH-01/02（禁止 static mut 与 dyn）：",
+    )
 }
 
 fn line_has_allow_attr(line: &str) -> bool {
@@ -658,10 +444,7 @@ fn line_has_static_mut_or_dyn(line: &str) -> Option<&'static str> {
     if has_keyword_pair(&code, "static", "mut") {
         return Some("static mut");
     }
-    if has_keyword_dyn(&code) {
-        return Some("dyn");
-    }
-    None
+    has_keyword_dyn(&code).then_some("dyn")
 }
 
 fn has_keyword_pair(code: &str, a: &str, b: &str) -> bool {
@@ -680,95 +463,49 @@ fn has_keyword_pair(code: &str, a: &str, b: &str) -> bool {
 
 fn has_keyword_dyn(code: &str) -> bool {
     let bytes = code.as_bytes();
-    for (idx, _) in code.match_indices("dyn") {
+    code.match_indices("dyn").any(|(idx, _)| {
         let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
-        let next_pos = idx + 3;
-        let next_is_ws = next_pos < bytes.len() && bytes[next_pos].is_ascii_whitespace();
-        if prev_ok && next_is_ws {
-            return true;
-        }
-    }
-    false
+        let next = idx + 3;
+        prev_ok && bytes.get(next).is_some_and(u8::is_ascii_whitespace)
+    })
 }
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// I10 —— 实时性能与硅片时序防回归锁（PR #10–#13 实证固化）。
-///
-/// 锁死：1) firmware release thin/fat LTO + single CGU；2) `FLASH_ACR.PRFTEN=1` 与 `verify()` 回读；
-/// 3) `init_ccmram()` 严格早于一切 `.ccmram` 调用与 `enable_update_irq()`；
-/// 4) RM0440 §7.2.17 `RCC.ahb2enr()` 时钟门回读；5) `PRFTEN=1` 下的硬件建立延时下限。
-fn check_rt_silicon_guards() -> Outcome {
-    let read = |path: &str| -> Result<String, Outcome> {
-        std::fs::read_to_string(path).map_err(|e| Outcome::Fail {
-            summary: format!("无法读取 {path}"),
-            details: vec![e.to_string()],
-        })
-    };
-
-    let cargo = match read("software/firmware/Cargo.toml") {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-    let clock = match read("software/bsp/src/motor/service_clock.rs") {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-    let main_rs = match read("software/firmware/src/bin/main.rs") {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-    let bus_adc = match read("software/bsp/src/motor/bus_adc.rs") {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-    let bus_comp = match read("software/bsp/src/motor/bus_comp.rs") {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-    let bus_enc = match read("software/bsp/src/motor/bus_encoder.rs") {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-    let bus_pwm = match read("software/bsp/src/motor/bus_pwm.rs") {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-
+/// I10: LTO/CGU=1, FLASH_ACR.PRFTEN readback, init ordering, RCC clock-gate readback, settle delays.
+fn check_rt_silicon_guards() -> CheckResult {
+    let read = |path: &str| crate::support::read(Path::new(path));
     let hits = evaluate_rt_silicon_guards(
-        &cargo, &clock, &main_rs, &bus_adc, &bus_comp, &bus_enc, &bus_pwm,
+        &read("software/firmware/Cargo.toml")?,
+        &read("software/bsp/src/motor/service_clock.rs")?,
+        &read("software/firmware/src/bin/main.rs")?,
+        &read("software/bsp/src/motor/bus_adc.rs")?,
+        &read("software/bsp/src/motor/bus_comp.rs")?,
+        &read("software/bsp/src/motor/bus_encoder.rs")?,
+        &read("software/bsp/src/motor/bus_pwm.rs")?,
     );
-    if hits.is_empty() {
-        Outcome::Pass(
-            "release LTO/CGU=1 · FLASH_ACR.PRFTEN · init_ccmram 顺序 · RCC 时钟门回读 · 硅片建立延时下限全过"
-                .to_string(),
-        )
-    } else {
-        Outcome::Fail {
-            summary: "实时性能或硅片时序防回归约束被破坏：".to_string(),
-            details: hits,
-        }
-    }
+    done(
+        hits,
+        "release LTO/CGU=1 · FLASH_ACR.PRFTEN · init_ccmram 顺序 · RCC 时钟门回读 · 硅片建立延时下限全过",
+        "实时性能或硅片时序防回归约束被破坏：",
+    )
 }
 
 fn strip_comments_source(src: &str) -> String {
     src.lines().map(code_only).collect::<Vec<_>>().join("\n")
 }
 
-/// 从 `cortex_m::asm::delay(<expr>)` 提取纯整数周期字面量（允许 `_` 分隔）。
+/// Extract pure integer cycle literals from `cortex_m::asm::delay(<expr>)`.
 fn extract_literal_delays(code: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let needle = "cortex_m::asm::delay(";
     let mut rest = code;
     while let Some(idx) = rest.find(needle) {
         rest = &rest[idx + needle.len()..];
-        let Some(end) = rest.find(')') else {
-            break;
-        };
-        let arg = rest[..end].trim().replace('_', "");
-        if let Ok(n) = arg.parse::<u32>() {
+        let Some(end) = rest.find(')') else { break };
+        if let Ok(n) = rest[..end].trim().replace('_', "").parse::<u32>() {
             out.push(n);
         }
         rest = &rest[end + 1..];
@@ -786,8 +523,6 @@ fn evaluate_rt_silicon_guards(
     bus_pwm: &str,
 ) -> Vec<String> {
     let mut hits = Vec::new();
-
-    // 1. firmware release profile: thin/fat LTO + codegen-units = 1
     let rel_section = cargo_toml.split("[profile.release]").nth(1).unwrap_or("");
     let rel_code: String = rel_section
         .lines()
@@ -807,75 +542,48 @@ fn evaluate_rt_silicon_guards(
         );
     }
 
-    // 2. FLASH_ACR.PRFTEN = 1 + dsb/isb + verify() readback
     let clock_code = strip_comments_source(service_clock);
-    if !clock_code.contains("set_prften(true)")
-        || !clock_code.contains("dsb()")
-        || !clock_code.contains("isb()")
-        || !clock_code.contains(".prften()")
+    if !["set_prften(true)", "dsb()", "isb()", ".prften()"]
+        .iter()
+        .all(|n| clock_code.contains(n))
     {
-        hits.push(
-            "software/bsp/src/motor/service_clock.rs: 必须设置 `set_prften(true)` + `dsb`/`isb` 并在 `verify()` 回读 `.prften()`"
-                .to_string(),
-        );
+        hits.push("software/bsp/src/motor/service_clock.rs: 必须设置 `set_prften(true)` + `dsb`/`isb` 并在 `verify()` 回读 `.prften()`".to_string());
     }
 
-    // 3. main::init() 关键启动顺序：emergency_moe_off < init_ccmram < {take_sample_init, FastLoop::new, enable_update_irq}
-    //    以及 embassy_stm32::init < enable_flash_prefetch < service_clock::verify
     let main_code = strip_comments_source(main_rs);
     let init_slice = main_code.split("fn init(").nth(1).unwrap_or("");
     let pos = |needle: &str| init_slice.find(needle);
-    match (
+    let ordered = |seq: &[Option<usize>]| seq.windows(2).all(|w| w[0] < w[1]);
+    if !ordered(&[
         pos("emergency_moe_off()"),
         pos("init_ccmram()"),
-        pos("take_sample_init()"),
+        pos("take_sample_init()").or(pos("FastLoop::new(")),
         pos("FastLoop::new("),
         pos("enable_update_irq()"),
-    ) {
-        (Some(moe), Some(ccm), Some(adc_init), Some(fl), Some(irq))
-            if moe < ccm && ccm < adc_init && ccm < fl && ccm < irq => {}
-        _ => hits.push(
-            "software/firmware/src/bin/main.rs: `init()` 必须保证 `emergency_moe_off() < init_ccmram() < {take_sample_init, FastLoop::new, enable_update_irq}`"
-                .to_string(),
-        ),
+    ]) {
+        hits.push("software/firmware/src/bin/main.rs: `init()` 必须保证 `emergency_moe_off() < init_ccmram() < {take_sample_init, FastLoop::new, enable_update_irq}`".to_string());
     }
-    match (
+    if !ordered(&[
         pos("embassy_stm32::init("),
         pos("enable_flash_prefetch()"),
         pos("service_clock::verify()"),
-    ) {
-        (Some(emb), Some(prf), Some(ver)) if emb < prf && prf < ver => {}
-        _ => hits.push(
-            "software/firmware/src/bin/main.rs: `init()` 必须保证 `embassy_stm32::init < enable_flash_prefetch < service_clock::verify`"
-                .to_string(),
-        ),
+    ]) {
+        hits.push("software/firmware/src/bin/main.rs: `init()` 必须保证 `embassy_stm32::init < enable_flash_prefetch < service_clock::verify`".to_string());
     }
 
-    // 4. RM0440 §7.2.17：AHB2 外设时钟门使能后必须哑回读 RCC.ahb2enr()
     let comp_code = strip_comments_source(bus_comp);
-    if !comp_code.contains("ahb2enr().read()") {
-        hits.push(
-            "software/bsp/src/motor/bus_comp.rs: 开启 DAC4EN 后缺少 RM0440 §7.2.17 `RCC.ahb2enr().read()` 回读"
-                .to_string(),
-        );
-    }
     let adc_code = strip_comments_source(bus_adc);
+    if !comp_code.contains("ahb2enr().read()") {
+        hits.push("software/bsp/src/motor/bus_comp.rs: 开启 DAC4EN 后缺少 RM0440 §7.2.17 `RCC.ahb2enr().read()` 回读".to_string());
+    }
     if !adc_code.contains("ahb2enr().read()") {
-        hits.push(
-            "software/bsp/src/motor/bus_adc.rs: 开启 ADC12EN/ADC345EN 后缺少 RM0440 §7.2.17 `RCC.ahb2enr().read()` 回读"
-                .to_string(),
-        );
+        hits.push("software/bsp/src/motor/bus_adc.rs: 开启 ADC12EN/ADC345EN 后缺少 RM0440 §7.2.17 `RCC.ahb2enr().read()` 回读".to_string());
     }
 
-    // 5. PRFTEN=1 @ 170 MHz 下的硬件建立延时下限（防退回依赖 4-WS 慢 Flash 的欠裕量常数）
-    // 5a. bus_adc::configure_adc: ADVREGEN >= 3_400 cyc (20 us), ADCAL->ADEN >= 170 cyc (1 us)
     let adc_cfg = adc_code.split("fn configure_adc(").nth(1).unwrap_or("");
     let adc_delays = extract_literal_delays(adc_cfg);
     if adc_delays.first().copied().unwrap_or(0) < 3_400 {
-        hits.push(format!(
-            "software/bsp/src/motor/bus_adc.rs: `configure_adc` ADVREGEN 建立延时 {:?} < 3,400 cyc（DS12288 20 µs 下限）",
-            adc_delays.first()
-        ));
+        hits.push(format!("software/bsp/src/motor/bus_adc.rs: `configure_adc` ADVREGEN 建立延时 {:?} < 3,400 cyc（DS12288 20 µs 下限）", adc_delays.first()));
     }
     if adc_delays.get(1).copied().unwrap_or(0) < 170 {
         hits.push(format!(
@@ -884,17 +592,13 @@ fn evaluate_rt_silicon_guards(
         ));
     }
 
-    // 5b. bus_comp::init_ovp: DAC4 wakeup >= 2_040 cyc (12 us), COMP6 start >= 850 cyc (5 us)
     let comp_init = comp_code.split("fn init_ovp(").nth(1).unwrap_or("");
     let comp_delays: Vec<u32> = extract_literal_delays(comp_init)
         .into_iter()
         .filter(|&d| d > 32)
         .collect();
     if comp_delays.first().copied().unwrap_or(0) < 2_040 {
-        hits.push(format!(
-            "software/bsp/src/motor/bus_comp.rs: DAC4 唤醒延时 {:?} < 2,040 cyc（DS12288 12 µs max）",
-            comp_delays.first()
-        ));
+        hits.push(format!("software/bsp/src/motor/bus_comp.rs: DAC4 唤醒延时 {:?} < 2,040 cyc（DS12288 12 µs max）", comp_delays.first()));
     }
     if comp_delays.get(1).copied().unwrap_or(0) < 850 {
         hits.push(format!(
@@ -903,27 +607,18 @@ fn evaluate_rt_silicon_guards(
         ));
     }
 
-    // 5c. bus_encoder: CS setup/hold >= 34 cyc (200 ns = 2x MT6701 100 ns min)
-    let enc_code = strip_comments_source(bus_enc);
-    let enc_delays = extract_literal_delays(&enc_code);
+    let enc_delays = extract_literal_delays(&strip_comments_source(bus_enc));
     if enc_delays.is_empty() || enc_delays.iter().any(|&d| d < 34) {
-        hits.push(format!(
-            "software/bsp/src/motor/bus_encoder.rs: MT6701 CS 建立/保持延时 {enc_delays:?} 低于 34 cyc（200 ns 下限）"
-        ));
+        hits.push(format!("software/bsp/src/motor/bus_encoder.rs: MT6701 CS 建立/保持延时 {enc_delays:?} 低于 34 cyc（200 ns 下限）"));
     }
 
-    // 5d. bus_pwm::enable: nSLEEP settle delay present and not shrunken below 1 ms
     let pwm_code = strip_comments_source(bus_pwm);
     let pwm_en = pwm_code.split("pub fn enable(").nth(1).unwrap_or("");
     if !(pwm_en.contains("cortex_m::asm::delay(SYS_CLK_HZ / 500)")
         || pwm_en.contains("cortex_m::asm::delay(SYS_CLK_HZ / 1_000)"))
     {
-        hits.push(
-            "software/bsp/src/motor/bus_pwm.rs: `Pwm::enable` 缺少 `>= 1 ms` (`SYS_CLK_HZ / 500` 或 `/ 1_000`) 的 nSLEEP 建立延时"
-                .to_string(),
-        );
+        hits.push("software/bsp/src/motor/bus_pwm.rs: `Pwm::enable` 缺少 `>= 1 ms` (`SYS_CLK_HZ / 500` 或 `/ 1_000`) 的 nSLEEP 建立延时".to_string());
     }
-
     hits
 }
 
@@ -931,7 +626,10 @@ fn evaluate_rt_silicon_guards(
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{find_newer_file, isr_body, line_has_allow_attr, line_has_static_mut_or_dyn};
+    use super::{
+        evaluate_dep_rule, evaluate_rt_silicon_guards, isr_body, line_has_allow_attr,
+        line_has_static_mut_or_dyn, newer_files, DEP_RULES,
+    };
 
     const SNIPPET: &[&str] = &[
         "    #[task(binds = TIM1_UP_TIM16, priority = 8, local = [current])]",
@@ -951,24 +649,17 @@ mod tests {
     #[test]
     fn isr_body_covers_only_the_tim1_task() {
         let (start, end) = isr_body(SNIPPET).expect("anchor must be found");
-        assert_eq!(start, 1);
-        assert_eq!(end, 6);
+        assert_eq!((start, end), (1, 6));
         assert!(SNIPPET[start..=end]
             .iter()
             .any(|l| l.contains("samples > 0")));
         assert!(!SNIPPET[start..=end].iter().any(|l| l.contains("monitor")));
-    }
-
-    #[test]
-    fn isr_body_requires_the_binds_anchor() {
-        let no_anchor = ["    fn current(cx: current::Context) {", "    }"];
-        assert!(isr_body(&no_anchor).is_none());
-
-        let unclosed = [
+        assert!(isr_body(&["    fn current(cx: current::Context) {", "    }"]).is_none());
+        assert!(isr_body(&[
             "    #[task(binds = TIM1_UP_TIM16)]",
-            "    fn current(cx: current::Context) {",
-        ];
-        assert!(isr_body(&unclosed).is_none());
+            "    fn current(cx: current::Context) {"
+        ])
+        .is_none());
     }
 
     #[test]
@@ -982,31 +673,26 @@ mod tests {
             "    #[task(priority = 1)]",
             "    async fn monitor(_cx: monitor::Context) {}",
         ];
-        let (start, end) = isr_body(&snippet).expect("comment braces must not close the body");
-        assert_eq!((start, end), (1, 4));
+        assert_eq!(isr_body(&snippet), Some((1, 4)));
     }
 
     #[test]
     fn dep_rule_catches_unlisted_direct_and_reverse_transitive_deps() {
-        use super::{evaluate_dep_rule, DEP_RULES};
-
-        let bsp_rule = DEP_RULES
-            .iter()
-            .find(|r| r.pkg == "bsp")
-            .expect("bsp rule present");
+        let bsp_rule = DEP_RULES.iter().find(|r| r.pkg == "bsp").expect("bsp rule");
         let fast_rule = DEP_RULES
             .iter()
             .find(|r| r.pkg == "foc-fast-core")
-            .expect("foc-fast-core rule present");
-
+            .expect("fast rule");
         let clean_direct = "bsp v0.1.0\ncontracts v0.1.0\ncortex-m v0.7.10\nembassy-stm32 v0.1.0\n";
         let clean_full = format!("{clean_direct}stm32-metapac v15.0.0\n");
         assert!(evaluate_dep_rule(bsp_rule, clean_direct, &clean_full).is_empty());
 
         let reverse_direct = format!("{clean_direct}algorithms v0.1.0\n");
         let reverse_full = format!("{clean_full}algorithms v0.1.0\nrtic v2.1.2\n");
-        let hits = evaluate_dep_rule(bsp_rule, &reverse_direct, &reverse_full);
-        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            evaluate_dep_rule(bsp_rule, &reverse_direct, &reverse_full).len(),
+            3
+        );
 
         let fast_clean = "foc-fast-core v0.1.0\ncontracts v0.1.0\n";
         assert!(evaluate_dep_rule(fast_rule, fast_clean, fast_clean).is_empty());
@@ -1020,7 +706,6 @@ mod tests {
         assert!(line_has_allow_attr("#[allow(clippy::indexing_slicing)]"));
         assert!(line_has_allow_attr("  #![allow(dead_code)]"));
         assert!(!line_has_allow_attr("// #[allow(clippy::unwrap_used)]"));
-
         assert_eq!(
             line_has_static_mut_or_dyn("static mut STATE: u32 = 0;"),
             Some("static mut")
@@ -1043,20 +728,14 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let src = dir.join("edited.rs");
         std::fs::write(&src, "pub fn f() {}\n").expect("write");
-
-        let stale_elf = SystemTime::now() - Duration::from_secs(60);
-        assert!(find_newer_file(stale_elf, std::slice::from_ref(&src)).is_some());
-
-        let fresh_elf = SystemTime::now() + Duration::from_secs(60);
-        assert!(find_newer_file(fresh_elf, std::slice::from_ref(&src)).is_none());
-
+        let now = SystemTime::now();
+        assert!(newer_files(now - Duration::from_secs(60), std::slice::from_ref(&src)).is_some());
+        assert!(newer_files(now + Duration::from_secs(60), std::slice::from_ref(&src)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rt_silicon_guards_pass_valid_config_and_catch_every_regression() {
-        use super::evaluate_rt_silicon_guards;
-
         let cargo = "[profile.release]\ndebug = 2\nlto = \"thin\"\ncodegen-units = 1\n";
         let clock = "pub fn enable_flash_prefetch(){ FLASH.acr().modify(|w| w.set_prften(true)); dsb(); isb(); }\npub fn verify() -> bool { FLASH.acr().read().prften() }\n";
         let main_rs = "fn init() { emergency_moe_off(); service_ccm::init_ccmram(); embassy_stm32::init(c); service_clock::enable_flash_prefetch(); service_clock::verify(); adc.take_sample_init(); FastLoop::new(); pwm.enable_update_irq(); }\n";
@@ -1064,10 +743,8 @@ mod tests {
         let comp = "fn init_ovp() { RCC.ahb2enr().modify(|w| w.0 |= 1); let _ = RCC.ahb2enr().read(); cortex_m::asm::delay(16); cortex_m::asm::delay(6_800); cortex_m::asm::delay(2_000); }\n";
         let enc = "cortex_m::asm::delay(60); cortex_m::asm::delay(60);\n";
         let pwm = "pub fn enable() { cortex_m::asm::delay(SYS_CLK_HZ / 500); }\n";
-
         assert!(evaluate_rt_silicon_guards(cargo, clock, main_rs, adc, comp, enc, pwm).is_empty());
 
-        // Regression: drop LTO, drop PRFTEN, drop RCC readback, shrink ADVREGEN/DAC4/CS delays, swap init_ccmram.
         let bad_cargo = "[profile.release]\ndebug = 2\n";
         let bad_clock = "pub fn verify() -> bool { true }\n";
         let bad_main = "fn init() { emergency_moe_off(); adc.take_sample_init(); service_ccm::init_ccmram(); embassy_stm32::init(c); service_clock::verify(); service_clock::enable_flash_prefetch(); FastLoop::new(); pwm.enable_update_irq(); }\n";
@@ -1077,7 +754,6 @@ mod tests {
             "fn init_ovp() { cortex_m::asm::delay(2_000); cortex_m::asm::delay(500); }\n";
         let bad_enc = "cortex_m::asm::delay(20);\n";
         let bad_pwm = "pub fn enable() {}\n";
-
         let hits = evaluate_rt_silicon_guards(
             bad_cargo, bad_clock, bad_main, bad_adc, bad_comp, bad_enc, bad_pwm,
         );

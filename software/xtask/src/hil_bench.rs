@@ -1,31 +1,21 @@
-//! 自动化实板 DWT 传感器（`cargo xtask bench` / `cargo xtask hil-bench`）。
+//! Guarded real-board DWT telemetry (`cargo xtask bench` / `hil-bench`).
 //!
-//! 受 [`crate::bench_guard::BenchGuard`] 保护（拒绝 sandbox 角色、持有本机单板 OS 互斥锁）。
-//! KA3005P 电源由人手工操作，本命令不控制串口电源。
-//!
-//! 仅允许在安全工况（默认 `MOE=0` 或无电机零矢量 `--enable-zero`）下执行：
-//! 1. 获取单板互斥锁并编译最终 Release ELF（`--locked`）计算 SHA-256；
-//! 2. 通过 `probe-rs run --no-catch-reset` 烧录并采集 RTT 汇总行；
-//! 3. 判定硬约束并写出结构化回执 `.scratch/hil/bench-receipt.json`（供 `tier` 校验）与
-//!    `.scratch/hil/bench.json`。
+//! Only safe states are allowed (default `MOE=0`, or no-motor zero vector with `--enable-zero`).
+//! It flashes the release ELF, captures the RTT summary, enforces hard bounds and writes the
+//! structured receipt consumed by `tier`. KA3005P power stays manual.
 
 use std::path::Path;
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bench_guard::BenchGuard;
 use crate::elf_audit::sha256_hex;
-use crate::policy::json_escape;
+use crate::support::{git, jobject, jstr};
 use crate::{cargo, chip_name, elf_path, TaskError};
 
-/// 默认采集超时（秒）：含烧录 ~4 s + 1 s 采样 + 余量。
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
-
-/// 供 `cargo xtask tier` 校验的机器生成实板回执路径。
 pub const BENCH_RECEIPT_PATH: &str = ".scratch/hil/bench-receipt.json";
 
-/// 从 `current errors=...` RTT 行解析出的实板 DWT 遥测样本。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BenchSample {
     pub adc_errors: u32,
@@ -37,108 +27,102 @@ pub struct BenchSample {
     pub ovp: u32,
     pub calib_steps: u32,
     pub calib_dropped: u32,
-    /// 三相 CCR 回读（`hil-enable-zero` 的零矢量判据；旧固件无此字段时为 `None`）。
+    /// Three-phase CCR readback (zero-vector proof; absent on older firmware).
     pub ccr: Option<[u16; 3]>,
-    /// 使能态零位自检：`mean(code) - 使用中的 offset`（毫 LSB）。
+    /// Enabled-state zero check: `mean(code) - used offset` in milli-LSB.
     pub zero_chk: Option<ZeroChk>,
 }
 
-/// `zero_chk` RTT 行：使能态均值与使用中零位的差（毫 LSB）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZeroChk {
     pub n: u32,
     pub d_milli: [i32; 3],
 }
 
-/// 入口：`cargo xtask bench|hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]`。
-pub fn run(args: &[String]) -> Result<(), TaskError> {
-    let mut enable_zero = false;
-    let mut max_cycles: Option<u32> = None;
-    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
-    let mut lock_wait_secs = 0u64;
+struct Receipt<'a> {
+    git_head: &'a str,
+    mode: &'a str,
+    elf_sha256: &'a str,
+    pass: bool,
+    timestamp_unix: u64,
+    max_cycles: Option<u32>,
+    log: &'a Path,
+}
 
-    let mut i = 0usize;
+fn usage() -> String {
+    "usage: cargo xtask bench|hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]".to_string()
+}
+
+pub fn run(args: &[String]) -> Result<(), TaskError> {
+    let (mut enable_zero, mut max_cycles, mut timeout_secs, mut lock_wait_secs) =
+        (false, None, DEFAULT_TIMEOUT_SECS, 0u64);
+    let mut i = 0;
     while i < args.len() {
+        let value = || {
+            args.get(i + 1)
+                .map(String::as_str)
+                .ok_or_else(|| TaskError::generic(usage()))
+        };
         match args[i].as_str() {
             "--enable-zero" => {
                 enable_zero = true;
                 i += 1;
             }
             "--max-cycles" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(TaskError::generic(usage()));
-                };
+                let raw = value()?;
                 max_cycles =
-                    Some(val.parse::<u32>().map_err(|_| {
-                        TaskError::generic(format!("invalid --max-cycles: `{val}`"))
+                    Some(raw.parse::<u32>().map_err(|_| {
+                        TaskError::generic(format!("invalid --max-cycles: `{raw}`"))
                     })?);
                 i += 2;
             }
             "--timeout-secs" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(TaskError::generic(usage()));
-                };
-                timeout_secs = val
-                    .parse::<u64>()
-                    .map_err(|_| TaskError::generic(format!("invalid --timeout-secs: `{val}`")))?;
+                let raw = value()?;
+                timeout_secs = raw
+                    .parse()
+                    .map_err(|_| TaskError::generic(format!("invalid --timeout-secs: `{raw}`")))?;
                 i += 2;
             }
             "--lock-wait-secs" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(TaskError::generic(usage()));
-                };
-                lock_wait_secs = val.parse::<u64>().map_err(|_| {
-                    TaskError::generic(format!("invalid --lock-wait-secs: `{val}`"))
+                let raw = value()?;
+                lock_wait_secs = raw.parse().map_err(|_| {
+                    TaskError::generic(format!("invalid --lock-wait-secs: `{raw}`"))
                 })?;
                 i += 2;
             }
             _ => return Err(TaskError::generic(usage())),
         }
     }
-
-    // 0. 角色检查 + 本机单板 OS 互斥锁（Drop 自动释放）。
     let _guard = BenchGuard::acquire(lock_wait_secs)?;
 
-    // 1. 仅允许安全工况构型：默认 MOE=0，或无电机零矢量 hil-enable-zero。
-    let mode = if enable_zero {
-        cargo(&[
-            "build",
-            "--release",
-            "--locked",
-            "--features",
-            "hil-enable-zero",
-        ])
-        .map_err(TaskError::generic)?;
-        "enable-zero"
+    let (mode, feature_args): (&str, &[&str]) = if enable_zero {
+        ("enable-zero", &["--features", "hil-enable-zero"])
     } else {
-        cargo(&["build", "--release", "--locked"]).map_err(TaskError::generic)?;
-        "safe-off"
+        ("safe-off", &[])
     };
+    cargo(&[&["build", "--release", "--locked"], feature_args].concat())
+        .map_err(TaskError::generic)?;
 
     let elf = elf_path().map_err(TaskError::generic)?;
-    let elf_bytes = std::fs::read(&elf)
+    let bytes = std::fs::read(&elf)
         .map_err(|e| TaskError::generic(format!("无法读取 ELF {}: {e}", elf.display())))?;
-    let sha256 = sha256_hex(&elf_bytes);
-    let sha16 = &sha256[..16];
-    let git_head = current_git_head().map_err(TaskError::generic)?;
-
+    let sha256 = sha256_hex(&bytes);
+    let git_head = git(Path::new("."), &["rev-parse", "HEAD"])
+        .map_err(TaskError::generic)?
+        .trim()
+        .to_string();
     let chip = chip_name().map_err(TaskError::generic)?;
     let log_dir = crate::scratch_hil_dir().map_err(TaskError::generic)?;
     let log_path = log_dir.join("bench.log");
     let _ = std::fs::remove_file(&log_path);
 
-    // 2. 启动 probe-rs run 烧录并从复位抓 RTT，检测到汇总行后立即优雅终止。
     let mut cmd = crate::probe_run_cmd(&chip, &log_path, &elf);
-
     let mut child = cmd.spawn().map_err(|e| {
         TaskError::generic(format!("无法启动 probe-rs（检查探针连接与 PATH）: {e}"))
     })?;
-
     let start = Instant::now();
-    let deadline = Duration::from_secs(timeout_secs);
     let mut parsed: Option<BenchSample> = None;
-
-    while start.elapsed() < deadline {
+    while start.elapsed() < Duration::from_secs(timeout_secs) {
         if let Ok(text) = std::fs::read_to_string(&log_path) {
             if let Some(sample) = parse_summary_log(&text) {
                 parsed = Some(sample);
@@ -147,8 +131,8 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
         }
         if let Ok(Some(status)) = child.try_wait() {
             if !status.success() {
-                let output = child.wait_with_output().ok();
-                let stderr = output
+                let stderr = child
+                    .wait_with_output()
                     .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
                     .unwrap_or_default();
                 return Err(TaskError::generic(format!(
@@ -159,7 +143,6 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
         }
         thread::sleep(Duration::from_millis(200));
     }
-
     let _ = child.kill();
     let _ = child.wait();
 
@@ -168,7 +151,6 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
             parsed = parse_summary_log(&text);
         }
     }
-
     let Some(mut sample) = parsed else {
         return Err(TaskError::generic(format!(
             "在 {timeout_secs} s 内未收到实板 `current errors=...` 汇总行（日志：{}）",
@@ -179,47 +161,58 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
         sample.zero_chk = parse_zero_chk(&text);
     }
 
-    // 3. 判定硬约束并输出标准 JSON + 结构化回执。
-    let mut fail_reasons: Vec<String> = Vec::new();
-    if sample.adc_errors > 0 {
-        fail_reasons.push(format!("adc_errors={} > 0", sample.adc_errors));
-    }
-    if sample.isr_overruns > 0 {
-        fail_reasons.push(format!("isr_overruns={} > 0", sample.isr_overruns));
-    }
-    if sample.isr_max > sample.isr_budget {
-        fail_reasons.push(format!(
-            "isr_max={} > isr_budget={}",
-            sample.isr_max, sample.isr_budget
-        ));
-    }
-    if let Some(cap) = max_cycles {
-        if sample.isr_max > cap {
-            fail_reasons.push(format!("isr_max={} > max_cycles={cap}", sample.isr_max));
+    let mut fail_reasons = Vec::new();
+    for (bad, reason) in [
+        (
+            sample.adc_errors > 0,
+            format!("adc_errors={} > 0", sample.adc_errors),
+        ),
+        (
+            sample.isr_overruns > 0,
+            format!("isr_overruns={} > 0", sample.isr_overruns),
+        ),
+        (
+            sample.isr_max > sample.isr_budget,
+            format!(
+                "isr_max={} > isr_budget={}",
+                sample.isr_max, sample.isr_budget
+            ),
+        ),
+        (
+            max_cycles.is_some_and(|cap| sample.isr_max > cap),
+            max_cycles
+                .map(|c| format!("isr_max={} > max_cycles={c}", sample.isr_max))
+                .unwrap_or_default(),
+        ),
+        (
+            sample.calib_dropped > 0,
+            format!("calib_dropped={} > 0", sample.calib_dropped),
+        ),
+    ] {
+        if bad {
+            fail_reasons.push(reason);
         }
     }
-    if sample.calib_dropped > 0 {
-        fail_reasons.push(format!("calib_dropped={} > 0", sample.calib_dropped));
-    }
-    if let Some(reason) = zero_vector_violation(enable_zero, sample.ccr) {
-        fail_reasons.push(reason);
-    }
-    if let Some(reason) = zero_offset_violation(enable_zero, sample.zero_chk.as_ref()) {
-        fail_reasons.push(reason);
-    }
+    fail_reasons.extend(zero_vector_violation(enable_zero, sample.ccr));
+    fail_reasons.extend(zero_offset_violation(enable_zero, sample.zero_chk.as_ref()));
 
     let pass = fail_reasons.is_empty();
-    let ts_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let receipt_json = format_receipt_json(
-        &git_head, mode, sha16, &sample, max_cycles, pass, ts_unix, &log_path,
-    );
-
-    let _ = std::fs::write(log_dir.join("bench.json"), &receipt_json);
-    let _ = std::fs::write(Path::new(BENCH_RECEIPT_PATH), &receipt_json);
-    println!("{receipt_json}");
+    let receipt = Receipt {
+        git_head: &git_head,
+        mode,
+        elf_sha256: &sha256[..16],
+        pass,
+        timestamp_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        max_cycles,
+        log: &log_path,
+    };
+    let json = format_receipt_json(&receipt, &sample);
+    let _ = std::fs::write(log_dir.join("bench.json"), &json);
+    let _ = std::fs::write(Path::new(BENCH_RECEIPT_PATH), &json);
+    println!("{json}");
 
     if pass {
         Ok(())
@@ -231,92 +224,57 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
     }
 }
 
-fn current_git_head() -> Result<String, String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|e| format!("cannot run git rev-parse HEAD: {e}"))?;
-    if !out.status.success() {
-        return Err("git rev-parse HEAD failed".to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn usage() -> String {
-    "usage: cargo xtask bench|hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]"
-        .to_string()
-}
-
-/// 空格分隔的 `key=value` RTT 字段（`errors=0 isr_max=...`）。
 fn keyed_tokens(line: &str) -> impl Iterator<Item = (&str, &str)> {
     line.split_whitespace()
         .filter_map(|tok| tok.split_once('='))
 }
 
-/// 从 RTT 日志文本中解析最后一条 `current errors=...` 汇总行。
+/// Last `current errors=...` RTT summary line.
 pub(crate) fn parse_summary_log(text: &str) -> Option<BenchSample> {
     let line = text.lines().rev().find(|l| l.contains("current errors="))?;
-    let mut adc_errors = None;
-    let mut isr_last = None;
-    let mut isr_max = None;
-    let mut isr_overruns = None;
-    let mut isr_budget = None;
-    let mut isr_count = None;
-    let mut ovp = None;
-    let mut calib_steps = None;
-    let mut calib_dropped = None;
+    let mut f = std::collections::BTreeMap::new();
     let mut ccr = None;
-
     for (k, v) in keyed_tokens(line) {
         match k {
-            "errors" => adc_errors = v.parse().ok(),
-            "isr_last" => isr_last = v.parse().ok(),
-            "isr_max" => isr_max = v.parse().ok(),
-            "isr_overruns" => isr_overruns = v.parse().ok(),
-            "isr_budget" => isr_budget = v.parse().ok(),
-            "isr_count" => isr_count = v.parse().ok(),
-            "ovp" => ovp = v.parse().ok(),
-            "calib_steps" => calib_steps = v.parse().ok(),
-            "calib_dropped" => calib_dropped = v.parse().ok(),
+            "errors" | "isr_last" | "isr_max" | "isr_overruns" | "isr_budget" | "isr_count"
+            | "ovp" | "calib_steps" | "calib_dropped" => {
+                f.insert(k, v.parse::<u32>().ok()?);
+            }
             "ccr" => ccr = parse_ccr(v),
             _ => {}
         }
     }
-
+    let get = |key: &str| f.get(key).copied();
     Some(BenchSample {
-        adc_errors: adc_errors?,
-        isr_last: isr_last?,
-        isr_max: isr_max?,
-        isr_overruns: isr_overruns?,
-        isr_budget: isr_budget?,
-        isr_count: isr_count?,
-        ovp: ovp?,
-        calib_steps: calib_steps?,
-        calib_dropped: calib_dropped?,
+        adc_errors: get("errors")?,
+        isr_last: get("isr_last")?,
+        isr_max: get("isr_max")?,
+        isr_overruns: get("isr_overruns")?,
+        isr_budget: get("isr_budget")?,
+        isr_count: get("isr_count")?,
+        ovp: get("ovp")?,
+        calib_steps: get("calib_steps")?,
+        calib_dropped: get("calib_dropped")?,
         ccr,
         zero_chk: None,
     })
 }
 
-/// 解析 `ccr=<a>,<b>,<c>`；任一字段非法则视为缺失。
 fn parse_ccr(text: &str) -> Option<[u16; 3]> {
     let mut it = text.split(',');
-    let a = it.next()?.parse().ok()?;
-    let b = it.next()?.parse().ok()?;
-    let c = it.next()?.parse().ok()?;
-    if it.next().is_some() {
-        return None;
-    }
-    Some([a, b, c])
+    let out = [
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+    ];
+    it.next().is_none().then_some(out)
 }
 
-/// `--enable-zero` 的机械判据：使能态均值与使用中的零位必须一致（B/C 的 |d| ≤ 2 LSB）。
+/// `--enable-zero` gate: the enabled-state mean must match the used offset (B/C `|d| <= 2 LSB`).
 ///
-/// 零位若在 `Trace::init`（DAC1 上电）之前采，B/C 会恒差 +7..+9 LSB，即控制环吃到
-/// +16..+20 mA 的假电流——与 18 mA 目标信号同量级。
-///
-/// A 相不参与门禁：它本身在 2031/2035/2048 多电平间逐拍跳变（σ≈5 LSB），单次标定
-/// 的均值天然有数 LSB 偏差，卡 2 LSB 只会把“测量噪声”判成故障。A 的 `d` 仍写进回执。
+/// A zero captured before `Trace::init` (DAC1 power) biases B/C by +7..+9 LSB = +16..+20 mA,
+/// the same magnitude as the 18 mA target. Phase A itself dithers over ~5 LSB, so its `d` is
+/// reported but not gated.
 pub(crate) fn zero_offset_violation(enable_zero: bool, zc: Option<&ZeroChk>) -> Option<String> {
     if !enable_zero {
         return None;
@@ -328,16 +286,14 @@ pub(crate) fn zero_offset_violation(enable_zero: bool, zc: Option<&ZeroChk>) -> 
         return Some(format!("zero_chk n={} < 1024，统计窗不足", zc.n));
     }
     let worst = zc.d_milli[1].abs().max(zc.d_milli[2].abs());
-    if worst > 2_000 {
-        return Some(format!(
-            "zero_chk B/C |d|={} mLSB > 2000（d={}/{}/{} mLSB）：零位标定态与采样态不一致",
-            worst, zc.d_milli[0], zc.d_milli[1], zc.d_milli[2]
-        ));
-    }
-    None
+    (worst > 2_000).then(|| {
+        format!(
+            "zero_chk B/C |d|={worst} mLSB > 2000（d={}/{}/{} mLSB）：零位标定态与采样态不一致",
+            zc.d_milli[0], zc.d_milli[1], zc.d_milli[2]
+        )
+    })
 }
 
-/// 解析最后一条 `zero_chk` 行（毫 LSB 整数，无浮点格式歧义）。
 pub(crate) fn parse_zero_chk(text: &str) -> Option<ZeroChk> {
     let line = text.lines().rev().find(|l| l.contains("zero_chk"))?;
     let mut n = None;
@@ -357,10 +313,7 @@ pub(crate) fn parse_zero_chk(text: &str) -> Option<ZeroChk> {
     })
 }
 
-/// `--enable-zero` 的机械判据：零矢量要求三相 CCR 相等（差 ≤ 1 个计数）。
-///
-/// 空载下电流环会对采样偏置积分，把“零矢量”跑成大电压矢量（实测占空比
-/// 0.20/0.52/0.80），采样窗随之失效；仅靠人看日志抓不到。
+/// `--enable-zero` gate: the three CCR values must agree within one count.
 pub(crate) fn zero_vector_violation(enable_zero: bool, ccr: Option<[u16; 3]>) -> Option<String> {
     if !enable_zero {
         return None;
@@ -368,72 +321,61 @@ pub(crate) fn zero_vector_violation(enable_zero: bool, ccr: Option<[u16; 3]>) ->
     let Some([a, b, c]) = ccr else {
         return Some("zero_vector_ccr 回读缺失（固件汇总行没有 ccr=）".to_string());
     };
-    let mut max = a;
-    let mut min = a;
-    for v in [b, c] {
-        if v > max {
-            max = v;
-        }
-        if v < min {
-            min = v;
-        }
-    }
-    if max - min > 1 {
-        return Some(format!(
-            "zero_vector_ccr 不一致: {a}/{b}/{c} (spread={})",
-            max - min
-        ));
-    }
-    None
+    let (max, min) = (*[a, b, c].iter().max()?, *[a, b, c].iter().min()?);
+    (max - min > 1).then(|| format!("zero_vector_ccr 不一致: {a}/{b}/{c} (spread={})", max - min))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn format_receipt_json(
-    git_head: &str,
-    mode: &str,
-    elf_sha256: &str,
-    s: &BenchSample,
-    max_cycles: Option<u32>,
-    pass: bool,
-    timestamp_unix: u64,
-    log_path: &Path,
-) -> String {
-    let cap_json = match max_cycles {
-        Some(v) => v.to_string(),
-        None => "null".to_string(),
-    };
-    let log_str = json_escape(&log_path.to_string_lossy().replace('\\', "/"));
-    let ccr_json = match s.ccr {
-        Some([a, b, c]) => format!("[{a}, {b}, {c}]"),
-        None => "null".to_string(),
-    };
-    let zero_chk_json = match &s.zero_chk {
-        Some(zc) => format!(
-            "{{\"n\": {}, \"d_milli\": [{}, {}, {}]}}",
-            zc.n, zc.d_milli[0], zc.d_milli[1], zc.d_milli[2]
-        ),
-        None => "null".to_string(),
-    };
-    format!(
-        "{{\n  \"git_head\": \"{}\",\n  \"mode\": \"{mode}\",\n  \"elf_sha256\": \"{elf_sha256}\",\n  \"pass\": {pass},\n  \"timestamp_utc\": {timestamp_unix},\n  \"max_cycles_cap\": {cap_json},\n  \"zero_vector_ccr\": {ccr_json},\n  \"zero_chk\": {zero_chk_json},\n  \"dwt\": {{\n    \"isr_last\": {},\n    \"isr_max\": {},\n    \"isr_overruns\": {},\n    \"isr_budget\": {},\n    \"isr_count\": {},\n    \"adc_errors\": {},\n    \"ovp\": {},\n    \"calib_steps\": {},\n    \"calib_dropped\": {}\n  }},\n  \"log\": \"{log_str}\"\n}}\n",
-        json_escape(git_head),
-        s.isr_last,
-        s.isr_max,
-        s.isr_overruns,
-        s.isr_budget,
-        s.isr_count,
-        s.adc_errors,
-        s.ovp,
-        s.calib_steps,
-        s.calib_dropped
-    )
+fn format_receipt_json(r: &Receipt<'_>, s: &BenchSample) -> String {
+    let cap = r.max_cycles.map_or("null".to_string(), |v| v.to_string());
+    let ccr = s
+        .ccr
+        .map_or("null".to_string(), |[a, b, c]| format!("[{a}, {b}, {c}]"));
+    let zero = s.zero_chk.as_ref().map_or("null".to_string(), |zc| {
+        jobject(&[
+            ("n", zc.n.to_string()),
+            (
+                "d_milli",
+                format!("[{}, {}, {}]", zc.d_milli[0], zc.d_milli[1], zc.d_milli[2]),
+            ),
+        ])
+        .trim_end()
+        .to_string()
+    });
+    let dwt = jobject(&[
+        ("isr_last", s.isr_last.to_string()),
+        ("isr_max", s.isr_max.to_string()),
+        ("isr_overruns", s.isr_overruns.to_string()),
+        ("isr_budget", s.isr_budget.to_string()),
+        ("isr_count", s.isr_count.to_string()),
+        ("adc_errors", s.adc_errors.to_string()),
+        ("ovp", s.ovp.to_string()),
+        ("calib_steps", s.calib_steps.to_string()),
+        ("calib_dropped", s.calib_dropped.to_string()),
+    ])
+    .trim_end()
+    .to_string();
+    jobject(&[
+        ("git_head", jstr(r.git_head)),
+        ("mode", jstr(r.mode)),
+        ("elf_sha256", jstr(r.elf_sha256)),
+        ("pass", r.pass.to_string()),
+        ("timestamp_utc", r.timestamp_unix.to_string()),
+        ("max_cycles_cap", cap),
+        ("zero_vector_ccr", ccr),
+        ("zero_chk", zero),
+        ("dwt", dwt),
+        ("log", jstr(&r.log.to_string_lossy().replace('\\', "/"))),
+    ])
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{format_receipt_json, parse_summary_log};
+    use super::{
+        format_receipt_json, parse_ccr, parse_summary_log, parse_zero_chk, zero_offset_violation,
+        zero_vector_violation, Receipt, ZeroChk,
+    };
     use crate::policy::parse_json;
 
     #[test]
@@ -443,25 +385,31 @@ mod tests {
 1.050931 [INFO ] current errors=0 isr_last=1704 isr_max=1830 isr_overruns=0 isr_budget=4250 isr_count=20013 ovp=0 calib_steps=19997 calib_dropped=0 recorder pre=512 post=1536 len=2048 total=3536 trigger=true locked=true stride=1 (main src/bin/main.rs:915)
 ";
         let s = parse_summary_log(log).expect("summary must parse");
-        assert_eq!(s.adc_errors, 0);
-        assert_eq!(s.isr_last, 1704);
-        assert_eq!(s.isr_max, 1830);
-        assert_eq!(s.isr_overruns, 0);
-        assert_eq!(s.isr_budget, 4250);
-        assert_eq!(s.isr_count, 20013);
-        assert_eq!(s.ovp, 0);
-        assert_eq!(s.calib_steps, 19997);
-        assert_eq!(s.calib_dropped, 0);
-
+        assert_eq!(
+            (
+                s.adc_errors,
+                s.isr_last,
+                s.isr_max,
+                s.isr_overruns,
+                s.isr_budget,
+                s.isr_count,
+                s.ovp,
+                s.calib_steps,
+                s.calib_dropped
+            ),
+            (0, 1704, 1830, 0, 4250, 20013, 0, 19997, 0)
+        );
         let receipt = format_receipt_json(
-            "c3f2729aff46bbdf20b9a9c5a52724ad279a2a3b",
-            "safe-off",
-            "cc0f2890ebd62972",
+            &Receipt {
+                git_head: "c3f2729aff46bbdf20b9a9c5a52724ad279a2a3b",
+                mode: "safe-off",
+                elf_sha256: "cc0f2890ebd62972",
+                pass: true,
+                timestamp_unix: 1_700_000_000,
+                max_cycles: None,
+                log: Path::new(".scratch/hil/bench.log"),
+            },
             &s,
-            None,
-            true,
-            1_700_000_000,
-            Path::new(".scratch/hil/bench.log"),
         );
         let parsed = parse_json(&receipt).expect("receipt json must parse");
         assert!(parsed.bool_field("pass").unwrap());
@@ -477,8 +425,6 @@ mod tests {
 
     #[test]
     fn enable_zero_requires_equal_three_phase_ccr() {
-        use super::{parse_ccr, zero_vector_violation};
-
         assert_eq!(parse_ccr("2125,2125,2125"), Some([2125, 2125, 2125]));
         assert_eq!(parse_ccr("2045,3394,856"), Some([2045, 3394, 856]));
         assert_eq!(parse_ccr("1,2"), None);
@@ -490,31 +436,33 @@ mod tests {
 
     #[test]
     fn zero_offset_gate_parses_milli_and_covers_b_c_only() {
-        use super::{parse_zero_chk, zero_offset_violation, ZeroChk};
-
         let text = "0.1 [INFO ] zero_chk n=20008 d_a_milli=6124 d_b_milli=54 d_c_milli=94 (main)";
         let zc = parse_zero_chk(text).expect("zero_chk must parse");
         assert_eq!(zc.n, 20008);
         assert_eq!(zc.d_milli, [6124, 54, 94]);
         assert_eq!(zero_offset_violation(false, Some(&zc)), None);
         assert_eq!(zero_offset_violation(true, Some(&zc)), None);
-
-        let boot_offset_used = ZeroChk {
-            n: 20008,
-            d_milli: [0, 7412, 9001],
-        };
-        assert!(zero_offset_violation(true, Some(&boot_offset_used)).is_some());
-        let short_window = ZeroChk {
-            n: 100,
-            d_milli: [0, 1, 1],
-        };
-        assert!(zero_offset_violation(true, Some(&short_window)).is_some());
+        assert!(zero_offset_violation(
+            true,
+            Some(&ZeroChk {
+                n: 20008,
+                d_milli: [0, 7412, 9001]
+            })
+        )
+        .is_some());
+        assert!(zero_offset_violation(
+            true,
+            Some(&ZeroChk {
+                n: 100,
+                d_milli: [0, 1, 1]
+            })
+        )
+        .is_some());
         assert!(zero_offset_violation(true, None).is_some());
     }
 
     #[test]
     fn rejects_incomplete_log_without_summary() {
-        let log = "0.000004 [INFO ] clock=ok (HSE 16M / PLL 170M)\n";
-        assert!(parse_summary_log(log).is_none());
+        assert!(parse_summary_log("0.000004 [INFO ] clock=ok (HSE 16M / PLL 170M)\n").is_none());
     }
 }
