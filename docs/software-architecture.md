@@ -64,7 +64,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.motor.protocol_trust` | `software/contracts/src/motor/protocol_trust.rs` | `lib` | impl | Trust 枚举；Unknown=0 |
 | `lib.motor.protocol_types` | `software/contracts/src/motor/protocol_types.rs` | `lib` | impl | 物理量与定点类型；无策略 |
 | `lib.motor.config_hw` | `software/contracts/src/motor/config_hw.rs` | `lib` | impl | 器件事实与电气硬约束；编译期断言 |
-| `lib.motor.protocol_calib` | `software/contracts/src/motor/protocol_calib.rs` | `lib` | impl | 标定档案 48 B 布局、CRC-32、A/B 选择；纯函数 |
+| `lib.motor.protocol_calib` | `software/contracts/src/motor/protocol_calib.rs` | `lib` | impl | 标定档案 64 B v2 布局、CRC-32、A/B 选择；纯函数 |
 | `lib.motor.protocol_safety` | `software/contracts/src/motor/protocol_safety.rs` | `lib` | impl | 标定快照/安全状态/跳闸原因/录波帧；纯值类型、无策略 |
 | `lib.joint.config_budget` | `software/contracts/src/joint/config_budget.rs` | `lib` | impl | 系统预算；只读 |
 | `lib.joint.service_contracts` | `software/contracts/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
@@ -132,7 +132,7 @@ software/contracts/            # 零依赖、零 unsafe、host+target 双用（�
   src/motor/protocol_trust.rs    #   Trust
   src/motor/protocol_types.rs    #   Duty / DqTarget / RawSample3 / PhaseCurrent / Mode
   src/motor/config_hw.rs         #   器件事实与电气硬约束（D_MAX、采样窗口、MT6701 位宽、Classic CAN 位定时）
-  src/motor/protocol_calib.rs    #   标定档案 48 B 布局、CRC-32、A/B 选择
+  src/motor/protocol_calib.rs    #   标定档案 64 B v2 布局、CRC-32、A/B 选择
   src/motor/protocol_safety.rs   #   ActiveCalibration / SafetyState / TripReason / RawTraceFrame
 
 software/bsp/                  # 唯一 unsafe 层（包名 bsp）[clock/pwm/adc/can/dwt/timebase/trace 已实现]

@@ -217,6 +217,10 @@ fn verify(rest: &[String]) -> Result<(), TaskError> {
         ),
         (
             "stack",
+            vec!["--crate".to_string(), "algorithms".to_string()],
+        ),
+        (
+            "stack",
             vec!["--crate".to_string(), "motor-safety".to_string()],
         ),
         ("hygiene", vec![]),
@@ -246,19 +250,21 @@ usage: cargo xtask <command> [args]
   verify [tier-args]
               run all software gates end-to-end (fmt-check, check, clippy, rel, size,
               test, doc, arch, audit [firmware + foc-fast-core + algorithms + motor-safety],
-              stack [firmware + foc-fast-core + motor-safety], hygiene, tier)
+              stack [firmware + foc-fast-core + algorithms + motor-safety], hygiene, tier)
   sandbox-check --allow <path>... [--base <ref>] [--max-retries <2|3>] [--crate <c>]
               Production Sandbox gate + mechanical circuit breaker (exit 42 on scope/Tier
               violation, exit 43 after repeated identical failures)
   circuit-reset
               clear .scratch/circuit-state.json lock (Adjudicator / human only)
-  orchestrate <full|explore|green> [...]
-              one-click exploration -> adjudication -> clean-room prod -> verify ratchet
-              (see `cargo xtask orchestrate help` and .scratch/orchestrate/<run>/REPORT.md)
-  scope-check --mode <prod|explore|adjudicator|merge> [--base <ref>] [--allow <p>]...
+  orchestrate <full|explore|probe|green> [...]
+              one-click read-only impact probe -> exploration -> adjudication -> clean-room
+              prod -> verify ratchet (see `cargo xtask orchestrate help` and
+              .scratch/orchestrate/<run>/REPORT.md)
+  scope-check --mode <prod|explore|probe|adjudicator|merge> [--base <ref>] [--allow <p>]...
               [--committed-only] [--allow-constitutional]
               enforce Tier-1 Physical Survival Lock, Tier-2 Oracle/Contract Lock,
-              Exploration isolation, and Adjudicator business-code read-only rule (exit 42)
+              read-only impact-probe isolation, Exploration isolation, agent read-only
+              bench receipt, and Adjudicator business-code read-only rule (exit 42)
   check       cargo check --locked            (firmware + root + xtask + bsp)
   build       cargo build --locked            (firmware, dev profile)
   rel         cargo build --release --locked  (firmware, acceptance profile)

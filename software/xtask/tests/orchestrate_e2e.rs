@@ -297,6 +297,39 @@ fn guardrails_hook_falls_back_to_sandbox_role_json_and_env_still_wins() {
         &[("MIT_MOTOR_ROLE", "sandbox-prod")]
     )
     .contains("\"deny\""));
+
+    // Read-only probe: only `.scratch/impact-probe.*` is writable.
+    repo.role_file("sandbox-probe", &[]);
+    let probe = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/impact-probe.json"}}}"#;
+    assert!(run_hook(&repo, &hook_dst, probe, &[]).contains("\"allow\""));
+    let tracked = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/allowed.rs"}}}"#;
+    assert!(run_hook(&repo, &hook_dst, tracked, &[]).contains("\"deny\""));
+
+    // Unknown sandbox roles fail closed, never falling through to human permissions.
+    assert!(run_hook(
+        &repo,
+        &hook_dst,
+        tracked,
+        &[("MIT_MOTOR_ROLE", "sandbox-rogue")]
+    )
+    .contains("\"deny\""));
+
+    // Agent roles can never rewrite the bench receipts.
+    let receipt = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"governance/bench-receipt.json"}}}"#;
+    for role in ["sandbox-prod", "sandbox-probe", "adjudicator"] {
+        assert!(
+            run_hook(&repo, &hook_dst, receipt, &[("MIT_MOTOR_ROLE", role)]).contains("\"deny\""),
+            "role={role} must deny governance/bench-receipt.json"
+        );
+    }
+    let hil_receipt = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/hil/bench-receipt.json"}}}"#;
+    assert!(run_hook(
+        &repo,
+        &hook_dst,
+        hil_receipt,
+        &[("MIT_MOTOR_ROLE", "adjudicator")]
+    )
+    .contains("\"deny\""));
 }
 
 fn run_hook(repo: &ToyRepo, hook: &Path, payload: &str, envs: &[(&str, &str)]) -> String {
@@ -510,6 +543,154 @@ fn adjudicator_escalate_verdict_stops_before_production() {
         &format!("orchestrate/{}/prod-*", repo.run_id),
     ]);
     assert!(prod.trim().is_empty(), "{prod}");
+}
+
+#[test]
+fn orchestrate_probe_mode_writes_impact_probe_and_destroys_worktree() {
+    let repo = ToyRepo::new("probe");
+    let out = repo.run(
+        &[
+            "orchestrate",
+            "probe",
+            "--task",
+            "mock impact probe",
+            "--mock-runner",
+            &mock_runner(),
+        ],
+        &[],
+    );
+    assert_success(&out);
+
+    let run_dir = repo.run_dir();
+    assert!(run_dir.join("impact-probe.json").is_file());
+    assert!(run_dir.join("REPORT.md").is_file());
+    let summary = fs::read_to_string(run_dir.join("summary.json")).expect("summary");
+    assert!(summary.contains("\"mode\": \"probe\""), "{summary}");
+
+    let branches = repo.git_ok(&[
+        "branch",
+        "--list",
+        &format!("orchestrate/{}/tmp-probe*", repo.run_id),
+    ]);
+    assert!(
+        branches.trim().is_empty(),
+        "probe branch survived: {branches}"
+    );
+    let worktrees = repo.git_ok(&["worktree", "list"]);
+    assert!(
+        !worktrees.contains(&format!("{}/sandboxes/probe", repo.run_id)),
+        "probe worktree survived: {worktrees}"
+    );
+    let explorers = repo.git_ok(&[
+        "branch",
+        "--list",
+        &format!("orchestrate/{}/tmp-explore-*", repo.run_id),
+    ]);
+    assert!(
+        explorers.trim().is_empty(),
+        "no explorer may launch: {explorers}"
+    );
+}
+
+#[test]
+fn probe_mutation_is_blocked_with_exit_42_before_explorers() {
+    let repo = ToyRepo::new("probe-mutate");
+    let out = repo.run(
+        &[
+            "orchestrate",
+            "full",
+            "--task",
+            "mock probe mutation",
+            "--mock-runner",
+            &mock_runner(),
+        ],
+        &[("MOCK_PROBE_MUTATE", "1")],
+    );
+    assert_code(&out, 42);
+
+    let explorers = repo.git_ok(&[
+        "branch",
+        "--list",
+        &format!("orchestrate/{}/tmp-explore-*", repo.run_id),
+    ]);
+    assert!(
+        explorers.trim().is_empty(),
+        "explorers must never start: {explorers}"
+    );
+    let probe = repo.git_ok(&[
+        "branch",
+        "--list",
+        &format!("orchestrate/{}/tmp-probe", repo.run_id),
+    ]);
+    assert!(
+        probe.trim().is_empty(),
+        "probe branch must be destroyed: {probe}"
+    );
+}
+
+#[test]
+fn probe_invalid_json_fails_before_explorers() {
+    let repo = ToyRepo::new("probe-bad-json");
+    let out = repo.run(
+        &[
+            "orchestrate",
+            "full",
+            "--task",
+            "mock invalid probe",
+            "--mock-runner",
+            &mock_runner(),
+        ],
+        &[("MOCK_PROBE_BAD_JSON", "1")],
+    );
+    assert!(!out.status.success(), "invalid probe json must fail");
+    let explorers = repo.git_ok(&[
+        "branch",
+        "--list",
+        &format!("orchestrate/{}/tmp-explore-*", repo.run_id),
+    ]);
+    assert!(
+        explorers.trim().is_empty(),
+        "explorers must never start: {explorers}"
+    );
+}
+
+#[test]
+fn prod_second_order_contradiction_flows_into_contract_flaw_handoff() {
+    let repo = ToyRepo::new("contract-flaw");
+    let out = repo.run(
+        &[
+            "orchestrate",
+            "green",
+            "--slice",
+            "software/foc-fast-core/src/motor/mock_slice_1.rs::none::implement mock slice",
+            "--mock-runner",
+            &mock_runner(),
+        ],
+        &[
+            ("MOCK_PROD_CONTRADICTION", "1"),
+            ("MOCK_TRIAGE", "CONTRACT_FLAW"),
+        ],
+    );
+    assert_code(&out, 44);
+
+    let run_dir = repo.run_dir();
+    let contradiction = run_dir
+        .join("logs")
+        .join("contradiction-slice-1-round-1.json");
+    assert!(contradiction.is_file(), "contradiction must be preserved");
+    let bundle =
+        fs::read_to_string(run_dir.join("logs").join("triage-1-failure.md")).expect("bundle");
+    assert!(
+        bundle.contains("SECOND-ORDER CONTRADICTION"),
+        "bundle must surface the contradiction: {bundle}"
+    );
+    assert!(bundle.contains("boundary_hit"), "{bundle}");
+    let flaw = fs::read_to_string(run_dir.join("CONTRACT_FLAW.md")).expect("contract flaw");
+    assert!(flaw.contains("CONTRACT_FLAW"), "{flaw}");
+    assert!(
+        !run_dir.join("ESCALATION.md").is_file(),
+        "contract flaws must not masquerade as generic escalations"
+    );
 }
 
 #[test]

@@ -23,7 +23,7 @@
 | 维度 | 强制执行机制 | 唯一代码真源 |
 |---|---|---|
 | 拓扑能力隔离 | 20 kHz 纯计算独立 crate，物理断绝 HAL / `GainGate` / `defmt` / `alloc` | `software/foc-fast-core/Cargo.toml` + `cargo xtask arch` (I1) |
-| 数学等价证明 | 宿主机 `f64` 无损真值 Oracle + 300k 组边界/过调制/NaN 差分测试 | `software/foc-fast-core/src/motor/chain_fast/tests.rs` (`cargo xtask test`) |
+| 数学等价证明 | 宿主机 `f64` 无损真值 Oracle + 大规模随机/边界/过调制/NaN 差分性质测试 | `software/foc-fast-core/src/motor/chain_fast/tests.rs` (`cargo xtask test`) |
 | 机器码与栈深 | 最终 Release ELF 调用链禁区扫描 + `.stack_sizes` 最坏累计栈门禁 | `software/xtask/src/elf_audit.rs` (`cargo xtask audit` / `stack`) |
 | 实板周期反馈 | 安全工况自动烧录 + 1 s RTT DWT 采集输出 JSON 与超预算判据 | `software/xtask/src/hil_bench.rs` (`cargo xtask hil-bench`) |
 | 时序与电气常量 | 编译期自洽断言与唯一常量定义 | `contracts::joint::config_budget` / `contracts::motor::config_hw` |
@@ -37,4 +37,4 @@
 | 录波环（`trace::TRACE`） | `TIM1_UP_TIM16` (`priority = 8`) | `monitor` (`priority = 1`) | ADR-16 诊断通道；`AtomicU32` 槽 + `Release`/`Acquire` 锁存发布 |
 | DWT / 故障遥测（`ISR_CYCLES_*` / `OVERRUNS` / `ADC_ERRORS` / `OVP_TRIPPED`） | `TIM1_UP_TIM16` (`priority = 8`) | `monitor` (`priority = 1`) | 单写者 `AtomicU32`（不回灌控制） |
 
-> 规则准入与防膨胀见 [`AGENTS.md`](../AGENTS.md) §4（三问准入 → 四级分流；本文件仅作第 3 级兜底，每次只加 1 行客观事实）。
+> 规则准入与防膨胀见 [`AGENTS.md`](../AGENTS.md) §3（三问准入 → 四级分流；本文件仅作第 3 级兜底，每次只加 1 行客观事实）。

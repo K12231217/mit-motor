@@ -80,6 +80,13 @@ impl SandboxRole {
     }
 }
 
+/// Sandbox roles the orchestrator may stamp; anything else starting with `sandbox` must fail closed.
+pub const KNOWN_SANDBOX_ROLES: [&str; 3] = ["sandbox-prod", "sandbox-explore", "sandbox-probe"];
+
+pub fn is_known_sandbox_role(role: &str) -> bool {
+    KNOWN_SANDBOX_ROLES.contains(&role)
+}
+
 /// Split a comma/semicolon separated allowlist into normalized repo paths.
 pub fn parse_path_list(raw: &str) -> Vec<String> {
     raw.split([',', ';'])

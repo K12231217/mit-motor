@@ -29,12 +29,15 @@ const DEFAULT_TRIAGE_ROUNDS: u64 = 2;
 const TRIAGE_JSON: &str = ".scratch/triage.json";
 const VERDICT_JSON: &str = ".scratch/verdict.json";
 const CONCLUSION_JSON: &str = ".scratch/conclusion.json";
+const IMPACT_PROBE_JSON: &str = ".scratch/impact-probe.json";
+const CONTRADICTION_JSON: &str = ".scratch/contradiction.json";
 const MAX_LOG_TAIL: usize = 6000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Full,
     Explore,
+    Probe,
     Green,
 }
 
@@ -43,6 +46,7 @@ impl Mode {
         match self {
             Mode::Full => "full",
             Mode::Explore => "explore",
+            Mode::Probe => "probe",
             Mode::Green => "green",
         }
     }
@@ -169,6 +173,7 @@ struct SliceRun {
     ok: bool,
     failure: String,
     log: PathBuf,
+    contradiction: Option<PathBuf>,
 }
 
 struct Verdict {
@@ -176,6 +181,7 @@ struct Verdict {
     rationale: String,
     escalation_reason: String,
     slices: Vec<SliceSpec>,
+    preset_red_lines: Vec<String>,
 }
 
 impl Verdict {
@@ -200,11 +206,30 @@ impl Verdict {
             .and_then(Json::as_array)
             .map(parse_slice_specs)
             .unwrap_or_default();
+        let preset_red_lines = json
+            .get("preset_red_lines")
+            .and_then(Json::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Json::as_str)
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if outcome == "PASS" && preset_red_lines.is_empty() {
+            return Err(
+                "PASS verdict requires a non-empty `preset_red_lines` contract red-line list"
+                    .to_string(),
+            );
+        }
         Ok(Self {
             outcome,
             rationale,
             escalation_reason,
             slices,
+            preset_red_lines,
         })
     }
 }
@@ -213,6 +238,7 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
     let (mode, rest) = match args.first().map(String::as_str) {
         Some("full") => (Mode::Full, &args[1..]),
         Some("explore") => (Mode::Explore, &args[1..]),
+        Some("probe") => (Mode::Probe, &args[1..]),
         Some("green") => (Mode::Green, &args[1..]),
         Some("help" | "-h" | "--help") => {
             println!("{}", usage_text());
@@ -220,7 +246,7 @@ pub fn run(args: &[String]) -> Result<(), TaskError> {
         }
         Some(other) => {
             return Err(TaskError::generic(format!(
-                "unknown orchestrate mode `{other}` (expected full|explore|green)\n{}",
+                "unknown orchestrate mode `{other}` (expected full|explore|probe|green)\n{}",
                 usage_text()
             )))
         }
@@ -292,23 +318,140 @@ impl Ctx {
         println!("orchestrate: artifacts at {}", self.run_dir.display());
 
         match self.opts.mode {
+            Mode::Probe => {
+                let probe = self.probe_stage()?;
+                self.write_probe_report(&probe)?;
+                println!(
+                    "orchestrate: probe complete (read-only impact surface mapped; no explorers launched)"
+                );
+                Ok(())
+            }
             Mode::Full => {
-                let conclusions = self.exploration_stage()?;
-                let verdict = self.adjudicator_stage(&conclusions)?;
-                self.production_stage(verdict.slices)
+                let probe = self.probe_stage()?;
+                let conclusions = self.exploration_stage(&probe)?;
+                let verdict = self.adjudicator_stage(&conclusions, &probe)?;
+                let Verdict {
+                    slices,
+                    preset_red_lines,
+                    ..
+                } = verdict;
+                self.production_stage(slices, &preset_red_lines, Some(probe.as_path()))
             }
             Mode::Explore => {
-                let conclusions = self.exploration_stage()?;
-                let verdict = self.adjudicator_stage(&conclusions)?;
+                let probe = self.probe_stage()?;
+                let conclusions = self.exploration_stage(&probe)?;
+                let verdict = self.adjudicator_stage(&conclusions, &probe)?;
                 self.write_explore_report(&conclusions, &verdict)?;
                 println!("orchestrate: explore complete (contract frozen; no clean-room prod)");
                 Ok(())
             }
-            Mode::Green => self.production_stage(self.opts.slices.clone()),
+            Mode::Green => self.production_stage(self.opts.slices.clone(), &[], None),
         }
     }
 
-    fn exploration_stage(&self) -> Result<Vec<PathBuf>, TaskError> {
+    /// Stage 0: mandatory read-only impact-surface probe. Mutations trip exit 42 and destroy
+    /// the probe worktree before any explorer can launch.
+    fn probe_stage(&self) -> Result<PathBuf, TaskError> {
+        println!("orchestrate: stage 0 — read-only impact-surface probe");
+        let branch = format!("orchestrate/{}/tmp-probe", self.run_id);
+        let path = self.sandboxes_dir().join("probe");
+        self.reset_sandbox(&path, &branch, &self.base_ref, "sandbox-probe", &[])
+            .map_err(TaskError::generic)?;
+        let scratch = path.join(".scratch");
+        std::fs::create_dir_all(&scratch)
+            .map_err(|e| TaskError::generic(format!("cannot create {}: {e}", scratch.display())))?;
+        let prompt = self
+            .write_prompt(
+                "probe.md",
+                &probe_prompt(&self.opts.task, &path, &self.run_dir, &self.base_ref),
+            )
+            .map_err(TaskError::generic)?;
+        let log = self.log_path("probe.log");
+        let target = self.slot_target(89);
+        let result = self
+            .invoke_agent(&AgentCall {
+                role: "sandbox-probe",
+                worktree: &path,
+                allow: &[],
+                phase: "probe",
+                prompt: &prompt,
+                model: None,
+                round: 0,
+                slice_id: None,
+                log: &log,
+                target: &target,
+            })
+            .map_err(TaskError::generic)?;
+        if !result.success {
+            self.remove_worktree(&path, Some(&branch))
+                .map_err(TaskError::generic)?;
+            return Err(TaskError::generic(format!(
+                "impact probe agent failed: {}",
+                result.log_tail
+            )));
+        }
+
+        let args = [
+            "scope-check",
+            "--mode",
+            "probe",
+            "--base",
+            self.base_ref.as_str(),
+        ];
+        let gate = self
+            .run_xtask(&XtaskCall {
+                worktree: &path,
+                args: &args,
+                role: "sandbox-probe",
+                allow: &[],
+                target: &target,
+                log: &log,
+                header: "scope-check read-only impact probe",
+            })
+            .map_err(TaskError::generic)?;
+        if !gate.success {
+            self.remove_worktree(&path, Some(&branch))
+                .map_err(TaskError::generic)?;
+            return Err(gate_error(gate, "PROBE_SCOPE_VIOLATION"));
+        }
+
+        let source = path.join(IMPACT_PROBE_JSON);
+        let text = match std::fs::read_to_string(&source) {
+            Ok(text) => text,
+            Err(e) => {
+                let _ = self.remove_worktree(&path, Some(&branch));
+                return Err(TaskError::generic(format!(
+                    "probe did not write {IMPACT_PROBE_JSON}: {e}"
+                )));
+            }
+        };
+        let summary = match validate_impact_probe(&text) {
+            Ok(summary) => summary,
+            Err(e) => {
+                let _ = self.remove_worktree(&path, Some(&branch));
+                return Err(TaskError::generic(format!(
+                    "invalid {IMPACT_PROBE_JSON}: {e}"
+                )));
+            }
+        };
+        let dest = self.run_dir.join("impact-probe.json");
+        std::fs::copy(&source, &dest).map_err(|e| {
+            TaskError::generic(format!(
+                "cannot copy impact probe to {}: {e}",
+                dest.display()
+            ))
+        })?;
+        let md = path.join(".scratch").join("impact-probe.md");
+        if md.is_file() {
+            let _ = std::fs::copy(&md, self.run_dir.join("impact-probe.md"));
+        }
+        self.remove_worktree(&path, Some(&branch))
+            .map_err(TaskError::generic)?;
+        println!("orchestrate: impact probe — {summary}");
+        Ok(dest)
+    }
+
+    fn exploration_stage(&self, impact_probe: &Path) -> Result<Vec<PathBuf>, TaskError> {
         let count = self.opts.explorers;
         println!("orchestrate: stage 1 — {count} parallel blind explorer(s)");
         let mut preps = Vec::new();
@@ -338,6 +481,7 @@ impl Ctx {
                         &path,
                         &self.run_dir,
                         &self.base_ref,
+                        impact_probe,
                     ),
                 )
                 .map_err(TaskError::generic)?;
@@ -470,7 +614,11 @@ impl Ctx {
         Ok(copied)
     }
 
-    fn adjudicator_stage(&self, conclusions: &[PathBuf]) -> Result<Verdict, TaskError> {
+    fn adjudicator_stage(
+        &self,
+        conclusions: &[PathBuf],
+        impact_probe: &Path,
+    ) -> Result<Verdict, TaskError> {
         if conclusions.is_empty() {
             return Err(TaskError::generic(
                 "no exploration conclusions were extracted".to_string(),
@@ -485,7 +633,13 @@ impl Ctx {
         let prompt = self
             .write_prompt(
                 "adjudicator.md",
-                &adjudicator_prompt(&self.opts.task, &path, &self.run_dir, &self.base_ref),
+                &adjudicator_prompt(
+                    &self.opts.task,
+                    &path,
+                    &self.run_dir,
+                    &self.base_ref,
+                    impact_probe,
+                ),
             )
             .map_err(TaskError::generic)?;
         let log = self.log_path("adjudicator.log");
@@ -592,7 +746,12 @@ impl Ctx {
         }
     }
 
-    fn production_stage(&self, slices: Vec<SliceSpec>) -> Result<(), TaskError> {
+    fn production_stage(
+        &self,
+        slices: Vec<SliceSpec>,
+        red_lines: &[String],
+        impact_probe: Option<&Path>,
+    ) -> Result<(), TaskError> {
         validate_slices(&slices).map_err(TaskError::generic)?;
         println!(
             "orchestrate: stage 3 — {} clean-room prod sandbox(es)",
@@ -600,7 +759,8 @@ impl Ctx {
         );
         let contract_ref = self.contract_base();
 
-        let mut runs = self.launch_slices(&slices, &contract_ref, 1, None)?;
+        let mut runs =
+            self.launch_slices(&slices, &contract_ref, red_lines, impact_probe, 1, None)?;
         let mut triage_attempt = 1u64;
 
         loop {
@@ -628,7 +788,7 @@ impl Ctx {
 
             let mut verify_failed = false;
             if failure_reasons.is_empty() {
-                let result = self.verify_candidate(&candidate, attempt)?;
+                let result = self.verify_candidate(&candidate, attempt, &contract_ref)?;
                 if !result.success {
                     verify_failed = true;
                     failure_reasons.push(format!("integration verify failed: {}", result.log_tail));
@@ -699,12 +859,18 @@ impl Ctx {
                     )
                     .map_err(TaskError::generic)?;
                     let spec = run.spec.clone();
-                    let rerun =
-                        self.launch_slice(&spec, &contract_ref, attempt + 1, Some(&guidance))?;
+                    let rerun = self.launch_slice(
+                        &spec,
+                        &contract_ref,
+                        red_lines,
+                        impact_probe,
+                        attempt + 1,
+                        Some(&guidance),
+                    )?;
                     *run = rerun;
                 }
-                TriageAction::Escalate { .. } => {
-                    unreachable!("triage returns TaskError for escalation")
+                TriageAction::Escalate { .. } | TriageAction::ContractFlaw { .. } => {
+                    unreachable!("triage returns TaskError for escalation and contract flaws")
                 }
             }
             triage_attempt += 1;
@@ -715,13 +881,15 @@ impl Ctx {
         &self,
         slices: &[SliceSpec],
         base: &str,
+        red_lines: &[String],
+        impact_probe: Option<&Path>,
         round: u64,
         guidance: Option<&str>,
     ) -> Result<Vec<SliceRun>, TaskError> {
         let mut preps = Vec::new();
         for spec in slices {
             preps.push(
-                self.prepare_slice(spec, base, round, guidance)
+                self.prepare_slice(spec, base, red_lines, impact_probe, round, guidance)
                     .map_err(TaskError::generic)?,
             );
         }
@@ -767,6 +935,8 @@ impl Ctx {
         &self,
         spec: &SliceSpec,
         base: &str,
+        red_lines: &[String],
+        impact_probe: Option<&Path>,
         round: u64,
         guidance: Option<&str>,
     ) -> Result<ProdPrep, String> {
@@ -775,7 +945,15 @@ impl Ctx {
         self.reset_sandbox(&path, &branch, base, "sandbox-prod", &spec.allow_paths)?;
         let prompt = self.write_prompt(
             &format!("prod-{}-round-{round}.md", spec.id),
-            &prod_prompt(&self.opts.task, spec, round, guidance, base),
+            &prod_prompt(
+                &self.opts.task,
+                spec,
+                round,
+                guidance,
+                base,
+                red_lines,
+                impact_probe,
+            ),
         )?;
         let log = self.log_path(&format!("prod-{}-round-{round}.log", spec.id));
         Ok(ProdPrep {
@@ -793,11 +971,13 @@ impl Ctx {
         &self,
         spec: &SliceSpec,
         base: &str,
+        red_lines: &[String],
+        impact_probe: Option<&Path>,
         round: u64,
         guidance: Option<&str>,
     ) -> Result<SliceRun, TaskError> {
         let prep = self
-            .prepare_slice(spec, base, round, guidance)
+            .prepare_slice(spec, base, red_lines, impact_probe, round, guidance)
             .map_err(TaskError::generic)?;
         self.execute_slice(&prep).map_err(TaskError::generic)
     }
@@ -823,6 +1003,8 @@ impl Ctx {
             &prep.path,
             &format!("orchestrate: prod {} round {}", prep.spec.id, prep.round),
         )?;
+
+        let contradiction = self.preserve_contradiction(&prep.path, &prep.spec.id, prep.round);
 
         let mut failure = String::new();
         if !agent.success {
@@ -923,7 +1105,27 @@ impl Ctx {
             ok: failure.is_empty(),
             failure,
             log,
+            contradiction,
         })
+    }
+
+    /// Copy a second-order contradiction out of a dying slice worktree before triage.
+    fn preserve_contradiction(
+        &self,
+        worktree: &Path,
+        slice_id: &str,
+        round: u64,
+    ) -> Option<PathBuf> {
+        let source = worktree.join(CONTRADICTION_JSON);
+        if !source.is_file() {
+            return None;
+        }
+        let dest = self.log_path(&format!("contradiction-{slice_id}-round-{round}.json"));
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::copy(&source, &dest).ok()?;
+        Some(dest)
     }
 
     /// 生产/验证阶段的基线：full 模式是冻结的 contract 分支，其余模式是调用基线。
@@ -966,7 +1168,12 @@ impl Ctx {
         Ok(())
     }
 
-    fn verify_candidate(&self, candidate: &Path, round: u64) -> Result<CmdResult, TaskError> {
+    fn verify_candidate(
+        &self,
+        candidate: &Path,
+        round: u64,
+        contract_ref: &str,
+    ) -> Result<CmdResult, TaskError> {
         let target = self.slot_target(91);
         let log = self.log_path(&format!("verify-round-{round}.log"));
         let header = format!("verify attempt {round}");
@@ -1042,7 +1249,7 @@ impl Ctx {
         }
         self.run_xtask(&XtaskCall {
             worktree: candidate,
-            args: &["verify"],
+            args: &["verify", contract_ref],
             role: "adjudicator",
             allow: &[],
             target: &target,
@@ -1155,6 +1362,21 @@ impl Ctx {
                         "triage requested unknown slice `{slice_id}`"
                     )));
                 }
+            }
+            TriageAction::ContractFlaw { reason, details } => {
+                let body = format!(
+                    "Triage adjudicator flagged a second-order contract contradiction after round {round}.\n\n\
+                     The slice honoured `allow_paths` and stopped instead of breaching the frozen contract.\n\n\
+                     Reason: {reason}\n\n{details}"
+                );
+                self.write_contract_flaw(reason, &body)
+                    .map_err(TaskError::generic)?;
+                self.remove_worktree(&path, None)
+                    .map_err(TaskError::generic)?;
+                return Err(TaskError::with_code(
+                    EXIT_CONSTITUTIONAL,
+                    format!("CONTRACT_FLAW_ESCALATION: {reason}"),
+                ));
             }
             TriageAction::Escalate { reason, details } => {
                 let text = format!(
@@ -1318,6 +1540,33 @@ impl Ctx {
             .map_err(|e| format!("cannot write summary.json: {e}"))
     }
 
+    fn write_probe_report(&self, impact_probe: &Path) -> Result<(), TaskError> {
+        let body = format!(
+            "# Orchestrate probe report — {}\n\n\
+             - status: **PROBE_PASS**\n\
+             - mode: `probe`\n\
+             - base: `{}`\n\
+             - impact probe: `{}`\n\
+             - artifacts: `{}`\n\n\
+             Read-only impact-surface probe complete. No explorer or prod sandbox was launched.\n",
+            self.run_id,
+            self.base_ref,
+            impact_probe.display(),
+            self.run_dir.display(),
+        );
+        std::fs::write(self.run_dir.join("REPORT.md"), body)
+            .map_err(|e| TaskError::generic(format!("cannot write REPORT.md: {e}")))?;
+        let summary = format!(
+            "{{\n  \"run_id\": \"{}\",\n  \"status\": \"PROBE_PASS\",\n  \"mode\": \"probe\",\n  \
+             \"base\": \"{}\",\n  \"impact_probe\": \"{}\"\n}}\n",
+            json_escape(&self.run_id),
+            json_escape(&self.base_ref),
+            json_escape(&impact_probe.to_string_lossy()),
+        );
+        std::fs::write(self.run_dir.join("summary.json"), summary)
+            .map_err(|e| TaskError::generic(format!("cannot write summary.json: {e}")))
+    }
+
     fn write_explore_report(
         &self,
         conclusions: &[PathBuf],
@@ -1373,12 +1622,24 @@ impl Ctx {
         );
         for run in runs {
             body.push_str(&format!(
-                "### `{}` — {}\n\nbranch `{}`, allow `{}`\n\n```\n{}\n```\n\n",
+                "### `{}` — {}\n\nbranch `{}`, allow `{}`\n\n",
                 run.spec.id,
                 if run.ok { "PASS" } else { "FAIL" },
                 run.branch,
                 run.spec.allow_paths.join(","),
-                read_tail(&run.log, MAX_LOG_TAIL),
+            ));
+            if let Some(contradiction) = &run.contradiction {
+                body.push_str(&format!(
+                    "## ⚠ SECOND-ORDER CONTRADICTION — slice `{}`\n\n\
+                     The slice stopped at the frozen contract boundary instead of breaching \
+                     `allow_paths`:\n\n```json\n{}\n```\n\n",
+                    run.spec.id,
+                    read_tail(contradiction, 4_000),
+                ));
+            }
+            body.push_str(&format!(
+                "```\n{}\n```\n\n",
+                read_tail(&run.log, MAX_LOG_TAIL)
             ));
             if !run.ok {
                 let stat = git_output(
@@ -1404,6 +1665,29 @@ impl Ctx {
         let path = self.log_path(&format!("triage-{round}-failure.md"));
         std::fs::write(&path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         Ok(path)
+    }
+
+    fn write_contract_flaw(&self, reason: &str, details: &str) -> Result<(), String> {
+        let body = format!(
+            "# CONTRACT_FLAW — {}\n\n\
+             A second-order contradiction breached the frozen contract boundary. \
+             Human Owner adjudication is required.\n\n\
+             - reason: **{}**\n\
+             - base: `{}`\n\
+             - artifacts: `{}`\n\n\
+             ## Evidence\n\n{}\n\n\
+             ## Recommended action\n\n\
+             Re-open the Exploration Lane with the contradiction as the task, or revise the \
+             internal contract / `governance/quotas.json` explicitly. Do not re-dispatch the \
+             same slice against an unchanged contract.\n",
+            self.run_id,
+            reason,
+            self.base_ref,
+            self.run_dir.display(),
+            details,
+        );
+        std::fs::write(self.run_dir.join("CONTRACT_FLAW.md"), body)
+            .map_err(|e| format!("cannot write CONTRACT_FLAW.md: {e}"))
     }
 
     fn write_escalation(&self, reason: &str, details: &str) -> Result<(), String> {
@@ -1487,6 +1771,10 @@ impl Ctx {
             cmd.env("MIT_MOTOR_ORCHESTRATE_SLICE", slice);
         } else {
             cmd.env_remove("MIT_MOTOR_ORCHESTRATE_SLICE");
+        }
+        let ref_root = self.repo.join("docs").join("ref");
+        if ref_root.is_dir() {
+            cmd.env("MIT_MOTOR_REF_ROOT", &ref_root);
         }
         if let Some(path) = sanitized_path() {
             cmd.env("PATH", path);
@@ -1712,6 +2000,7 @@ impl Ctx {
 enum TriageAction {
     Redispatch { slice_id: String, guidance: String },
     Escalate { reason: String, details: String },
+    ContractFlaw { reason: String, details: String },
 }
 
 impl TriageAction {
@@ -1730,12 +2019,19 @@ impl TriageAction {
                     guidance,
                 })
             }
-            "ESCALATE" | "CONTRACT_FLAW" => {
+            "ESCALATE" => {
                 let reason = json
                     .string_field("reason")
                     .unwrap_or_else(|_| action.clone());
                 let details = json.string_field("details").unwrap_or_default();
                 Ok(TriageAction::Escalate { reason, details })
+            }
+            "CONTRACT_FLAW" => {
+                let reason = json
+                    .string_field("reason")
+                    .unwrap_or_else(|_| action.clone());
+                let details = json.string_field("details").unwrap_or_default();
+                Ok(TriageAction::ContractFlaw { reason, details })
             }
             other => Err(format!(
                 "triage action must be REDISPATCH_SLICE|ESCALATE|CONTRACT_FLAW (got `{other}`)"
@@ -1778,7 +2074,7 @@ fn parse_options(mode: Mode, args: &[String]) -> Result<Options, String> {
                 task_raw = Some(value(i)?.to_string());
                 i += 2;
             }
-            "--explorers" if mode != Mode::Green => {
+            "--explorers" if matches!(mode, Mode::Full | Mode::Explore) => {
                 let raw = value(i)?;
                 let n: usize = raw
                     .parse()
@@ -1789,7 +2085,7 @@ fn parse_options(mode: Mode, args: &[String]) -> Result<Options, String> {
                 opts.explorers = n;
                 i += 2;
             }
-            "--max-triage-rounds" if mode != Mode::Explore => {
+            "--max-triage-rounds" if matches!(mode, Mode::Full | Mode::Green) => {
                 let raw = value(i)?;
                 let n: u64 = raw
                     .parse()
@@ -1804,7 +2100,7 @@ fn parse_options(mode: Mode, args: &[String]) -> Result<Options, String> {
                 opts.agent_cmd = value(i)?.to_string();
                 i += 2;
             }
-            "--explorer-models" if mode != Mode::Green => {
+            "--explorer-models" if matches!(mode, Mode::Full | Mode::Explore) => {
                 opts.explorer_models = parse_path_list(value(i)?);
                 i += 2;
             }
@@ -1812,7 +2108,7 @@ fn parse_options(mode: Mode, args: &[String]) -> Result<Options, String> {
                 opts.adjudicator_model = Some(value(i)?.to_string());
                 i += 2;
             }
-            "--prod-model" if mode != Mode::Explore => {
+            "--prod-model" if matches!(mode, Mode::Full | Mode::Green) => {
                 opts.prod_model = Some(value(i)?.to_string());
                 i += 2;
             }
@@ -1827,11 +2123,11 @@ fn parse_options(mode: Mode, args: &[String]) -> Result<Options, String> {
                 opts.timeout_secs = n;
                 i += 2;
             }
-            "--with-bench" if mode != Mode::Explore => {
+            "--with-bench" if matches!(mode, Mode::Full | Mode::Green) => {
                 opts.with_bench = true;
                 i += 1;
             }
-            "--apply" if mode != Mode::Explore => {
+            "--apply" if matches!(mode, Mode::Full | Mode::Green) => {
                 opts.apply = true;
                 i += 1;
             }
@@ -1962,6 +2258,57 @@ fn validate_slices(slices: &[SliceSpec]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_impact_probe(text: &str) -> Result<String, String> {
+    let json = parse_json(text)?;
+    for key in [
+        "summary",
+        "affected_files",
+        "boundaries_and_red_lines",
+        "second_order_risks",
+        "recommended_allow_paths",
+    ] {
+        require_non_empty(&json, key)?;
+    }
+    validate_oss_constraint_map(&json)?;
+    json.string_field("summary")
+}
+
+/// Every probe/explorer conclusion must carry verified open-source divergences.
+fn validate_oss_constraint_map(json: &Json) -> Result<(), String> {
+    let entries = json
+        .get("oss_constraint_map")
+        .and_then(Json::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| "`oss_constraint_map` must be a non-empty array".to_string())?;
+    for (idx, entry) in entries.iter().enumerate() {
+        for key in [
+            "divergence",
+            "ref_choice",
+            "why_ref_chose",
+            "mit_motor_decision",
+        ] {
+            match entry.get(key).and_then(Json::as_str).map(str::trim) {
+                Some(value) if !value.is_empty() => {}
+                _ => {
+                    return Err(format!(
+                        "`oss_constraint_map[{idx}].{key}` must be a non-empty string"
+                    ))
+                }
+            }
+        }
+        match entry.get("pain_point_exists_here") {
+            Some(Json::Bool(_)) => {}
+            Some(Json::Str(value)) if !value.trim().is_empty() => {}
+            _ => {
+                return Err(format!(
+                    "`oss_constraint_map[{idx}].pain_point_exists_here` must be a bool or non-empty string"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_conclusion(text: &str) -> Result<(String, String), String> {
     let json = parse_json(text)?;
     for key in [
@@ -1974,6 +2321,7 @@ fn validate_conclusion(text: &str) -> Result<(String, String), String> {
     ] {
         require_non_empty(&json, key)?;
     }
+    validate_oss_constraint_map(&json)?;
     let torture = json
         .get("torture_scenarios")
         .and_then(Json::as_array)
@@ -2036,6 +2384,42 @@ fn slice_scope_args(spec: &SliceSpec, base: &str, _round: u64) -> Vec<String> {
     args
 }
 
+fn probe_prompt(task: &str, worktree: &Path, run_dir: &Path, base: &str) -> String {
+    format!(
+        "# Read-only impact-surface probe (Stage 0)\n\n\
+         Worktree: `{}`\nRun artifacts: `{}`\n\n\
+         Role: `sandbox-probe`. You are STRICTLY READ-ONLY: any tracked or untracked repository\n\
+         mutation fails `scope-check --mode probe` with exit 42 and destroys this worktree.\n\
+         You may write ONLY `.scratch/impact-probe.json` (optional `.scratch/impact-probe.md`).\n\
+         Never run hardware commands, never commit, never merge, never edit source/docs.\n\n\
+         Reference projects live under `$MIT_MOTOR_REF_ROOT` when set (gitignored `docs/ref/`).\n\
+         Read them read-only; never copy code into this repository.\n\n\
+         ## Task\n\n{}\n\n\
+         ## Required work\n\n\
+         1. Map the exact impacted files/modules for this task (read-only search).\n\
+         2. Identify Tier-1 / Tier-2 / Oracle boundaries and the preset contract red lines.\n\
+         3. Identify second-order risks: cross-module signatures, quotas, safety margins,\n\
+            20 kHz budget, external CAN semantics.\n\
+         4. Compare mature open-source references under `$MIT_MOTOR_REF_ROOT` and record each\n\
+            verified divergence in `oss_constraint_map`.\n\
+         5. Recommend the minimal `recommended_allow_paths` a prod slice would need.\n\n\
+         ## Required output\n\n\
+         Write `.scratch/impact-probe.json` with NON-EMPTY fields:\n\
+         - `summary` (string)\n\
+         - `affected_files` (array)\n\
+         - `boundaries_and_red_lines` (array)\n\
+         - `second_order_risks` (array)\n\
+         - `recommended_allow_paths` (array of repo paths)\n\
+         - `oss_constraint_map`: non-empty array of objects, each with non-empty\n\
+           `divergence`, `ref_choice`, `why_ref_chose`, `mit_motor_decision`, and\n\
+           `pain_point_exists_here` (bool or non-empty string)\n\n\
+         Finish with `cargo xtask scope-check --mode probe --base {base}`.\n",
+        worktree.display(),
+        run_dir.display(),
+        task
+    )
+}
+
 fn explorer_prompt(
     task: &str,
     index: usize,
@@ -2043,6 +2427,7 @@ fn explorer_prompt(
     worktree: &Path,
     run_dir: &Path,
     base: &str,
+    impact_probe: &Path,
 ) -> String {
     let lens = [
         "minimal cycles / worst-case stack / numerical stability; quantify fixed-point rounding",
@@ -2051,10 +2436,11 @@ fn explorer_prompt(
     ][index % 3];
     format!(
         "# Blind explorer {}/{} — {}\n\n\
-         Worktree: `{}`\nRun artifacts: `{}`\n\n\
+         Worktree: `{}`\nRun artifacts: `{}`\n\
+         Read-only impact probe (authoritative input): `{}`\n\n\
          Role: `sandbox-explore`. Tier-1 (bsp/toolchain/CI/hardware) is frozen; Tier-2 is open for prototypes.\n\
          You may write throwaway prototype code, but it will be destroyed. Do NOT commit or merge.\n\
-         Do NOT touch real hardware.\n\n\
+         Do NOT touch real hardware. Reference projects: `$MIT_MOTOR_REF_ROOT` (read-only).\n\n\
          ## Task\n\n{}\n\n\
          ## Lens\n\n{lens}\n\n\
          ## Required deliverable\n\n\
@@ -2065,7 +2451,10 @@ fn explorer_prompt(
          - `physical_assumptions`\n\
          - `failure_boundaries`\n\
          - `estimated_resources` (cycles, stack bytes, flash/RAM, CPU budget)\n\
-         - `torture_scenarios`: array with at least one concrete destructive non-ideal test case\n\n\
+         - `torture_scenarios`: array with at least one concrete destructive non-ideal test case\n\
+         - `oss_constraint_map`: non-empty array of objects, each with non-empty\n\
+           `divergence`, `ref_choice`, `why_ref_chose`, `mit_motor_decision`, and\n\
+           `pain_point_exists_here` (bool or non-empty string)\n\n\
          Optionally also write `.scratch/conclusion.md`.\n\
          Run `cargo xtask scope-check --mode explore --base {base}` before finishing.\n",
         index + 1,
@@ -2073,37 +2462,51 @@ fn explorer_prompt(
         lens,
         worktree.display(),
         run_dir.display(),
+        impact_probe.display(),
         task
     )
 }
 
-fn adjudicator_prompt(task: &str, worktree: &Path, run_dir: &Path, base: &str) -> String {
+fn adjudicator_prompt(
+    task: &str,
+    worktree: &Path,
+    run_dir: &Path,
+    base: &str,
+    impact_probe: &Path,
+) -> String {
     format!(
         "# Adjudicator — contract freeze and experimental shootout\n\n\
-         Worktree: `{}`\nArtifacts: `{}`\n\n\
+         Worktree: `{}`\nArtifacts: `{}`\n\
+         Read-only impact probe: `{}`\n\n\
          Role: `adjudicator` (business `.rs` is READ-ONLY in this worktree).\n\
          You may edit `software/contracts/**`, `**/tests.rs`, `governance/quotas.json`, `docs/FOC_CONTRACT.md`.\n\
-         Do NOT touch real hardware.\n\n\
+         Do NOT touch real hardware. References: `$MIT_MOTOR_REF_ROOT` (read-only).\n\n\
          ## Inputs\n\n\
          - Exploration conclusions: `{}`\n\
+         - Impact probe: `{}`\n\
          - Task: {}\n\
          - `docs/FOC_CONTRACT.md`, `software/contracts/`, `governance/quotas.json`\n\n\
          ## Required work\n\n\
-         1. Synthesize the explorers' `torture_scenarios` and run comparative host / target-ASM experiments.\n\
-            Keep prototype files under `.scratch/` and delete them before finishing; never edit business `.rs`.\n\
+         1. Synthesize the explorers' `torture_scenarios` and `oss_constraint_map`; run comparative\n\
+            host / target-ASM experiments. Keep prototype files under `.scratch/` and delete them\n\
+            before finishing; never edit business `.rs`.\n\
          2. Check the four Constitutional Red Lines: Tier-1 `bsp` freeze; 20 kHz physical spine /\n\
             external CAN / root `xtask` semantics; safety-vs-peak-performance trade-off; >2 failed rounds.\n\
          3. Freeze the internal module contract and quotas, then commit them on this branch.\n\
-         4. Write `.scratch/verdict.json`:\n\
+         4. Extract the locked contract red lines into `preset_red_lines` so every prod sandbox sees them.\n\
+         5. Write `.scratch/verdict.json`:\n\
             `{{\"outcome\":\"PASS|ESCALATE|REJECT\",\"rationale\":\"experimental evidence\",\n\
-            \"escalation_reason\":\"...\",\"slices\":[{{\"id\":\"slice-1\",\n\
+            \"escalation_reason\":\"...\",\"preset_red_lines\":[\"...\"],\"slices\":[{{\"id\":\"slice-1\",\n\
             \"allow_paths\":[\"software/foc-fast-core/src/...\"],\"crate_audit\":\"foc-fast-core\",\n\
             \"spec\":\"implementable clean-room specification\"}}]}}`\n\n\
-         For PASS every slice must be independently implementable without prototype code.\n\
+         For PASS, `preset_red_lines` and every slice `allow_paths` must be non-empty, and every\n\
+         slice must be independently implementable without prototype code.\n\
          Run `cargo xtask scope-check --mode adjudicator --base {base} --committed-only` before finishing.\n",
         worktree.display(),
         run_dir.display(),
+        impact_probe.display(),
         run_dir.join("conclusions").display(),
+        impact_probe.display(),
         task
     )
 }
@@ -2114,14 +2517,40 @@ fn prod_prompt(
     round: u64,
     guidance: Option<&str>,
     base: &str,
+    red_lines: &[String],
+    impact_probe: Option<&Path>,
 ) -> String {
+    let red_lines_block = if red_lines.is_empty() {
+        "- (Fast Green Lane: no new contract lines were frozen for this slice)\n".to_string()
+    } else {
+        red_lines
+            .iter()
+            .map(|line| format!("- {line}\n"))
+            .collect::<String>()
+    };
+    let probe_block = impact_probe
+        .map(|probe| {
+            format!(
+                "Impact probe (read-only context): `{}`\n\n",
+                probe.display()
+            )
+        })
+        .unwrap_or_default();
     format!(
         "# Clean-room production sandbox — slice `{}` round {round}\n\n\
          Role: `sandbox-prod`. Allowed paths only: {}\n\
          Tier-1 / Tier-2 / Oracle tests / hardware commands are mechanically forbidden.\n\n\
+         ## Locked contract red lines\n\n{red_lines_block}\n\
+         {probe_block}\
          ## Spec\n\n{}\n\n\
          ## Task context\n\n{}\n\n\
          {}\
+         ## Second-order contradiction protocol\n\n\
+         If implementing within `allow_paths` hits a second-order contradiction with the frozen\n\
+         contracts, quotas, or another module, STOP. Do NOT breach `allow_paths`, do NOT edit\n\
+         contracts/tests/quotas. Write `.scratch/contradiction.json` with non-empty fields\n\
+         `slice_id`, `boundary_hit`, `contradiction`, `oss_check`, `proposed_contract_change`,\n\
+         then halt cleanly with a non-zero exit for Adjudicator triage.\n\n\
          ## Required work\n\n\
          Implement the spec in the allowed paths, with unit-level math tests where appropriate.\n\
          Do not edit `**/tests.rs`, contracts, quotas, bsp, or hardware.\n\
@@ -2273,8 +2702,10 @@ fn python_program() -> String {
 }
 
 fn usage_text() -> String {
-    "usage: cargo xtask orchestrate <full|explore|green> [options]\n\
+    "usage: cargo xtask orchestrate <full|explore|probe|green> [options]\n\
      \n\
+     probe --task <text|@file> [--agent-cmd omp] [--adjudicator-model m]\n\
+     \x20    [--timeout-secs 900] [--mock-runner <exe|py>]\n\
      full --task <text|@file> [--explorers 3] [--max-triage-rounds 1..2]\n\
      \x20    [--agent-cmd omp] [--explorer-models csv] [--adjudicator-model m] [--prod-model m]\n\
      \x20    [--timeout-secs 900] [--with-bench] [--apply] [--mock-runner <exe|py>]\n\
@@ -2284,17 +2715,18 @@ fn usage_text() -> String {
      \x20    [--base HEAD] [--max-triage-rounds 1..2] [--agent-cmd omp] [--prod-model m]\n\
      \x20    [--timeout-secs 900] [--with-bench] [--apply] [--mock-runner <exe|py>]\n\
      \n\
-     Robots: explorers deliver .scratch/conclusion.json -> Adjudicator freezes\n\
+     Stage 0 is always a read-only `sandbox-probe` impact probe; any mutation exits 42 before\n\
+     explorers launch. Robots: explorers deliver .scratch/conclusion.json -> Adjudicator freezes\n\
      orchestrate/<run>/contract + .scratch/verdict.json -> prod slices -> verified branch.\n\
-     Reports: .scratch/orchestrate/<run>/REPORT.md | ESCALATION.md | summary.json"
+     Reports: .scratch/orchestrate/<run>/REPORT.md | ESCALATION.md | CONTRACT_FLAW.md | summary.json"
         .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_options, parse_slice_cli, validate_conclusion, validate_slices, Mode, SliceSpec,
-        TriageAction, Verdict,
+        parse_options, parse_slice_cli, validate_conclusion, validate_impact_probe,
+        validate_slices, Mode, SliceSpec, TriageAction, Verdict,
     };
 
     #[test]
@@ -2334,7 +2766,9 @@ mod tests {
         let good = r#"{
             "title":"t","summary":"s","math_and_state_spec":"f(x)=x",
             "physical_assumptions":"a","failure_boundaries":"b",
-            "estimated_resources":"c","torture_scenarios":["NaN input"]
+            "estimated_resources":"c","torture_scenarios":["NaN input"],
+            "oss_constraint_map":[{"divergence":"d","ref_choice":"A","why_ref_chose":"w",
+                "pain_point_exists_here":true,"mit_motor_decision":"m"}]
         }"#;
         assert!(validate_conclusion(good).is_ok());
         let bad = good.replace(
@@ -2342,15 +2776,27 @@ mod tests {
             "\"torture_scenarios\":[]",
         );
         assert!(validate_conclusion(&bad).is_err());
+        let no_oss = good.replace("\"oss_constraint_map\"", "\"ignored_map\"");
+        assert!(validate_conclusion(&no_oss).is_err());
 
         let verdict = Verdict::parse(
-            r#"{"outcome":"PASS","rationale":"r","slices":[
-                {"id":"slice-1","allow_paths":["a/b"],"crate_audit":"foc-fast-core","spec":"s"}]}"#,
+            r#"{"outcome":"PASS","rationale":"r","preset_red_lines":["Tier-1 frozen"],
+                "slices":[{"id":"slice-1","allow_paths":["a/b"],
+                "crate_audit":"foc-fast-core","spec":"s"}]}"#,
         )
         .expect("verdict parses");
         assert_eq!(verdict.outcome, "PASS");
         assert_eq!(verdict.slices.len(), 1);
+        assert_eq!(verdict.preset_red_lines, vec!["Tier-1 frozen"]);
         assert!(Verdict::parse(r#"{"outcome":"MAYBE"}"#).is_err());
+        assert!(
+            Verdict::parse(
+                r#"{"outcome":"PASS","rationale":"r","slices":[
+                    {"id":"slice-1","allow_paths":["a/b"],"spec":"s"}]}"#
+            )
+            .is_err(),
+            "PASS requires preset_red_lines"
+        );
 
         let triage = TriageAction::parse(
             r#"{"action":"REDISPATCH_SLICE","slice_id":"slice-1","guidance":"g"}"#,
@@ -2364,6 +2810,54 @@ mod tests {
             TriageAction::parse(r#"{"action":"ESCALATE","reason":"red line"}"#).expect("triage"),
             TriageAction::Escalate { .. }
         ));
+        assert!(matches!(
+            TriageAction::parse(
+                r#"{"action":"CONTRACT_FLAW","reason":"contract","details":"d"}"#
+            )
+            .expect("triage"),
+            TriageAction::ContractFlaw { reason, .. } if reason == "contract"
+        ));
+    }
+
+    #[test]
+    fn impact_probe_schema_requires_oss_constraint_map() {
+        let probe = r#"{
+            "summary":"s","affected_files":["a"],"boundaries_and_red_lines":["t1"],
+            "second_order_risks":["r"],"recommended_allow_paths":["a/b"],
+            "oss_constraint_map":[{"divergence":"d","ref_choice":"A","why_ref_chose":"w",
+                "pain_point_exists_here":"low-speed joint","mit_motor_decision":"m"}]
+        }"#;
+        assert_eq!(validate_impact_probe(probe).expect("valid probe"), "s");
+
+        let empty_oss = probe.replace(
+            "\"oss_constraint_map\":[",
+            "\"oss_constraint_map\":[],\"x\":[",
+        );
+        assert!(validate_impact_probe(&empty_oss).is_err());
+        let bad_pain = probe.replace(
+            "\"pain_point_exists_here\":\"low-speed joint\"",
+            "\"pain_point_exists_here\":\"\"",
+        );
+        assert!(validate_impact_probe(&bad_pain).is_err());
+        let missing_summary = probe.replace("\"summary\":\"s\"", "\"summary\":\"  \"");
+        assert!(validate_impact_probe(&missing_summary).is_err());
+    }
+
+    #[test]
+    fn probe_mode_requires_a_task_and_rejects_prod_flags() {
+        let opts = parse_options(Mode::Probe, &["--task".to_string(), "t".to_string()])
+            .expect("probe parses");
+        assert_eq!(opts.mode, Mode::Probe);
+        assert!(parse_options(Mode::Probe, &[]).is_err());
+        assert!(parse_options(
+            Mode::Probe,
+            &[
+                "--task".to_string(),
+                "t".to_string(),
+                "--with-bench".to_string()
+            ]
+        )
+        .is_err());
     }
 
     #[test]

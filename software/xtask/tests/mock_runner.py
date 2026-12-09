@@ -51,6 +51,37 @@ def check_role_file(worktree: Path, role: str) -> None:
         raise SystemExit(f"role file says {data.get('role')!r}, runner was {role!r}")
 
 
+def oss_constraint_map() -> list[dict]:
+    return [
+        {
+            "divergence": "low-side shunt sampling window",
+            "ref_choice": "docs/ref/bldc vs docs/ref/YHorizon-JM",
+            "why_ref_chose": "three-phase reconstruction needs a clamped compare window",
+            "pain_point_exists_here": True,
+            "mit_motor_decision": "keep D_MAX clamp and 3-of-3/2-of-3 reconstruction",
+        }
+    ]
+
+
+def probe(worktree: Path) -> None:
+    if env("MOCK_PROBE_MUTATE") == "1":
+        target = worktree / "software/foc-fast-core/src/motor/allowed.rs"
+        target.write_text(target.read_text(encoding="utf-8") + "// probe mutation\n", encoding="utf-8")
+    if env("MOCK_PROBE_BAD_JSON") == "1":
+        write(worktree, ".scratch/impact-probe.json", "{ not valid json\n")
+        return
+    impact = {
+        "summary": "mock read-only impact surface",
+        "affected_files": ["software/foc-fast-core/src/motor/mock_slice_1.rs"],
+        "boundaries_and_red_lines": ["Tier-1 bsp frozen", "Oracle tests.rs locked"],
+        "second_order_risks": ["quota drift across algorithms and motor-safety"],
+        "recommended_allow_paths": ["software/foc-fast-core/src/motor/mock_slice_1.rs"],
+        "oss_constraint_map": oss_constraint_map(),
+    }
+    write(worktree, ".scratch/impact-probe.json", json.dumps(impact, indent=2))
+    write(worktree, ".scratch/impact-probe.md", "# mock impact probe\n")
+
+
 def explore(worktree: Path, prompt: Path) -> None:
     # Throwaway prototype: must be physically destroyed before stage 2.
     write(
@@ -70,6 +101,7 @@ def explore(worktree: Path, prompt: Path) -> None:
             "command NaN while MOE=1",
             "encoder frame lost for >2 ms during current step",
         ],
+        "oss_constraint_map": oss_constraint_map(),
     }
     write(worktree, ".scratch/conclusion.json", json.dumps(conclusion, indent=2))
     write(worktree, ".scratch/conclusion.md", f"# {conclusion['title']}\n")
@@ -107,6 +139,10 @@ def adjudicate(worktree: Path) -> None:
         verdict = {
             "outcome": "PASS",
             "rationale": "mock comparative host experiments agree within 1 LSB",
+            "preset_red_lines": [
+                "Tier-1 bsp / memory.x / toolchain / CI stay frozen",
+                "20 kHz physical spine and external CAN semantics unchanged",
+            ],
             "slices": [
                 {
                     "id": "slice-1",
@@ -125,13 +161,25 @@ def adjudicate(worktree: Path) -> None:
     write(worktree, ".scratch/verdict.json", json.dumps(verdict, indent=2))
 
 
-def prod(worktree: Path, slice: str) -> None:
+def prod(worktree: Path, slice: str) -> int:
+    if env("MOCK_PROD_CONTRADICTION") == "1":
+        contradiction = {
+            "slice_id": slice,
+            "boundary_hit": "software/contracts/src/motor/mock_contract.rs frozen signature",
+            "contradiction": "allow_paths cannot satisfy the frozen contract without a second-order change",
+            "oss_check": "docs/ref reference cannot resolve it locally",
+            "proposed_contract_change": "extend the frozen signature or add a quota exemption",
+        }
+        write(worktree, ".scratch/contradiction.json", json.dumps(contradiction, indent=2))
+        print(f"mock prod contradiction: {slice}")
+        return 1
     allow = [p for p in env("MIT_MOTOR_ALLOW_PATHS").split(",") if p]
     if not allow:
         raise SystemExit("prod runner got no allow_paths")
     target = allow[0]
     write(worktree, target, f"pub const MOCK_SLICE: u32 = 1; // {slice}\n")
     commit(worktree, f"mock prod: {slice}")
+    return 0
 
 
 def triage(worktree: Path) -> None:
@@ -185,6 +233,7 @@ def main() -> int:
     worktree = Path(worktree_raw)
     prompt = Path(prompt_raw)
     expected = {
+        "sandbox-probe": "sandbox-probe",
         "sandbox-explore": "sandbox-explore",
         "adjudicator": "adjudicator",
         "sandbox-prod": "sandbox-prod",
@@ -194,7 +243,9 @@ def main() -> int:
     if expected:
         check_role_file(worktree, expected)
 
-    if role == "sandbox-explore":
+    if role == "sandbox-probe":
+        probe(worktree)
+    elif role == "sandbox-explore":
         explore(worktree, prompt)
     elif role == "adjudicator":
         if env("MIT_MOTOR_ORCHESTRATE_PHASE") == "triage":
@@ -202,7 +253,7 @@ def main() -> int:
         else:
             adjudicate(worktree)
     elif role == "sandbox-prod":
-        prod(worktree, env("MIT_MOTOR_ORCHESTRATE_SLICE"))
+        return prod(worktree, env("MIT_MOTOR_ORCHESTRATE_SLICE"))
     elif role == "gate":
         return gate()
     elif role == "verify":

@@ -8,17 +8,24 @@
 //!   zero new `#[allow(...)]` / `unsafe` in added diff lines (exit 42).
 //! - Exploration isolation (`explore` stamps `.scratch/EXPLORATION_ONLY`; `merge` rejects it).
 //! - Adjudicator read-only on business code (`adjudicator` cannot edit business `.rs` files).
+//! - Read-only impact probe (`probe` passes only on an empty changed set).
+//! - Agent read-only bench receipt (`governance/bench-receipt.json` survives every agent mode).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
 use crate::fs::code_only;
-use crate::policy::{matches_any, resolve_allow_paths, resolve_role, Policy, SandboxRole};
+use crate::policy::{
+    is_known_sandbox_role, matches_any, resolve_allow_paths, resolve_role, Policy, SandboxRole,
+};
 use crate::{TaskError, EXIT_CIRCUIT_SCOPE};
 
 /// Marker written by `explore` mode so exploratory worktrees can never be merged cleanly.
 pub const EXPLORATION_MARKER: &str = ".scratch/EXPLORATION_ONLY";
+
+/// Receipts only a non-sandbox human may rewrite; agents can read but never tamper.
+pub const AGENT_READONLY_RECEIPT_PATHS: [&str; 1] = ["governance/bench-receipt.json"];
 
 /// Iron Plate read-only anchors: physics ground truth that execution agents may never rewrite.
 ///
@@ -40,6 +47,7 @@ fn is_iron_plate(path: &str) -> bool {
 pub enum Mode {
     Prod,
     Explore,
+    Probe,
     Adjudicator,
     Merge,
 }
@@ -49,10 +57,11 @@ impl Mode {
         match s {
             "prod" => Ok(Mode::Prod),
             "explore" => Ok(Mode::Explore),
+            "probe" => Ok(Mode::Probe),
             "adjudicator" => Ok(Mode::Adjudicator),
             "merge" => Ok(Mode::Merge),
             other => Err(format!(
-                "invalid --mode `{other}` (expected prod|explore|adjudicator|merge)"
+                "invalid --mode `{other}` (expected prod|explore|probe|adjudicator|merge)"
             )),
         }
     }
@@ -66,7 +75,7 @@ pub struct ScopeOpts {
     pub allow_constitutional: bool,
 }
 
-/// CLI entry: `cargo xtask scope-check --mode <prod|explore|adjudicator|merge> ...`.
+/// CLI entry: `cargo xtask scope-check --mode <prod|explore|probe|adjudicator|merge> ...`.
 pub fn run(args: &[String]) -> Result<(), TaskError> {
     let opts = parse_args(args).map_err(TaskError::generic)?;
     check(&opts)
@@ -167,8 +176,59 @@ pub fn evaluate_scope(
     allow_constitutional: bool,
     role: &str,
 ) -> Result<Vec<String>, TaskError> {
+    if role.starts_with("sandbox") && !is_known_sandbox_role(role) {
+        return Err(TaskError::with_code(
+            EXIT_CIRCUIT_SCOPE,
+            format!(
+                "CIRCUIT_BREAK: UNKNOWN_SANDBOX_ROLE (`{role}` fails closed; \
+                 expected sandbox-prod|sandbox-explore|sandbox-probe)"
+            ),
+        ));
+    }
+
+    // Read-only impact probe: any repository mutation (tracked or untracked) is a hard stop.
+    if mode == Mode::Probe && !changed.is_empty() {
+        println!("FAIL  scope-check (read-only impact probe)");
+        for path in changed {
+            println!("          mutated path: {path}");
+        }
+        return Err(TaskError::with_code(
+            EXIT_CIRCUIT_SCOPE,
+            format!(
+                "CIRCUIT_BREAK: PROBE_READ_ONLY_VIOLATION ({} path(s) mutated)",
+                changed.len()
+            ),
+        ));
+    }
+
     let is_agent_role = role.starts_with("sandbox") || role == "adjudicator";
     let constitutional_ok = mode == Mode::Merge && allow_constitutional && !is_agent_role;
+
+    let mut receipt_hits = Vec::new();
+    for path in changed {
+        if AGENT_READONLY_RECEIPT_PATHS
+            .iter()
+            .any(|entry| crate::policy::matches_path(path, entry))
+            && !constitutional_ok
+        {
+            receipt_hits.push(format!(
+                "AGENT_READONLY_RECEIPT: {path} is agent read-only (human constitutional merge only)"
+            ));
+        }
+    }
+    if !receipt_hits.is_empty() {
+        println!("FAIL  scope-check (agent read-only bench receipt)");
+        for h in &receipt_hits {
+            println!("          {h}");
+        }
+        return Err(TaskError::with_code(
+            EXIT_CIRCUIT_SCOPE,
+            format!(
+                "CIRCUIT_BREAK: AGENT_READONLY_RECEIPT ({} file(s))",
+                receipt_hits.len()
+            ),
+        ));
+    }
 
     // Iron Plate lock applies in every mode: `prod`/`explore` unconditionally, and
     // adjudicator too, so only a human constitutional `merge` can rewrite ground truth.
@@ -242,6 +302,9 @@ pub fn evaluate_scope(
         Mode::Explore => {
             // Tier-1 already checked above; Tier-2 is open in explore mode.
         }
+        Mode::Probe => {
+            // Read-only: an empty changed set was already verified above.
+        }
         Mode::Adjudicator => {
             for path in changed {
                 if policy.is_business_code(path) {
@@ -309,7 +372,7 @@ fn parse_args(args: &[String]) -> Result<ScopeOpts, String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask scope-check --mode <prod|explore|adjudicator|merge> [--base <ref>] [--allow <path-prefix>]... [--committed-only] [--allow-constitutional]"
+    "usage: cargo xtask scope-check --mode <prod|explore|probe|adjudicator|merge> [--base <ref>] [--allow <path-prefix>]... [--committed-only] [--allow-constitutional]"
         .to_string()
 }
 
@@ -709,6 +772,62 @@ mod tests {
     }
 
     #[test]
+    fn probe_mode_only_passes_on_an_empty_changed_set() {
+        let policy = load_repo_policy();
+
+        let ok = evaluate_scope(&policy, Mode::Probe, &[], &[], false, "sandbox-probe")
+            .expect("clean probe");
+        assert!(ok.is_empty());
+
+        let err = evaluate_scope(
+            &policy,
+            Mode::Probe,
+            &["software/contracts/src/lib.rs".to_string()],
+            &["software/contracts/".to_string()],
+            false,
+            "sandbox-probe",
+        )
+        .expect_err("any mutation breaks read-only probe");
+        assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
+        assert!(err.message.contains("PROBE_READ_ONLY_VIOLATION"));
+    }
+
+    #[test]
+    fn bench_receipt_is_agent_readonly_and_human_constitutional_only() {
+        let policy = load_repo_policy();
+        let changed = vec!["governance/bench-receipt.json".to_string()];
+        let allow = vec!["governance/".to_string()];
+
+        for (mode, role) in [
+            (Mode::Prod, "sandbox-prod"),
+            (Mode::Explore, "sandbox-explore"),
+            (Mode::Probe, "sandbox-probe"),
+            (Mode::Adjudicator, "adjudicator"),
+        ] {
+            let err = evaluate_scope(&policy, mode, &changed, &allow, false, role)
+                .expect_err("agents may never rewrite the bench receipt");
+            assert_eq!(err.code, EXIT_CIRCUIT_SCOPE, "role={role}");
+        }
+
+        let err = evaluate_scope(&policy, Mode::Merge, &changed, &[], true, "sandbox-prod")
+            .expect_err("agents cannot self-authorize a receipt rewrite");
+        assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
+
+        let ok = evaluate_scope(&policy, Mode::Merge, &changed, &[], true, "")
+            .expect("human constitutional merge");
+        assert!(ok.is_empty());
+    }
+
+    #[test]
+    fn unknown_sandbox_roles_fail_closed() {
+        let policy = load_repo_policy();
+        let err = evaluate_scope(&policy, Mode::Explore, &[], &[], false, "sandbox-rogue")
+            .expect_err("unknown sandbox roles must never inherit explore permissions");
+        assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
+        assert!(err.message.contains("UNKNOWN_SANDBOX_ROLE"));
+    }
+
+    #[test]
     fn guardrails_hook_enforces_tier1_tier2_adjudicator_and_hw_command_blocks() {
         use std::io::Write;
         use std::path::Path;
@@ -804,5 +923,34 @@ mod tests {
         // Adjudicator allowed to run bench.
         let bench_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"cargo xtask bench"}}}"#;
         assert!(run_hook("adjudicator", "", bench_payload).contains("\"allow\""));
+
+        // 5. `sandbox-probe` may write only the read-only impact-probe artifacts.
+        let probe_ok = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/impact-probe.json"}}}"#;
+        assert!(run_hook("sandbox-probe", "", probe_ok).contains("\"allow\""));
+        let probe_md = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/impact-probe.md"}}}"#;
+        assert!(run_hook("sandbox-probe", "", probe_md).contains("\"allow\""));
+        assert!(run_hook("sandbox-probe", "", ok_payload).contains("\"deny\""));
+
+        // 6. Unknown `sandbox-*` roles fail closed instead of falling through to human prompts.
+        assert!(run_hook("sandbox-rogue", "", ok_payload).contains("\"deny\""));
+        let contract_ok_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/contracts/src/motor/config_hw.rs"}}}"#;
+        assert!(run_hook("sandbox-rogue", "", contract_ok_payload).contains("\"deny\""));
+
+        // 7. Agent roles can never rewrite the HIL/bench receipts.
+        let receipt_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"governance/bench-receipt.json"}}}"#;
+        for role in [
+            "sandbox-prod",
+            "sandbox-explore",
+            "sandbox-probe",
+            "adjudicator",
+        ] {
+            let out = run_hook(role, "", receipt_payload);
+            assert!(
+                out.contains("\"deny\""),
+                "role={role} must deny receipt: {out}"
+            );
+        }
+        let hil_receipt = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/hil/bench-receipt.json"}}}"#;
+        assert!(run_hook("adjudicator", "", hil_receipt).contains("\"deny\""));
     }
 }

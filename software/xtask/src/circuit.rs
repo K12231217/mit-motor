@@ -155,18 +155,10 @@ pub fn run_sandbox_check(args: &[String]) -> Result<(), TaskError> {
             steps.push(("stack", vec!["--crate".to_string(), c.to_string()]));
         }
         None => {
-            steps.push((
-                "audit",
-                vec!["--crate".to_string(), "foc-fast-core".to_string()],
-            ));
-            steps.push((
-                "audit",
-                vec!["--crate".to_string(), "algorithms".to_string()],
-            ));
-            steps.push((
-                "stack",
-                vec!["--crate".to_string(), "foc-fast-core".to_string()],
-            ));
+            for crate_name in ["foc-fast-core", "algorithms", "motor-safety"] {
+                steps.push(("audit", vec!["--crate".to_string(), crate_name.to_string()]));
+                steps.push(("stack", vec!["--crate".to_string(), crate_name.to_string()]));
+            }
         }
     }
     steps.push(("hygiene", vec![]));

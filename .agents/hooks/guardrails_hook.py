@@ -23,6 +23,13 @@ POLICY_FILE = REPO_ROOT / "governance" / "policy.json"
 SANDBOX_ROLE_FILE = REPO_ROOT / ".scratch" / "sandbox-role.json"
 WATCHED_PATHS = ("software", "docs", "governance", "AGENTS.md", "Cargo.toml", ".agents")
 
+KNOWN_SANDBOX_ROLES = {"sandbox-prod", "sandbox-explore", "sandbox-probe"}
+PROBE_ALLOWED_PATHS = (".scratch/impact-probe.json", ".scratch/impact-probe.md")
+AGENT_READONLY_RECEIPTS = (
+    "governance/bench-receipt.json",
+    ".scratch/hil/bench-receipt.json",
+)
+
 # Commands that touch real J-Link / STM32 / KA3005P hardware — strictly forbidden for sandbox roles.
 SANDBOX_HW_PATTERNS = (
     re.compile(r"\bprobe-rs\b", re.IGNORECASE),
@@ -108,6 +115,16 @@ def runtime_allow_paths() -> list[str]:
 def evaluate_file_edit(
     rel: str, policy: dict, role: str, allow_paths: list[str]
 ) -> dict:
+    # Fail closed: an unrecognized `sandbox-*` role must never inherit human permissions.
+    if role.startswith("sandbox") and role not in KNOWN_SANDBOX_ROLES:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Unknown sandbox role `{role}`: failing closed. "
+                "Only sandbox-prod|sandbox-explore|sandbox-probe are recognized."
+            ),
+        }
+
     is_agent = role.startswith("sandbox") or role == "adjudicator"
     is_oracle = any(rel.endswith(s) for s in policy.get("oracle_suffixes", []))
     is_tier1 = matches_any(rel, policy.get("tier1_frozen_paths", []))
@@ -117,6 +134,27 @@ def evaluate_file_edit(
         and not is_oracle
         and matches_any(rel, policy.get("business_code_prefixes", []))
     )
+
+    if is_agent and rel in AGENT_READONLY_RECEIPTS:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Agent read-only receipt `{rel}`: `governance/bench-receipt.json` and "
+                "`.scratch/hil/bench-receipt.json` are written only by the bench runner and "
+                "committed by a human; role=`" + role + "`."
+            ),
+        }
+
+    if role == "sandbox-probe":
+        if rel in PROBE_ALLOWED_PATHS:
+            return {"decision": "allow"}
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Read-only impact probe `{rel}`: `sandbox-probe` may write only "
+                f"{' or '.join(PROBE_ALLOWED_PATHS)}. Any repository mutation trips exit 42."
+            ),
+        }
 
     if is_tier1:
         if is_agent:

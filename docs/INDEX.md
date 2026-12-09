@@ -36,6 +36,7 @@
 | [`kb/mp6540ha-charge-pump-cm-spike.md`](kb/mp6540ha-charge-pump-cm-spike.md) | MP6540HA `196 kHz` 电荷泵共模尖峰实证：`MOE`/`nSLEEP` 四阶阶梯、TLS 单拍离群阈值、`200 ns` 死区在线晋升；**冷数据** |
 | [`kb/isr-20khz-cycle-optimization.md`](kb/isr-20khz-cycle-optimization.md) | 20 kHz ISR 周期优化五阶段复盘（PR #10–#15）：多速率解耦、0-WS CCM-SRAM、Thin-LTO、ADC 窗掩盖 `sin_cos`、`PRFTEN=1` 与 4 处硅片时序排雷及 `xtask` 防回归固化；**冷数据** |
 | [`architecture/governance.md`](architecture/governance.md) | 架构降熵治理：六张清单、12 域体检、轮次日志与待确认；**冷数据，不冷启动** |
+| [`oss-constraint-map.md`](oss-constraint-map.md) | 已核实的上游分歧与裁决（采样窗、多圈角、CAN 帧、标定持久化、限幅、MIT 律、观测器）；**冷数据，不冷启动** |
 | [`architecture/governance-audit-2026-12-01.md`](architecture/governance-audit-2026-12-01.md) | 门禁有效性审计、实时性/反汇编结论分级、Agent 协议与改造验收；**冷数据，不冷启动** |
 | [`archive/`](archive/) | 历史 ADR 全文、研究/任务书、旧 HIL 表；**不冷启动** |
 
@@ -51,7 +52,7 @@
 | 06 | 估计器放 `algorithms`，`contracts` 只留事实 | 已定 |
 | 07 | 论文 = Retianza 2023 复现 + 可信门控 + 可辨识性边界 | 已定 |
 | 08 | SPI1 单一所有者：aux 编码器并入 `current` | 已定 |
-| 09 | 迁移矩阵放 `algorithms`；标定档案 bank 2 双槽（48 B + CRC-32 + seq 选新） | 已实现 + HIL（`protocol_calib` / `service_calib`，2026-11-28） |
+| 09 | 迁移矩阵放 `algorithms`；标定档案 bank 2 双槽（64 B v2 + CRC-32 + seq 选新） | 已实现 + HIL（`protocol_calib` / `service_calib`，2026-11-28） |
 | 10 | 驱动 move 移交；设备族 enum 静态分发 | 已定 |
 | 11 | 门禁 = 命令 + 唯一真源，不生成第二份地图 | 已定 |
 | 12 | 信号链移植 Apache-2.0，不自己推公式 | 已定 |
@@ -69,4 +70,4 @@
 - **nSLEEP 唤醒**：`Pwm::wake` 最多等 100 ms（10×~10 ms 轮询 nFAULT），`enable` 另等 1 ms；缺 MP6540HA 手册对唤醒时间的确认（多次 HIL 未见 nFAULT 抖动）。
 - **VBUS 启动合理性检查**：D2（BAT54S）已物理拆除，`VBUS_ADC` 无钳位二极管；Wave 2 启动必须先做母线电压合理性检查（超量程/贴轨拒绝使能），不得假设外部保护。
 
-已裁决（2026-11-28）：硬件过压 break、死区实测、NTC 三项见 §3 ADR-18/19/20；标定档案 48 B 布局、CRC-32、A/B 选新与 bank 2 擦写见 `contracts::motor::protocol_calib` 与 `bsp::motor::service_calib`（ADR-09，轮次 20 HIL 通过）；相序以 HR §3.1 为唯一事实，不列为待裁决。
+已裁决（2026-11-28）：硬件过压 break、死区实测、NTC 三项见 §3 ADR-18/19/20；标定档案 64 B v2 布局、CRC-32、A/B 选新与 bank 2 擦写见 `contracts::motor::protocol_calib` 与 `bsp::motor::service_calib`（ADR-09，轮次 20 HIL 通过）；相序以 HR §3.1 为唯一事实，不列为待裁决。
