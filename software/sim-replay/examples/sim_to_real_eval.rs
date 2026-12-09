@@ -23,12 +23,8 @@ fn main() -> ExitCode {
 }
 
 fn run<I: Iterator<Item = String>>(mut args: I) -> Result<ExitCode, String> {
-    let mut manifest = None;
-    let mut mode = None;
-    let mut csv = None;
-    let mut rpm = 0.0;
-    let mut iq = 0.0;
-    let mut sigma_a = DEFAULT_SIGMA_AMPS;
+    let (mut manifest, mut mode, mut csv) = (None, None, None);
+    let (mut rpm, mut iq, mut sigma_a) = (0.0, 0.0, DEFAULT_SIGMA_AMPS);
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--manifest" => manifest = Some(PathBuf::from(next_value(&mut args, "--manifest")?)),
@@ -54,28 +50,24 @@ fn run<I: Iterator<Item = String>>(mut args: I) -> Result<ExitCode, String> {
         (Some(path), None) => run_manifest(&path),
         (None, Some(path)) => {
             let selected = mode.ok_or("--csv requires --mode idle|rotating")?;
-            run_single(&path, selected, rpm, iq, sigma_a)
+            let frames = read_csv(&path)?;
+            let report = evaluate_frames(
+                &frames,
+                selected,
+                rpm,
+                0.0,
+                iq,
+                sigma_a,
+                &ResidualBudget::default(),
+            )?;
+            println!("{}", render_report(&path.display().to_string(), &report));
+            Ok(exit_code(&report))
         }
         (None, None) => {
             print_help();
             Err("no input selected".to_string())
         }
     }
-}
-
-fn run_single(
-    csv: &Path,
-    mode: EvalMode,
-    rpm: f64,
-    iq: f64,
-    sigma_a: f64,
-) -> Result<ExitCode, String> {
-    let frames = read_csv(csv)?;
-    let budget = ResidualBudget::default();
-    let report = evaluate_frames(&frames, mode, rpm, 0.0, iq, sigma_a, &budget)?;
-    let label = csv.display().to_string();
-    println!("{}", render_report(&label, &report));
-    Ok(exit_code(&report))
 }
 
 fn run_manifest(path: &Path) -> Result<ExitCode, String> {
@@ -100,12 +92,10 @@ fn run_manifest(path: &Path) -> Result<ExitCode, String> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let mut failures = 0_u32;
     for trace in verified {
+        let label = format!("{} ({})", trace.id, trace.file);
         match evaluate_entry(base, trace, DEFAULT_SIGMA_AMPS) {
             Ok(report) => {
-                println!(
-                    "{}",
-                    render_report(&format!("{} ({})", trace.id, trace.file), &report)
-                );
+                println!("{}", render_report(&label, &report));
                 if !report.is_model_sufficient() {
                     failures = failures.saturating_add(1);
                 }
@@ -125,10 +115,9 @@ fn run_manifest(path: &Path) -> Result<ExitCode, String> {
 
 fn evaluate_entry(base: &Path, trace: &ManifestTrace, sigma_a: f64) -> Result<EvalReport, String> {
     let frames = read_csv(&base.join(&trace.file))?;
-    let mode = trace.kind.eval_mode(trace.operating_point.mech_rpm);
     evaluate_frames(
         &frames,
-        mode,
+        trace.kind.eval_mode(trace.operating_point.mech_rpm),
         trace.operating_point.mech_rpm,
         trace.operating_point.id_ref_a,
         trace.operating_point.iq_ref_a,
@@ -171,92 +160,68 @@ fn exit_code(report: &EvalReport) -> ExitCode {
 }
 
 fn render_report(label: &str, report: &EvalReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("Sim-to-Real residual evaluation: {label}\n"));
-    out.push_str(&format!("mode: {}\n", report.mode.label()));
-    out.push_str(&format!(
-        "frames: hw={} sim={}\n",
-        report.hw.frames, report.sim.frames
-    ));
-    match report.mode {
-        EvalMode::IdleNoise => render_idle_table(&mut out, report),
-        EvalMode::RotatingFoc => render_rotating_table(&mut out, report),
+    let mut out = format!(
+        "Sim-to-Real residual evaluation: {label}\nmode: {}\nframes: hw={} sim={}\n",
+        report.mode.label(),
+        report.hw.frames,
+        report.sim.frames
+    );
+    let aps = sim_replay::amps_per_lsb();
+    for (phase, (hw, sim)) in report
+        .hw
+        .phases
+        .iter()
+        .zip(report.sim.phases.iter())
+        .enumerate()
+    {
+        match report.mode {
+            EvalMode::IdleNoise => {
+                let (hw_sigma, sim_sigma) = (hw.sigma_lsb * aps, sim.sigma_lsb * aps);
+                let rel = if hw_sigma > 1.0e-12 {
+                    ((sim_sigma - hw_sigma) / hw_sigma).abs()
+                } else {
+                    0.0
+                };
+                out.push_str(&format!(
+                    "{:<5} {:>12.3} {:>13.3} {:>11.6e} {:>12.6e} {:>13.3}\n",
+                    phase_label(phase),
+                    hw.mean_lsb,
+                    sim.mean_lsb,
+                    hw_sigma,
+                    sim_sigma,
+                    rel
+                ));
+            }
+            EvalMode::RotatingFoc => out.push_str(&format!(
+                "{:<5} {:>9.6} {:>10.6} {:>10.6} {:>11.6} {:>8.6} {:>9.6} {:>8.6} {:>9.6}\n",
+                phase_label(phase),
+                hw.rms_a,
+                sim.rms_a,
+                hw.fundamental_a,
+                sim.fundamental_a,
+                hw.harmonic2_a,
+                sim.harmonic2_a,
+                hw.harmonic6_a,
+                sim.harmonic6_a
+            )),
+        }
     }
     out.push_str(&format!(
-        "KCL residual: {:.6e} A (limit {:.6e} A)\n",
-        report.kcl_residual_a, report.budget.max_current_rms_err_a
-    ));
-    out.push_str(&format!(
-        "rail clips: hw={} sim={}\n",
-        report.hw.rail_clip_frames, report.sim.rail_clip_frames
-    ));
-    out.push_str(&format!(
-        "window3 ratio: hw={:.4} sim={:.4} diff={:.4} (limit {:.4})\n",
+        "KCL residual: {:.6e} A (limit {:.6e} A)\nrail clips: hw={} sim={}\nwindow3 ratio: hw={:.4} sim={:.4} diff={:.4} (limit {:.4})\nverdict: {}\n",
+        report.kcl_residual_a,
+        report.budget.max_current_rms_err_a,
+        report.hw.rail_clip_frames,
+        report.sim.rail_clip_frames,
         report.hw.win3_ratio,
         report.sim.win3_ratio,
         (report.sim.win3_ratio - report.hw.win3_ratio).abs(),
-        report.budget.max_window_ratio_err
+        report.budget.max_window_ratio_err,
+        report.verdict.label()
     ));
-    out.push_str(&format!("verdict: {}\n", report.verdict.label()));
     for gap in report.verdict.gaps() {
         out.push_str(&format!("  gap {}\n", gap.describe()));
     }
     out
-}
-
-fn render_idle_table(out: &mut String, report: &EvalReport) {
-    let aps = sim_replay::amps_per_lsb();
-    out.push_str("phase  mean_hw_lsb  mean_sim_lsb  sigma_hw_a  sigma_sim_a  sigma_rel_err\n");
-    for (phase, (hw_phase, sim_phase)) in report
-        .hw
-        .phases
-        .iter()
-        .zip(report.sim.phases.iter())
-        .enumerate()
-    {
-        let hw_sigma = hw_phase.sigma_lsb * aps;
-        let sim_sigma = sim_phase.sigma_lsb * aps;
-        let rel = if hw_sigma > 1.0e-12 {
-            ((sim_sigma - hw_sigma) / hw_sigma).abs()
-        } else {
-            0.0
-        };
-        out.push_str(&format!(
-            "{:<5} {:>12.3} {:>13.3} {:>11.6e} {:>12.6e} {:>13.3}\n",
-            phase_label(phase),
-            hw_phase.mean_lsb,
-            sim_phase.mean_lsb,
-            hw_sigma,
-            sim_sigma,
-            rel
-        ));
-    }
-}
-
-fn render_rotating_table(out: &mut String, report: &EvalReport) {
-    out.push_str(
-        "phase  rms_hw_a  rms_sim_a  fund_hw_a  fund_sim_a  h2_hw_a  h2_sim_a  h6_hw_a  h6_sim_a\n",
-    );
-    for (phase, (hw_phase, sim_phase)) in report
-        .hw
-        .phases
-        .iter()
-        .zip(report.sim.phases.iter())
-        .enumerate()
-    {
-        out.push_str(&format!(
-            "{:<5} {:>9.6} {:>10.6} {:>10.6} {:>11.6} {:>8.6} {:>9.6} {:>8.6} {:>9.6}\n",
-            phase_label(phase),
-            hw_phase.rms_a,
-            sim_phase.rms_a,
-            hw_phase.fundamental_a,
-            sim_phase.fundamental_a,
-            hw_phase.harmonic2_a,
-            sim_phase.harmonic2_a,
-            hw_phase.harmonic6_a,
-            sim_phase.harmonic6_a
-        ));
-    }
 }
 
 fn phase_label(index: usize) -> &'static str {

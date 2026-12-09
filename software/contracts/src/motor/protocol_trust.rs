@@ -69,7 +69,6 @@ const _: () = assert!(core::mem::size_of::<Trust>() == 1);
 #[cfg(test)]
 mod tests {
     use super::Trust;
-
     #[test]
     fn unknown_is_zero_and_never_trusted() {
         assert_eq!(Trust::Unknown as u8, 0);
@@ -87,7 +86,6 @@ mod tests {
             assert_eq!(Trust::from_u8(raw), expected);
         }
     }
-
     #[test]
     fn status_and_slow_bits_only_claim_passed_dimensions() {
         use crate::joint::protocol_faults::{CONSISTENT_BIT, EXCITATION_OK_BIT};

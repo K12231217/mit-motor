@@ -319,7 +319,6 @@ const _: () = assert!(config_budget::SNAPSHOT_RETRY_MAX == 4);
 mod tests {
     use super::*;
     use core::sync::atomic::Ordering;
-
     fn sample_fast() -> FastView {
         FastView {
             t_us: 0x1122_3344_5566_7788,
@@ -335,7 +334,6 @@ mod tests {
             seq_hint: 0xDEAD_BEEF,
         }
     }
-
     fn sample_cmd() -> CmdView {
         CmdView {
             t_us: 0x0011_2233_4455_6677,
@@ -349,7 +347,6 @@ mod tests {
             bench_amps_10ma: -12,
         }
     }
-
     fn sample_gain() -> GainView {
         GainView {
             t_us: 0xDEAD_BEEF,
@@ -361,7 +358,6 @@ mod tests {
             chi2: 9.21,
         }
     }
-
     #[test]
     fn seqlock_reads_back_encoded_values() {
         let fast = FastSnapshot::empty();
@@ -380,7 +376,6 @@ mod tests {
         assert_eq!(gain.read_retry().map(|v| v.encode()), Some(want.encode()));
         assert_eq!(GainView::decode(&want.encode()).encode(), want.encode());
     }
-
     #[test]
     fn golden_words_pin_each_view_field() {
         assert_eq!(
@@ -429,7 +424,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn empty_gain_snapshot_is_not_trusted() {
         let view = match GainSnapshot::empty().read_once() {
@@ -440,7 +434,6 @@ mod tests {
         assert_eq!(view.trust_state(), Some(crate::Trust::Unknown));
         assert!(!view.trust_state().is_some_and(crate::Trust::is_trusted));
     }
-
     #[test]
     fn seqlock_odd_seq_returns_none() {
         let fast = FastSnapshot::empty();
@@ -457,7 +450,6 @@ mod tests {
         gain.0.seq.store(9, Ordering::Relaxed);
         assert_eq!(gain.read_once(), None);
     }
-
     #[test]
     fn seqlock_retry_gives_up_after_n() {
         const N: u8 = 3;
@@ -476,7 +468,6 @@ mod tests {
         assert!(out.is_none());
         assert!(attempts <= config_budget::SNAPSHOT_RETRY_MAX);
     }
-
     #[test]
     fn seqlock_does_not_tear_on_host() {
         let snap = FastSnapshot::empty();

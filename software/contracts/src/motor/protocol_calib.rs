@@ -335,7 +335,17 @@ fn get_u32(bytes: &[u8], at: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::test_support::PropRng;
+    fn record(rng: &mut PropRng) -> CalibRecord {
+        CalibRecord {
+            seq: rng.u32(),
+            board_uid: [rng.u32(), rng.u32(), rng.u32()],
+            offset_enable_lsb: [rng.i16(), rng.i16(), rng.i16()],
+            offset_safe_off_lsb: [rng.i16(), rng.i16(), rng.i16()],
+            gain_q14: [rng.u16(), rng.u16()],
+            ovp_mv: rng.u16(),
+        }
+    }
     fn sample(seq: u32) -> CalibRecord {
         CalibRecord {
             seq,
@@ -346,7 +356,6 @@ mod tests {
             ovp_mv: 27_000,
         }
     }
-
     fn input(code: [u16; 3]) -> OffsetInput {
         OffsetInput {
             code,
@@ -358,7 +367,6 @@ mod tests {
             encoder_still: true,
         }
     }
-
     fn window(count: usize, mut code: impl FnMut(usize) -> [u16; 3]) -> OffsetWindow {
         let mut w = OffsetWindow::new();
         for k in 0..count {
@@ -366,14 +374,12 @@ mod tests {
         }
         w
     }
-
     #[test]
     fn record_roundtrips_and_rejects_bad_header() {
         let rec = sample(7);
         let raw = rec.encode();
         assert_eq!(CalibRecord::decode(&raw), Ok(rec));
         assert_eq!(raw.len(), 64);
-
         let mut bad = raw;
         bad[0] ^= 0xFF;
         assert_eq!(CalibRecord::decode(&bad), Err(CalibError::Magic));
@@ -384,7 +390,6 @@ mod tests {
         bad[24] ^= 0x01;
         assert_eq!(CalibRecord::decode(&bad), Err(CalibError::Crc));
     }
-
     #[test]
     fn version1_record_is_rejected_as_missing() {
         let mut raw = [0u8; CALIB_RECORD_BYTES];
@@ -394,7 +399,6 @@ mod tests {
         put(&mut raw, CALIB_CRC_BYTES, &crc.to_le_bytes());
         assert_eq!(CalibRecord::decode(&raw), Err(CalibError::Version));
     }
-
     #[test]
     fn window_returns_median_and_rejects_bad_samples() {
         assert_eq!(
@@ -425,7 +429,6 @@ mod tests {
             Err(OffsetFault::OutOfRange)
         );
     }
-
     #[test]
     fn settle_and_state_mismatch_helpers() {
         assert!(window_settled([-12, -8, -6], [-13, -8, -6]));
@@ -433,7 +436,6 @@ mod tests {
         assert!(state_mismatch([-5, 0, 0], [-5, 0, 1]));
         assert!(!state_mismatch([-12, -8, -6], [-5, 0, 1]));
     }
-
     #[test]
     fn dual_window_never_settles_on_first_window() {
         let mut settler = DualWindowSettler::new();
@@ -441,7 +443,6 @@ mod tests {
         assert_eq!(settler.step(w1), None);
         let w2 = [-13, -8, -5];
         assert_eq!(settler.step(w2), Some(w2));
-
         let mut settler = DualWindowSettler::new();
         let w2 = [-20, -8, -6];
         let w3 = [-20, -7, -6];
@@ -451,7 +452,6 @@ mod tests {
         settler.reset();
         assert_eq!(settler.step(w3), None);
     }
-
     #[test]
     fn pick_prefers_higher_seq_and_is_deterministic_on_tie() {
         let a = sample(3);
@@ -463,63 +463,15 @@ mod tests {
         assert_eq!(pick(Some(b), None), Some(b));
         assert_eq!(pick(None, None), None);
     }
-
-    struct PropRng(u64);
-
-    impl PropRng {
-        fn new(seed: u64) -> Self {
-            Self(seed)
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        }
-
-        fn u16(&mut self) -> u16 {
-            (self.next_u64() >> 48) as u16
-        }
-
-        fn u32(&mut self) -> u32 {
-            (self.next_u64() >> 32) as u32
-        }
-
-        fn i16(&mut self) -> i16 {
-            self.u16() as i16
-        }
-
-        fn record(&mut self) -> CalibRecord {
-            CalibRecord {
-                seq: self.u32(),
-                board_uid: [self.u32(), self.u32(), self.u32()],
-                offset_enable_lsb: [self.i16(), self.i16(), self.i16()],
-                offset_safe_off_lsb: [self.i16(), self.i16(), self.i16()],
-                gain_q14: [self.u16(), self.u16()],
-                ovp_mv: self.u16(),
-            }
-        }
-
-        fn corrupt(&mut self, bytes: &mut [u8; CALIB_RECORD_BYTES]) {
-            let at = (self.next_u64() % CALIB_RECORD_BYTES as u64) as usize;
-            let bit = (self.next_u64() % 8) as u32;
-            if let Some(cell) = bytes.get_mut(at) {
-                *cell ^= 1 << bit;
-            }
-        }
-    }
-
     #[test]
     fn prop_record_roundtrip_and_single_bit_flips_10k() {
         let mut rng = PropRng::new(0x00CA_11B0_0001);
         for _ in 0..10_000 {
-            let rec = rng.record();
+            let rec = record(&mut rng);
             assert_eq!(CalibRecord::decode(&rec.encode()), Ok(rec));
         }
         for _ in 0..32 {
-            let rec = rng.record();
+            let rec = record(&mut rng);
             let raw = rec.encode();
             assert_eq!(CalibRecord::decode(&raw), Ok(rec));
             for byte in 0..CALIB_RECORD_BYTES {
@@ -534,7 +486,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn prop_dual_slot_selection_10k() {
         let mut rng = PropRng::new(0x00CA_11B0_0002);
@@ -542,9 +493,9 @@ mod tests {
         let foreign = [rng.u32(), rng.u32(), rng.u32()];
         let (mut both_valid, mut corrupted) = (0usize, 0usize);
         for _ in 0..10_000 {
-            let mut rec_a = rng.record();
+            let mut rec_a = record(&mut rng);
             rec_a.board_uid = uid;
-            let mut rec_b = rng.record();
+            let mut rec_b = record(&mut rng);
             rec_b.board_uid = uid;
             let mut raw_a = rec_a.encode();
             let mut raw_b = rec_b.encode();

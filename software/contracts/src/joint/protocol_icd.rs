@@ -521,7 +521,6 @@ const _: () = assert!(SLOW_TRUST_COMMITTED & SLOW_TRUST_RESERVED_MASK == 0);
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample_cmd() -> CmdFrame {
         CmdFrame {
             ver_mode: CmdFrame::new_ver_mode(Mode::Run.as_u8()),
@@ -532,7 +531,6 @@ mod tests {
             i_q_ref_ma: -1_234,
         }
     }
-
     fn sample_fb() -> FbFrame {
         FbFrame {
             theta_e: 0xABCD,
@@ -542,7 +540,6 @@ mod tests {
             fault_code: FaultCode::HardFault.as_u8(),
         }
     }
-
     fn sample_diag() -> FbDiagFrame {
         FbDiagFrame {
             state: 0x5A0B_0043,
@@ -550,7 +547,6 @@ mod tests {
             isr_cycles: 4_123,
         }
     }
-
     fn sample_pages() -> [SlowFrame; 4] {
         [
             SlowFrame::Gains(SlowPage0 {
@@ -583,7 +579,6 @@ mod tests {
             }),
         ]
     }
-
     fn poke<const N: usize>(mut raw: [u8; N], at: usize, value: u8) -> [u8; N] {
         let Some(slot) = raw.get_mut(at) else {
             panic!("offset {at} out of range")
@@ -591,7 +586,6 @@ mod tests {
         *slot = value;
         raw
     }
-
     #[test]
     fn cmd_frame_roundtrips_and_accepts_all_valid_modes() {
         let frame = sample_cmd();
@@ -610,7 +604,6 @@ mod tests {
             assert_eq!(CmdFrame::decode(&frame.encode()), Ok(frame));
         }
     }
-
     #[test]
     fn cmd_decode_rejects_invalid_fields() {
         let bad = poke(
@@ -649,7 +642,6 @@ mod tests {
             Err(DecodeError::Rejected)
         );
     }
-
     #[test]
     fn fb_and_diag_frames_roundtrip_and_reject_bad_codes() {
         let frame = sample_fb();
@@ -673,7 +665,6 @@ mod tests {
                 Err(DecodeError::Rejected)
             );
         }
-
         let frame = sample_diag();
         assert_eq!(FbDiagFrame::decode(&frame.encode()), Ok(frame));
         let raw = frame.encode();
@@ -685,7 +676,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn slow_frames_roundtrip_and_reject_reserved_fields() {
         for frame in sample_pages() {
@@ -730,7 +720,6 @@ mod tests {
         assert_eq!(SlowFrame::decode(&stats_frame.encode()), Ok(stats_frame));
         assert_eq!(SlowFrame::decode(&timing_frame.encode()), Ok(timing_frame));
     }
-
     #[test]
     fn golden_bytes_pin_each_wire_field() {
         let cmd = CmdFrame {
@@ -777,14 +766,11 @@ mod tests {
             [0x23, 0xFA, 0xDC, 0x05, 0xEF, 0xBE, 0xAD, 0xDE]
         );
     }
-
     struct PropRng(u64);
-
     impl PropRng {
         fn new(seed: u64) -> Self {
             Self(seed)
         }
-
         fn next_u64(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut z = self.0;
@@ -792,30 +778,23 @@ mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         }
-
         fn byte(&mut self) -> u8 {
             (self.next_u64() >> 56) as u8
         }
-
         fn u16(&mut self) -> u16 {
             (self.next_u64() >> 48) as u16
         }
-
         fn i16(&mut self) -> i16 {
             self.u16() as i16
         }
-
         fn below(&mut self, n: u64) -> u64 {
             self.next_u64() % n
         }
-
         fn bytes8(&mut self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
             self.next_u64().to_le_bytes()
         }
     }
-
     const PROPS: usize = 50_000;
-
     fn commandable_mode(rng: &mut PropRng) -> u8 {
         match rng.below(4) {
             0 => Mode::Standby.as_u8(),
@@ -824,19 +803,15 @@ mod tests {
             _ => Mode::Bench.as_u8(),
         }
     }
-
     fn valid_mode(rng: &mut PropRng) -> u8 {
         rng.below(6) as u8
     }
-
     fn valid_calib(rng: &mut PropRng) -> u8 {
         (rng.below(5) as u8) << 4
     }
-
     fn valid_fault(rng: &mut PropRng) -> u8 {
         rng.below(12) as u8
     }
-
     fn cmd_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
         let [ver_mode, flags, _, aux, _, _, _, _] = *raw;
         if ver_mode >> 4 != ICD_VERSION || flags & CMD_FLAGS_RESERVED_MASK != 0 {
@@ -847,7 +822,6 @@ mod tests {
         }
         flags & CMD_FLAG_BENCH_INJECT == 0 || (aux <= 2 && le16(raw, 4) == 0)
     }
-
     fn fb_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
         let [_, _, _, _, _, _, state_lo, fault_code] = *raw;
         let word = StatusWord::from_raw(u32::from(state_lo));
@@ -855,12 +829,10 @@ mod tests {
             && word.calib_state().is_some()
             && FaultCode::from_u8(fault_code).is_some()
     }
-
     fn diag_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
         let word = StatusWord::from_raw(le32(raw, 0));
         word.mode().is_some() && word.calib_state().is_some() && word.fault_code().is_some()
     }
-
     fn slow_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
         let [ver_page, b1, b2, b3, _, _, _, _] = *raw;
         if ver_page >> 4 != ICD_VERSION {
@@ -873,7 +845,6 @@ mod tests {
             _ => false,
         }
     }
-
     fn valid_cmd(rng: &mut PropRng) -> CmdFrame {
         let flags = rng.byte() & 0x1F;
         let bench = flags & CMD_FLAG_BENCH_INJECT != 0;
@@ -890,7 +861,6 @@ mod tests {
             i_q_ref_ma: rng.i16(),
         }
     }
-
     fn valid_fb(rng: &mut PropRng) -> FbFrame {
         FbFrame {
             theta_e: rng.u16(),
@@ -900,7 +870,6 @@ mod tests {
             fault_code: valid_fault(rng),
         }
     }
-
     fn valid_diag(rng: &mut PropRng) -> FbDiagFrame {
         let mode = u32::from(valid_mode(rng));
         let calib = u32::from(valid_calib(rng));
@@ -912,7 +881,6 @@ mod tests {
             isr_cycles: rng.u16(),
         }
     }
-
     fn valid_slow(rng: &mut PropRng) -> SlowFrame {
         match rng.below(4) {
             0 => SlowFrame::Gains(SlowPage0 {
@@ -945,7 +913,6 @@ mod tests {
             }),
         }
     }
-
     #[test]
     fn valid_frames_roundtrip_50k() {
         let mut rng = PropRng::new(0x1CD2_0000_0001);
@@ -964,7 +931,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn raw_fuzz_is_panic_free_and_rejects_exactly_on_invariants() {
         let mut rng = PropRng::new(0x1CD2_0000_0002);

@@ -37,18 +37,60 @@ pub use crate::motor::protocol_types::{
 
 #[cfg(test)]
 extern crate std;
-
+#[cfg(test)]
+pub mod test_support {
+    pub struct PropRng(u64);
+    impl PropRng {
+        pub fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        pub fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        pub fn byte(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+        pub fn u16(&mut self) -> u16 {
+            (self.next_u64() >> 48) as u16
+        }
+        pub fn u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+        pub fn i16(&mut self) -> i16 {
+            self.u16() as i16
+        }
+        pub fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+        pub fn range64(&mut self, lo: f64, hi: f64) -> f64 {
+            let unit = ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+            lo + unit * (hi - lo)
+        }
+        pub fn bytes8(&mut self) -> [u8; 8] {
+            self.next_u64().to_le_bytes()
+        }
+        pub fn corrupt(&mut self, bytes: &mut [u8]) {
+            let at = (self.next_u64() % bytes.len() as u64) as usize;
+            let bit = (self.next_u64() % 8) as u32;
+            if let Some(cell) = bytes.get_mut(at) {
+                *cell ^= 1 << bit;
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::joint::{protocol_faults as faults, protocol_icd as icd};
-
     #[test]
     fn duty_coast_is_six_low_not_zero_modulation() {
         assert_ne!(Duty::coast(), Duty::zero_modulation());
         assert!(matches!(Duty::coast(), Duty::Coast));
     }
-
     #[test]
     fn mode_and_calib_encoding_matches_status_word_bits() {
         for raw in 0u8..=5 {
@@ -67,7 +109,6 @@ mod tests {
             assert_eq!(word.mode_bits(), 0);
         }
     }
-
     #[test]
     fn status_word_bit_fields_do_not_overlap() {
         let all = StatusWord::from_raw(u32::MAX);
@@ -80,7 +121,6 @@ mod tests {
         assert_eq!(all.encoder_bits(), 0xF);
         assert_eq!(all.fault_code_bits(), 0xFF);
         assert_eq!(all.frame_seq(), 0xFF);
-
         let calib = StatusWord::from_raw(1 << faults::CALIB_SHIFT);
         assert_eq!(calib.calib_bits(), 1);
         assert_eq!(calib.mode_bits(), 0);
@@ -88,14 +128,12 @@ mod tests {
         assert_eq!(calib.fault_code_bits(), 0);
         assert_eq!(calib.frame_seq(), 0);
         assert!(!calib.sample_valid());
-
         let fault =
             StatusWord::from_raw(u32::from(FaultCode::OverCurrent.as_u8()) << faults::FAULT_SHIFT);
         assert_eq!(fault.fault_code(), Some(FaultCode::OverCurrent));
         assert_eq!(fault.frame_seq(), 0);
         assert_eq!(fault.mode_bits(), 0);
     }
-
     #[test]
     fn slow_frame_trust_bits_complement_status_bits() {
         assert_eq!(icd::SLOW_TRUST_TRUSTED, 1 << 0);
@@ -118,7 +156,6 @@ mod tests {
         assert_eq!(icd::SLOW_TRUST_RESERVED_MASK, 0xC0);
         assert_eq!(u32::from(icd::SLOW_TRUST_RESERVED_MASK) & 0x3F, 0);
     }
-
     #[test]
     fn status_word_unknown_codes_are_not_silently_accepted() {
         for raw in 6u8..=15 {

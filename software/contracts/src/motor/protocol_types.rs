@@ -255,7 +255,6 @@ const _: () =
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn q15_rounds_half_away_from_zero_and_saturates() {
         let half_lsb = 0.5 / Q15_FULL_SCALE;
@@ -277,7 +276,6 @@ mod tests {
             assert_eq!(Q15::from_ratio(ratio).raw(), raw, "ratio {ratio}");
         }
     }
-
     #[test]
     fn q15_ratio_roundtrip_is_lossless() {
         for raw in [
@@ -296,7 +294,6 @@ mod tests {
             assert_eq!(Q15::from_ratio(Q15::from_raw(raw).to_ratio()).raw(), raw);
         }
     }
-
     #[test]
     fn clamped_modulation_boundary_and_saturation() {
         assert_eq!(MODULATION_MAX_RAW, 19_660);
@@ -322,7 +319,6 @@ mod tests {
             let q = Q15::from_raw(raw);
             assert_eq!(ClampedModulation::try_new(q), Err(q));
         }
-
         for (raw, expected) in [
             (i16::MAX, MODULATION_MAX_RAW),
             (i16::MIN, -MODULATION_MAX_RAW),
@@ -332,7 +328,6 @@ mod tests {
             assert_eq!(saturated.get().raw(), expected);
         }
     }
-
     #[test]
     fn duty_coast_stays_distinct_from_zero_modulation() {
         assert_ne!(Duty::Coast, Duty::zero_modulation());
@@ -343,7 +338,6 @@ mod tests {
             Duty::Coast => panic!("zero_modulation 不得为 Coast"),
         }
     }
-
     #[test]
     fn calib_step_next_walks_all_seven_steps_once() {
         let mut step = CalibStep::from_u8(0);

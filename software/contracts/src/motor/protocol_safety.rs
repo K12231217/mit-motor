@@ -241,7 +241,6 @@ const _: () = assert!(core::mem::offset_of!(RawTraceFrame, flags) == 10);
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn default_calibration_is_neutral_and_valid() {
         let cal = ActiveCalibration::default();
@@ -250,7 +249,6 @@ mod tests {
         assert_eq!(cal.offset_lsb, [config_hw::ADC_MIDSCALE_CODE; 3]);
         assert!(cal.is_valid());
     }
-
     #[test]
     fn crc_is_deterministic_and_catches_tampering() {
         let cal = ActiveCalibration::new(7, [1.0, 0.95, 1.05], [2_048.0, 2_050.0, 2_046.0]);
@@ -266,7 +264,6 @@ mod tests {
         tampered.gain = [1.0, 1.0, 1.0];
         assert!(!tampered.is_valid());
     }
-
     #[test]
     fn words_roundtrip_preserves_bits_and_crc() {
         let cal = ActiveCalibration::new(42, [1.0, 0.9, 1.1], [2_000.0, 2_100.0, 2_200.0]);
@@ -276,7 +273,6 @@ mod tests {
         assert!(back.is_valid());
         assert_eq!(back.to_words(), words);
     }
-
     #[test]
     fn shadow_candidate_needs_a_permit_to_become_active() {
         let cal = ShadowCandidate::neutral().into_active(3);
@@ -284,7 +280,6 @@ mod tests {
         assert_eq!(cal.gain, [1.0; 3]);
         assert!(cal.is_valid());
     }
-
     #[test]
     fn state_and_reason_codes_roundtrip() {
         assert_eq!(SafetyState::from_u8(0), Some(SafetyState::Armed));
@@ -303,7 +298,6 @@ mod tests {
         assert_eq!(verdict.reason, Some(TripReason::KclRho));
         assert!(!SafetyVerdict::clear().is_tripped());
     }
-
     #[test]
     fn trace_frame_flags_are_independent_bits() {
         let frame = RawTraceFrame {

@@ -153,7 +153,7 @@ fn round_sat_u16(x: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::test_support::PropRng;
     fn frame() -> CmdFrame {
         CmdFrame {
             ver_mode: CmdFrame::new_ver_mode(Mode::Run.as_u8()),
@@ -164,7 +164,6 @@ mod tests {
             i_q_ref_ma: 500,
         }
     }
-
     #[test]
     fn physical_scalings_round_and_saturate() {
         for (amps, ma) in [
@@ -200,7 +199,6 @@ mod tests {
             assert_eq!(value, code);
         }
     }
-
     #[test]
     fn duty_norm_and_clamped_modulation_round_trip() {
         let min = f32::from(hw::PWM_ARR) * (1.0 - hw::D_MAX);
@@ -218,7 +216,6 @@ mod tests {
         assert_eq!(c.get().raw(), max_raw);
         assert_eq!(b.get().raw(), max_raw);
     }
-
     #[test]
     fn frame_precedence_is_explicit() {
         let mut f = frame();
@@ -261,7 +258,6 @@ mod tests {
         f.i_q_ref_ma = 0;
         assert_eq!(cmd_from_frame(&f, None), Ok(Cmd::SetMode(Mode::Run)));
     }
-
     #[test]
     fn cmd_to_view_keeps_ttl_and_bench_fields() {
         let base = CmdView {
@@ -300,28 +296,6 @@ mod tests {
         assert_eq!(target.bench_phase, 0xFF);
         assert_eq!(target.bench_amps_10ma, 0);
     }
-
-    struct PropRng(u64);
-
-    impl PropRng {
-        fn new(seed: u64) -> Self {
-            Self(seed)
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        }
-
-        fn range64(&mut self, lo: f64, hi: f64) -> f64 {
-            let unit = ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
-            lo + unit * (hi - lo)
-        }
-    }
-
     #[test]
     fn wire_ma_scaling_roundtrips_over_every_i16() {
         let mut prev = f32::NEG_INFINITY;
@@ -337,7 +311,6 @@ mod tests {
             raw += 1;
         }
     }
-
     #[test]
     fn wire_scaling_properties_50k() {
         const PROPS: usize = 50_000;
@@ -371,7 +344,6 @@ mod tests {
         }
         assert_eq!(rad_to_theta_u16(f32::NAN), 0);
         assert_eq!(rad_to_theta_u16(f32::INFINITY), 0);
-
         for _ in 0..PROPS {
             let amps = rng.range64(-31.0, 31.0) as f32;
             let hi = rng.range64(-31.0, 31.0) as f32;
@@ -379,7 +351,6 @@ mod tests {
             assert!((f64::from(ma) * lsb_amps - f64::from(amps)).abs() <= 1.5 * lsb_amps);
             let (lo_v, hi_v) = if amps <= hi { (amps, hi) } else { (hi, amps) };
             assert!(amps_to_ma(lo_v) <= amps_to_ma(hi_v));
-
             let rad = rng.range64(-20.0 * tau64, 20.0 * tau64) as f32;
             let code = rad_to_theta_u16(rad);
             let mut err = (f64::from(code) * lsb_theta - f64::from(rad)).abs() % tau64;
@@ -393,11 +364,9 @@ mod tests {
                 jump = 65_536 - jump;
             }
             assert!(jump <= 2);
-
             let gain = rng.range64(0.0, 3.9) as f32;
             let q_code = gain_to_q14(gain);
             assert!((f64::from(q_code) / q14_one - f64::from(gain)).abs() <= 2.0 / q14_one);
-
             let det = rng.range64(0.0, 0.6) as f32;
             let det_code = det_to_1e5(det);
             assert!((f64::from(det_code) / 1e5 - f64::from(det)).abs() <= 2.0 / 1e5);
@@ -405,7 +374,6 @@ mod tests {
             let z_code = z_to_1e4(z);
             assert!((f64::from(z_code) / 1e4 - f64::from(z)).abs() <= 2.0 / 1e4);
         }
-
         let arr = f32::from(hw::PWM_ARR);
         let min_duty = arr * (1.0 - hw::D_MAX);
         let max_duty = arr * hw::D_MAX;

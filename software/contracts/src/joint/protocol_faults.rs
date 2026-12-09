@@ -209,7 +209,6 @@ const _: () = assert!(SEQ_SHIFT + 8 == 32);
 mod tests {
     use super::*;
     use crate::motor::protocol_trust::Trust;
-
     #[test]
     fn setters_preserve_unrelated_fields() {
         let word = StatusWord::from_raw(0xA5A5_0000)
@@ -224,7 +223,6 @@ mod tests {
         assert!(!word.sample_valid());
         assert_eq!(word.frame_seq(), 0xA5);
     }
-
     #[test]
     fn trust_bits_land_on_the_documented_status_bits() {
         let all_passed = StatusWord::ZERO
@@ -235,7 +233,6 @@ mod tests {
         assert_eq!(excitation_only.raw(), Trust::UntrustedBias.status_bits());
         assert_eq!(excitation_only.raw() & (1 << CONSISTENT_BIT), 0);
     }
-
     #[test]
     fn out_of_range_flag_bit_is_a_noop() {
         let word = StatusWord::from_raw(0x1234_5678);
