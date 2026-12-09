@@ -102,7 +102,7 @@ pub fn cmd_from_frame(frame: &CmdFrame, calib: Option<CalibPayload>) -> Result<C
             .ok_or(WireError::MissingCalibPayload);
     }
     if frame.flags & CMD_FLAG_BENCH_INJECT != 0 {
-        let phase_sel = match frame.bench_phase {
+        let phase_sel = match frame.aux {
             0 => 0,
             1 => 1,
             2 => 2,
@@ -110,11 +110,11 @@ pub fn cmd_from_frame(frame: &CmdFrame, calib: Option<CalibPayload>) -> Result<C
         };
         return Ok(Cmd::Bench {
             phase_sel,
-            amps: f32::from(frame.bench_amps_10ma) * LSB_BENCH_AMPS,
+            amps: ma_to_amps(frame.i_q_ref_ma),
         });
     }
 
-    let mode = Mode::from_u8(frame.mode).ok_or(WireError::InvalidMode)?;
+    let mode = Mode::from_u8(frame.mode_raw()).ok_or(WireError::InvalidMode)?;
     if !mode.is_commandable() {
         return Err(WireError::InvalidMode);
     }
@@ -190,20 +190,16 @@ fn round_sat_u16(x: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::joint::protocol_icd::{CmdFrame, ICD_VERSION};
+    use crate::joint::protocol_icd::CmdFrame;
 
     fn frame() -> CmdFrame {
         CmdFrame {
-            mode: Mode::Run.as_u8(),
+            ver_mode: CmdFrame::new_ver_mode(Mode::Run.as_u8()),
             flags: 0,
-            ttl_ms: 20,
+            seq: 7,
+            aux: 20,
             i_d_ref_ma: 0,
             i_q_ref_ma: 500,
-            seq: 7,
-            bench_phase: 0xFF,
-            bench_amps_10ma: 0,
-            ver: ICD_VERSION,
-            rsvd: [0; 3],
         }
     }
 
@@ -284,18 +280,19 @@ mod tests {
         );
 
         f.flags = CMD_FLAG_BENCH_INJECT;
-        f.bench_phase = 2;
-        f.bench_amps_10ma = -12;
+        f.aux = 2;
+        f.i_q_ref_ma = -12;
         assert_eq!(
             cmd_from_frame(&f, None),
             Ok(Cmd::Bench {
                 phase_sel: 2,
-                amps: -0.12
+                amps: -0.012
             })
         );
 
         f.flags = CMD_FLAG_ENABLE;
-        f.bench_phase = 0xFF;
+        f.aux = 0xFF;
+        f.i_q_ref_ma = 500;
         assert_eq!(
             cmd_from_frame(&f, None),
             Ok(Cmd::SetTarget(DqTarget {

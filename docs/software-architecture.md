@@ -121,7 +121,7 @@ exclude = ["software/firmware", "software/xtask", "software/bsp"]         # 独�
 software/contracts/            # 零依赖、零 unsafe、host+target 双用（包名 contracts，layer lib）
   src/lib.rs            #   只做 re-export；公共头
   src/joint/mod.rs      #   joint 模块树
-  src/joint/protocol_icd.rs      #   CmdFrame/FbFrame/SlowFrame
+  src/joint/protocol_icd.rs      #   Classic CAN 8 B ICD v2：CmdFrame/FbFrame/FbDiagFrame/4 页 SlowFrame
   src/joint/protocol_wire.rs     #   CmdFrame→Cmd→CmdView、定点缩放
   src/joint/protocol_events.rs   #   Event / Cmd + 队列容量
   src/joint/protocol_faults.rs   #   FaultCode + 32 bit 状态字

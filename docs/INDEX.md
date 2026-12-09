@@ -64,6 +64,7 @@
 | 18 | 过压保护：本板无外部 `TIM1_BKIN` 引脚，不做 PCB 改动；片上 `COMP6 (PB11=VBUS) → TIM1_AF1.BKCMP6E` 硬件异步 latch 硅片可行（RC 限制瞬态 ~0.76–2.5 ms，CPU 无关），待 Wave 2 BSP + HIL 验证；软件 OVP 停机保留 | 软件 OVP 已实现 + HIL（27.5 V 跳闸，2026-11-28） |
 | 19 | 不装 NTC 通道；网表 `ADC12_IN6` 悬空且脚 11 无匹配通道，固件不得使用 | 已定（2026-11-28） |
 | 20 | 死区 `PWM_DEADTIME_NS = 200`（`DTG = 34`，HR-302 区间内，2.7× 开关沿余量；低速死区压降 240→96 mV）；**大电流 3–5 A 开关沿未用示波器复核**，改板或换功率级前必须重测 | 已实现 + HIL（2026-12-07，PR #8） |
+| 21 | 外部 CAN 线协议只走 Classic CAN 2.0A（11-bit 标准帧、1 Mbit/s、单帧 ≤8 B，ICD v2：8 B 实时 `CMD`/`FB`/`FB_DIAG` + 4 页 8 B 慢帧，对齐 SIT3051TK 与 `bus_can.rs` 单过滤器） | 已实现（contracts） |
 
 ## 4. 待裁决
 

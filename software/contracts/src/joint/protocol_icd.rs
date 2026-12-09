@@ -1,35 +1,34 @@
-//! CAN FD 线协议（ICD v1）：命令帧、反馈帧、慢帧的 `repr(C)` 布局。
+//! Classic CAN 2.0A 线协议（ICD v2）：8 B 命令/反馈/诊断帧与 4 页 8 B 慢帧布局。
 //!
 //! # 通用约定
 //!
 //! - 11-bit 标准帧：ID 低 7 位是节点号 `n`（1..=127，0 留给上位机），
-//!   `CMD = 0x080 | n`、`FB = 0x100 | n`、`SLOW = 0x180 | n`。
-//! - 数据段 2 Mbit/s；`CMD` 定长 16 B，`FB` / `SLOW` 定长 32 B（都是合法 FD DLC）。
-//! - 全部小端（M4 原生顺序）。`rsvd` 必须写 0，接收侧见非 0 即整帧丢弃并计 `dropped`，
-//!   这是版本探测防线，不做静默兼容。
+//!   `CMD = 0x080 | n`、`FB = 0x100 | n`、`SLOW = 0x180 | n`、`FB_DIAG = 0x200 | n`。
+//! - 单帧数据段不超过 [`CLASSIC_CAN_MAX_BYTES`]（8 B），全部小端（M4 原生顺序）。
+//! - `rsvd*` 必须写 0，接收侧见非 0 即整帧丢弃并计 `dropped`，这是版本探测防线。
 //! - 物理量是定点整数加明确 LSB；标识符带单位后缀（PRE-06）。
-//! - 没有"置信度 0–100 %"字段：置信度由 `d` / `z` / `pred_pp` / `trust` 表达。
-//! - `g_b` / `g_c` 只是两个相对增益；共模增益不可观测，帧里不得出现"平均增益"。
+//! - 版本号占首字节高 4 位，低 4 位是模式号或慢帧页号。
 //!
 //! # 有损字段
 //!
-//! `isr_cycles: u16`、`t_us: u32`（FB）与 `t_commit_us: u32`（SLOW）相对内部
-//! `u32` / `u64` 有损：`isr_cycles` 饱和到 `0xFFFF`；两个 32 bit 时间戳每 71.58 min
-//! 回绕一次，由主机解绕，固件不做回绕合并。
-//!
-//! 内部 `u64` µs 与线上 `u32` µs 不得直接混用：打包只走 [`timestamp_to_wire_us`]，
-//! 解包只走 [`timestamp_from_wire_us`]，截断点在源码里一眼可见。
+//! `isr_cycles: u16` 相对 DWT `u32` 饱和到 `0xFFFF`；`t_commit_us: u32` 每 71.58 min
+//! 回绕一次，由主机解绕，固件不做回绕合并。内部 `u64` µs 与线上 `u32` µs 不得直接
+//! 混用：打包只走 [`timestamp_to_wire_us`]，解包只走 [`timestamp_from_wire_us`]。
 //!
 //! # 解码契约
 //!
-//! 每帧的 `decode` 校验版本号、全部 `rsvd*` 与枚举字段取值；任一不符返回
-//! [`DecodeError::Rejected`] 并计 `dropped`，绝不 panic（PRE-05）。
+//! 每帧 `decode` 校验版本、保留位与枚举字段；任一不符返回 [`DecodeError::Rejected`]
+//! 并计 `dropped`，绝不 panic（PRE-05）。
 
 use crate::joint::config_budget;
+use crate::joint::protocol_faults::{FaultCode, StatusWord};
 use crate::motor::protocol_types::Mode;
 
-/// 布局版本（CMD/SLOW 帧的 `ver` 字段）。
-pub const ICD_VERSION: u8 = 1;
+/// 布局版本（`ver_mode` / `ver_page` 的高 4 位）。
+pub const ICD_VERSION: u8 = 2;
+
+/// Classic CAN 2.0A 单帧数据段上限，字节。
+pub const CLASSIC_CAN_MAX_BYTES: usize = 8;
 
 /// 板地址下限（0 预留给上位机）。
 pub const NODE_ADDR_MIN: u8 = 1;
@@ -42,6 +41,8 @@ pub const CAN_ID_CMD_BASE: u16 = 0x080;
 pub const CAN_ID_FB_BASE: u16 = 0x100;
 /// 慢帧 ID 基址（板 → 主机，50 Hz 或请求时）。
 pub const CAN_ID_SLOW_BASE: u16 = 0x180;
+/// 诊断帧 ID 基址（板 → 主机，状态/母线/ISR）。
+pub const CAN_ID_FB_DIAG_BASE: u16 = 0x200;
 
 /// 纯构造：命令帧 ID。
 pub const fn cmd_id(node_addr: u8) -> u16 {
@@ -56,6 +57,11 @@ pub const fn fb_id(node_addr: u8) -> u16 {
 /// 纯构造：慢帧 ID。
 pub const fn slow_id(node_addr: u8) -> u16 {
     CAN_ID_SLOW_BASE | (node_addr as u16)
+}
+
+/// 纯构造：诊断帧 ID。
+pub const fn fb_diag_id(node_addr: u8) -> u16 {
+    CAN_ID_FB_DIAG_BASE | (node_addr as u16)
 }
 
 // 缩放是协议事实，不是可调门限；门限见 `limits`。
@@ -80,8 +86,6 @@ pub const LSB_PP: f32 = 0.01;
 pub const LSB_CHI2: f32 = 0.01;
 /// `σ̂_e`：0.01 LSB/LSB。
 pub const LSB_SIGMA_E: f32 = 0.01;
-/// 温度：0.1 °C/LSB。
-pub const LSB_TEMP_C: f32 = 0.1;
 /// Q1.14 的 1.0。
 pub const GAIN_Q14_ONE: u16 = 16_384;
 
@@ -120,79 +124,86 @@ pub const CMD_FLAG_BENCH_INJECT: u8 = 1 << 4;
 /// 命令标志位保留掩码：b5..b7 必须为 0（版本探测防线，非 0 即整帧丢弃）。
 pub const CMD_FLAGS_RESERVED_MASK: u8 = 0xE0;
 
-/// `ttl_ms = 0`：用默认 [`config_budget::CAN_TIMEOUT_MS`]。
+/// `ttl_10ms = 0`：用默认 [`config_budget::CAN_TIMEOUT_MS`]。
+pub const TTL_STEP_DEFAULT: u8 = 0;
+/// `ttl_10ms = 0xFF`：不超时（只在台架/标定维护时用）。
+pub const TTL_STEP_NONE: u8 = 0xFF;
+/// 一个 TTL 步长，毫秒。
+pub const TTL_STEP_MS: u16 = 10;
+/// 默认 TTL 的毫秒值（0 是线上编码，不是 0 ms）。
 pub const TTL_MS_DEFAULT: u16 = 0;
-/// `ttl_ms = 0xFFFF`：不超时（只在台架/标定维护时用）。
+/// 不超时的毫秒哨兵。
 pub const TTL_MS_NONE: u16 = 0xFFFF;
 
-/// 纯取值：实际生效的 TTL（毫秒）。
-pub const fn effective_ttl_ms(ttl_ms: u16) -> u16 {
-    match ttl_ms {
-        TTL_MS_DEFAULT => config_budget::CAN_TIMEOUT_MS,
-        other => other,
+/// 纯取值：8 bit `ttl_10ms` 对应的实际生效 TTL（毫秒）。
+///
+/// `0` → [`config_budget::CAN_TIMEOUT_MS`]，`0xFF` → [`TTL_MS_NONE`]，
+/// 其余 `1..=254` → `10..=2540 ms`。
+pub const fn effective_ttl_ms(ttl_10ms: u8) -> u16 {
+    match ttl_10ms {
+        TTL_STEP_DEFAULT => config_budget::CAN_TIMEOUT_MS,
+        TTL_STEP_NONE => TTL_MS_NONE,
+        other => (other as u16) * TTL_STEP_MS,
     }
 }
 
-/// 命令帧（16 B，主机 → 板）。
-///
-/// `mode` 沿用 HR §6 编号：1 待机 / 2 标定 / 3 运行 / 4 台架；0（自检）与 5（故障）
-/// 不可命令。
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct CmdFrame {
-    /// 目标模式编号（`Mode::as_u8`；只接受 `is_commandable()` 为真的值）。
-    pub mode: u8,
-    /// 标志位（`CMD_FLAG_*`），b5..7 保留 = 0。
-    pub flags: u8,
-    /// 命令生存期，毫秒；0 = 默认 20 ms，0xFFFF = 不超时。
-    pub ttl_ms: u16,
-    /// d 轴电流参考，毫安（1 mA/LSB，±32.7 A）。
-    pub i_d_ref_ma: i16,
-    /// q 轴电流参考，毫安（1 mA/LSB）。
-    pub i_q_ref_ma: i16,
-    /// 主机帧计数，回绕。
-    pub seq: u16,
-    /// 台架相选择：0=A / 1=B / 2=C / 0xFF=非台架。
-    pub bench_phase: u8,
-    /// 台架注入电流，10 mA/LSB（由主机限幅，不用 `i_q_ref` 兼职）。
-    pub bench_amps_10ma: i8,
-    /// 布局版本，当前 = [`ICD_VERSION`]。
-    pub ver: u8,
-    /// 保留，必须为 0。
-    pub rsvd: [u8; 3],
+/// 纯构造：把版本号与低 4 位（模式号或页号）打包进首字节。
+pub const fn pack_ver_nibble(ver: u8, lo: u8) -> u8 {
+    (ver << 4) | (lo & 0x0F)
 }
 
-/// 反馈帧（32 B，板 → 主机，1 kHz）。
+/// 命令帧（8 B，主机 → 板）。
 ///
-/// 状态字 bit24–31 携带帧序号低 8 位，供 LA 与帧对时。
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `mode` 沿用 HR §6 编号：1 待机 / 2 标定 / 3 运行 / 4 台架；0（自检）与 5（故障）
+/// 不可命令。`aux` 在台架模式下是相选择，否则是 8 bit TTL。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct CmdFrame {
+    /// 高 4 位 = [`ICD_VERSION`]，低 4 位 = 模式编号。
+    pub ver_mode: u8,
+    /// 标志位（`CMD_FLAG_*`），b5..7 保留 = 0。
+    pub flags: u8,
+    /// 主机帧计数，8 bit 回绕（与状态字 bit24..31 对时）。
+    pub seq: u8,
+    /// 台架模式：相选择 0/1/2；其余模式：`ttl_10ms`。
+    pub aux: u8,
+    /// d 轴电流参考，毫安（1 mA/LSB）；台架模式下必须为 0。
+    pub i_d_ref_ma: i16,
+    /// q 轴电流参考，毫安（1 mA/LSB）；台架模式下是注入电流。
+    pub i_q_ref_ma: i16,
+}
+
+/// 反馈帧（8 B，板 → 主机，1 kHz 实时伺服反馈）。
+///
+/// 状态字只带低 8 位（模式/标定/采样有效）与故障码；完整状态字在 [`FbDiagFrame`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct FbFrame {
-    /// 32 bit 状态字（`faults::StatusWord`）。
-    pub state: u32,
-    /// 样本时间戳（TIM5，1 µs，u32）；71.58 min 回绕一次，由主机解绕。
-    /// 打包只走 [`timestamp_to_wire_us`]。
-    pub t_us: u32,
-    /// ISR 周期数（DWT，饱和 0xFFFF）。
-    pub isr_cycles: u16,
-    /// VREFINT 原始码：`VDDA = 3.0 V × CAL / code`。
-    pub vrefint: u16,
-    /// 三相电流，毫安（1 mA/LSB）。
-    pub i_abc_ma: [i16; 3],
-    /// dq 电流，毫安。
-    pub i_dq_ma: [i16; 2],
     /// 电角度，2π/65536 rad/LSB。
     pub theta_e: u16,
     /// 转速，0.01 rad/s/LSB。
     pub vel_crad_s: i16,
+    /// q 轴电流，毫安（1 mA/LSB）。
+    pub i_q_ma: i16,
+    /// 状态字 bits 0..7：`mode[3:0] | calib[6:4] | sample_valid[7]`。
+    pub state_lo: u8,
+    /// 状态字 bits 16..23（`FaultCode::as_u8`）。
+    pub fault_code: u8,
+}
+
+/// 诊断帧（8 B，板 → 主机，状态/母线/ISR）。
+///
+/// `state` 是完整 32 bit 状态字（含 `frame_seq` bits 24..31）；解码按
+/// [`StatusWord`] 的位域契约校验模式、标定与故障码枚举。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct FbDiagFrame {
+    /// 完整 32 bit 状态字（`faults::StatusWord`）。
+    pub state: u32,
     /// 母线电压，10 mV/LSB。
     pub vbus_10mv: u16,
-    /// 采样窗口余量，千分比；0 = 无余量。
-    pub margin_permille: u8,
-    /// 队列/样本丢弃计数，饱和 u8。
-    pub dropped: u8,
-    /// 保留，必须为 0。
-    pub rsvd: u16,
+    /// ISR 周期数（DWT，饱和 0xFFFF）。
+    pub isr_cycles: u16,
 }
 
 /// `trust` 位：四维门与 χ² 全过。
@@ -211,370 +222,512 @@ pub const SLOW_TRUST_COMMITTED: u8 = 1 << 5;
 /// `trust` 保留掩码：b6..b7 必须为 0（版本探测防线）。
 pub const SLOW_TRUST_RESERVED_MASK: u8 = 0xC0;
 
-/// 慢帧（32 B，板 → 主机，50 Hz 或请求时）。
-///
-/// 布局是线协议：自然对齐、无填充，不是 `packed`；`packed` 会让字段引用在
-/// `forbid(unsafe_code)` 与 `deny(indexing_slicing)` 下无法安全访问。全部 `rsvd*`
-/// 必须为 0，`decode` 见非 0 即 [`DecodeError::Rejected`]。
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// 慢帧页数；页号占首字节低 4 位，固定 `0..=3`。
+pub const SLOW_PAGE_COUNT: u8 = 4;
+
+/// 慢帧页 0（增益与参考相，8 B）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub struct SlowFrame {
-    /// 参考相增益：0=A / 1=B / 2=C（参考相增益 ≡ 1.0）。
-    pub g_ref_phase: u8,
+pub struct SlowPage0 {
+    /// 高 4 位 = [`ICD_VERSION`]，低 4 位 = 页号 0。
+    pub ver_page: u8,
     /// 闸门位（`SLOW_TRUST_*`），与状态字 bit7–10 互补表达。
     pub trust: u8,
-    /// 布局版本，当前 = [`ICD_VERSION`]。
-    pub ver: u8,
+    /// 参考相增益：0=A / 1=B / 2=C（参考相增益 ≡ 1.0）。
+    pub g_ref_phase: u8,
     /// 保留，必须为 0。
-    pub rsvd0: u8,
+    pub rsvd: u8,
     /// B 相相对增益，Q1.14（1.0 = 16384）。
     pub g_b_q14: u16,
     /// C 相相对增益，Q1.14。
     pub g_c_q14: u16,
+}
+
+/// 慢帧页 1（闸门维度，8 B）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct SlowPage1 {
+    /// 高 4 位 = [`ICD_VERSION`]，低 4 位 = 页号 1。
+    pub ver_page: u8,
+    /// 保留，必须为 0。
+    pub rsvd: u8,
     /// `d = det(S)/tr²(S)`，1e-5/LSB（0.02 = 200，上限 0.25 = 2500）。
     pub d_1e5: u16,
     /// `z`，1e-4/LSB（0.02 = 200，饱和 0xFFFF）。
     pub z_1e4: u16,
     /// 预测精度界，0.01 pp/LSB（0.05 pp = 5）。
     pub pred_pp_centi: u16,
+}
+
+/// 慢帧页 2（统计量，8 B）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct SlowPage2 {
+    /// 高 4 位 = [`ICD_VERSION`]，低 4 位 = 页号 2。
+    pub ver_page: u8,
+    /// 队列/样本丢弃计数，饱和 u8。
+    pub dropped: u8,
     /// χ² 统计量，0.01/LSB（9.21 = 921）。
     pub chi2_centi: u16,
     /// 受试样本数，饱和 u16。
     pub n_samples: u16,
     /// `σ̂_e`，0.01 LSB/LSB（2.6 LSB = 260）。
     pub sigma_e_centi: u16,
-    /// NTC 温度，0.1 °C/LSB。
-    pub temp_dc: i16,
-    /// 保留，必须为 0（占住偏移 22，使 `t_commit_us` 落在自然的 4 字节位置）。
-    pub rsvd2: u16,
+}
+
+/// 慢帧页 3（时序与基准，8 B）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct SlowPage3 {
+    /// 高 4 位 = [`ICD_VERSION`]，低 4 位 = 页号 3。
+    pub ver_page: u8,
+    /// 采样窗口余量，千分比；0 = 无余量。
+    pub margin_permille: u8,
+    /// VREFINT 原始码：`VDDA = 3.0 V × CAL / code`。
+    pub vrefint: u16,
     /// 提交时刻（TIM5，1 µs，u32）；0 = 未提交。
     ///
     /// 71.58 min 回绕一次，由主机解绕；打包只走 [`timestamp_to_wire_us`]。
     pub t_commit_us: u32,
-    /// 保留，必须为 0（以后扩字段；非 0 即整帧丢弃）。
-    pub rsvd1: [u8; 4],
+}
+
+/// 慢帧（8 B，板 → 主机，50 Hz 或请求时）：4 页轮转。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlowFrame {
+    /// 页 0：增益与参考相。
+    Gains(SlowPage0),
+    /// 页 1：闸门维度。
+    Gate(SlowPage1),
+    /// 页 2：统计量。
+    Stats(SlowPage2),
+    /// 页 3：时序与基准。
+    Timing(SlowPage3),
 }
 
 impl CmdFrame {
-    /// 编码成 16 B 小端线格式。与 [`Self::decode`] 严格互逆（`rsvd` 原样写出，
-    /// 调用方负责保持为 0）。
-    pub fn encode(&self) -> [u8; 16] {
-        let [ttl_lo, ttl_hi] = self.ttl_ms.to_le_bytes();
+    /// 纯构造：把 [`ICD_VERSION`] 与 `mode` 打包成 `ver_mode`。
+    pub const fn new_ver_mode(mode: u8) -> u8 {
+        pack_ver_nibble(ICD_VERSION, mode)
+    }
+
+    /// 纯取值：首字节高 4 位的版本号。
+    pub const fn ver(self) -> u8 {
+        self.ver_mode >> 4
+    }
+
+    /// 纯取值：首字节低 4 位的模式编号。
+    pub const fn mode_raw(self) -> u8 {
+        self.ver_mode & 0x0F
+    }
+
+    /// 编码成 8 B 小端线格式。与 [`Self::decode`] 严格互逆。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
         let [d_lo, d_hi] = self.i_d_ref_ma.to_le_bytes();
         let [q_lo, q_hi] = self.i_q_ref_ma.to_le_bytes();
-        let [seq_lo, seq_hi] = self.seq.to_le_bytes();
-        let [bench_amps] = self.bench_amps_10ma.to_le_bytes();
-        let [r0, r1, r2] = self.rsvd;
         [
-            self.mode,
+            self.ver_mode,
             self.flags,
-            ttl_lo,
-            ttl_hi,
+            self.seq,
+            self.aux,
             d_lo,
             d_hi,
             q_lo,
             q_hi,
-            seq_lo,
-            seq_hi,
-            self.bench_phase,
-            bench_amps,
-            self.ver,
-            r0,
-            r1,
-            r2,
         ]
     }
 
-    /// 解码并校验版本、保留字节、保留标志位、模式与台架相选择。
+    /// 解码并校验版本、保留标志位、模式与台架字段。
     ///
     /// # Errors
     ///
     /// 下列任一情况返回 [`DecodeError::Rejected`]：
     ///
-    /// - `ver != ICD_VERSION`，或 `rsvd != [0; 3]`；
+    /// - 首字节高 4 位不是 [`ICD_VERSION`]；
     /// - `flags` 与 [`CMD_FLAGS_RESERVED_MASK`] 非零；
-    /// - `mode` 不是 `Mode::is_commandable()` 的取值（0、5 及未知编号）；
-    /// - `bench_phase` 不在 `{0, 1, 2, 0xFF}` 内。
+    /// - 低 4 位不是 `Mode::is_commandable()` 的取值；
+    /// - 置了 [`CMD_FLAG_BENCH_INJECT`] 且 `aux > 2` 或 `i_d_ref_ma != 0`。
     ///
-    /// 解析路径不做假设：字段按 `offset_of!` 断言的偏移逐字节组装，不 panic。
-    pub fn decode(raw: &[u8; 16]) -> Result<Self, DecodeError> {
-        let [mode, flags, ttl_lo, ttl_hi, d_lo, d_hi, q_lo, q_hi, seq_lo, seq_hi, bench_phase, bench_amps_10ma, ver, r0, r1, r2] =
-            *raw;
+    /// 解析路径逐字节组装，不 panic。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [ver_mode, flags, seq, aux, d_lo, d_hi, q_lo, q_hi] = *raw;
 
-        if ver != ICD_VERSION || [r0, r1, r2] != [0; 3] {
+        if ver_mode >> 4 != ICD_VERSION || flags & CMD_FLAGS_RESERVED_MASK != 0 {
             return Err(DecodeError::Rejected);
         }
-        if flags & CMD_FLAGS_RESERVED_MASK != 0 {
+        if !matches!(Mode::from_u8(ver_mode & 0x0F), Some(m) if m.is_commandable()) {
             return Err(DecodeError::Rejected);
         }
-        if !matches!(bench_phase, 0 | 1 | 2 | 0xFF) {
+
+        let i_d_ref_ma = i16::from_le_bytes([d_lo, d_hi]);
+        if flags & CMD_FLAG_BENCH_INJECT != 0 && (aux > 2 || i_d_ref_ma != 0) {
             return Err(DecodeError::Rejected);
-        }
-        match Mode::from_u8(mode) {
-            Some(m) if m.is_commandable() => {}
-            _ => return Err(DecodeError::Rejected),
         }
 
         Ok(Self {
-            mode,
+            ver_mode,
             flags,
-            ttl_ms: u16::from_le_bytes([ttl_lo, ttl_hi]),
-            i_d_ref_ma: i16::from_le_bytes([d_lo, d_hi]),
+            seq,
+            aux,
+            i_d_ref_ma,
             i_q_ref_ma: i16::from_le_bytes([q_lo, q_hi]),
-            seq: u16::from_le_bytes([seq_lo, seq_hi]),
-            bench_phase,
-            bench_amps_10ma: i8::from_le_bytes([bench_amps_10ma]),
-            ver,
-            rsvd: [r0, r1, r2],
         })
     }
 }
 
 impl FbFrame {
-    /// 编码成 32 B 小端线格式。与 [`Self::decode`] 严格互逆。
-    pub fn encode(&self) -> [u8; 32] {
-        let [s0, s1, s2, s3] = self.state.to_le_bytes();
-        let [t0, t1, t2, t3] = self.t_us.to_le_bytes();
-        let [isr_lo, isr_hi] = self.isr_cycles.to_le_bytes();
-        let [vref_lo, vref_hi] = self.vrefint.to_le_bytes();
-        let [a, b, c] = self.i_abc_ma;
-        let [ia_lo, ia_hi] = a.to_le_bytes();
-        let [ib_lo, ib_hi] = b.to_le_bytes();
-        let [ic_lo, ic_hi] = c.to_le_bytes();
-        let [d, q] = self.i_dq_ma;
-        let [id_lo, id_hi] = d.to_le_bytes();
-        let [iq_lo, iq_hi] = q.to_le_bytes();
+    /// 编码成 8 B 小端线格式。与 [`Self::decode`] 严格互逆。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
         let [th_lo, th_hi] = self.theta_e.to_le_bytes();
         let [vel_lo, vel_hi] = self.vel_crad_s.to_le_bytes();
-        let [vb_lo, vb_hi] = self.vbus_10mv.to_le_bytes();
-        let [r0, r1] = self.rsvd.to_le_bytes();
+        let [iq_lo, iq_hi] = self.i_q_ma.to_le_bytes();
         [
-            s0,
-            s1,
-            s2,
-            s3,
-            t0,
-            t1,
-            t2,
-            t3,
-            isr_lo,
-            isr_hi,
-            vref_lo,
-            vref_hi,
-            ia_lo,
-            ia_hi,
-            ib_lo,
-            ib_hi,
-            ic_lo,
-            ic_hi,
-            id_lo,
-            id_hi,
-            iq_lo,
-            iq_hi,
             th_lo,
             th_hi,
             vel_lo,
             vel_hi,
-            vb_lo,
-            vb_hi,
-            self.margin_permille,
-            self.dropped,
-            r0,
-            r1,
+            iq_lo,
+            iq_hi,
+            self.state_lo,
+            self.fault_code,
         ]
     }
 
-    /// 解码并校验保留字节。
+    /// 解码并校验状态字低字节与故障码的枚举取值。
     ///
     /// # Errors
     ///
-    /// `rsvd != 0` 时返回 [`DecodeError::Rejected`]。其余字段是位模式，无非法值，长度由
-    /// `[u8; 32]` 保证。不做时间戳回绕合并，也不校验状态字位域（由
-    /// `faults::StatusWord` 的访问器按需解释）。
-    pub fn decode(raw: &[u8; 32]) -> Result<Self, DecodeError> {
-        let [s0, s1, s2, s3, t0, t1, t2, t3, isr_lo, isr_hi, vref_lo, vref_hi, ia_lo, ia_hi, ib_lo, ib_hi, ic_lo, ic_hi, id_lo, id_hi, iq_lo, iq_hi, th_lo, th_hi, vel_lo, vel_hi, vb_lo, vb_hi, margin_permille, dropped, r0, r1] =
-            *raw;
+    /// `state_lo` 的模式/标定子字段或 `fault_code` 不是已登记编码时返回
+    /// [`DecodeError::Rejected`]。其余字段是位模式，长度由 `[u8; 8]` 保证。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [th_lo, th_hi, vel_lo, vel_hi, iq_lo, iq_hi, state_lo, fault_code] = *raw;
 
-        let rsvd = u16::from_le_bytes([r0, r1]);
-        if rsvd != 0 {
+        let word = StatusWord::from_raw(u32::from(state_lo));
+        if word.mode().is_none()
+            || word.calib_state().is_none()
+            || FaultCode::from_u8(fault_code).is_none()
+        {
             return Err(DecodeError::Rejected);
         }
 
         Ok(Self {
-            state: u32::from_le_bytes([s0, s1, s2, s3]),
-            t_us: u32::from_le_bytes([t0, t1, t2, t3]),
-            isr_cycles: u16::from_le_bytes([isr_lo, isr_hi]),
-            vrefint: u16::from_le_bytes([vref_lo, vref_hi]),
-            i_abc_ma: [
-                i16::from_le_bytes([ia_lo, ia_hi]),
-                i16::from_le_bytes([ib_lo, ib_hi]),
-                i16::from_le_bytes([ic_lo, ic_hi]),
-            ],
-            i_dq_ma: [
-                i16::from_le_bytes([id_lo, id_hi]),
-                i16::from_le_bytes([iq_lo, iq_hi]),
-            ],
             theta_e: u16::from_le_bytes([th_lo, th_hi]),
             vel_crad_s: i16::from_le_bytes([vel_lo, vel_hi]),
-            vbus_10mv: u16::from_le_bytes([vb_lo, vb_hi]),
-            margin_permille,
-            dropped,
-            rsvd,
+            i_q_ma: i16::from_le_bytes([iq_lo, iq_hi]),
+            state_lo,
+            fault_code,
         })
     }
 }
 
-impl SlowFrame {
-    /// 编码成 32 B 小端线格式。与 [`Self::decode`] 严格互逆（保留字段原样写出，
-    /// 调用方负责保持为 0）。
-    pub fn encode(&self) -> [u8; 32] {
+impl FbDiagFrame {
+    /// 编码成 8 B 小端线格式。与 [`Self::decode`] 严格互逆。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
+        let [s0, s1, s2, s3] = self.state.to_le_bytes();
+        let [vb_lo, vb_hi] = self.vbus_10mv.to_le_bytes();
+        let [isr_lo, isr_hi] = self.isr_cycles.to_le_bytes();
+        [s0, s1, s2, s3, vb_lo, vb_hi, isr_lo, isr_hi]
+    }
+
+    /// 解码并校验完整状态字的模式/标定/故障码位域。
+    ///
+    /// # Errors
+    ///
+    /// `state` 的模式、标定或故障码子字段不是已登记编码时返回
+    /// [`DecodeError::Rejected`]；母线电压与 ISR 周期数是位模式。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [s0, s1, s2, s3, vb_lo, vb_hi, isr_lo, isr_hi] = *raw;
+
+        let state = u32::from_le_bytes([s0, s1, s2, s3]);
+        let word = StatusWord::from_raw(state);
+        if word.mode().is_none() || word.calib_state().is_none() || word.fault_code().is_none() {
+            return Err(DecodeError::Rejected);
+        }
+
+        Ok(Self {
+            state,
+            vbus_10mv: u16::from_le_bytes([vb_lo, vb_hi]),
+            isr_cycles: u16::from_le_bytes([isr_lo, isr_hi]),
+        })
+    }
+}
+
+impl SlowPage0 {
+    /// 编码成 8 B 小端线格式。与 [`Self::decode`] 严格互逆。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
         let [gb_lo, gb_hi] = self.g_b_q14.to_le_bytes();
         let [gc_lo, gc_hi] = self.g_c_q14.to_le_bytes();
-        let [d_lo, d_hi] = self.d_1e5.to_le_bytes();
-        let [z_lo, z_hi] = self.z_1e4.to_le_bytes();
-        let [pred_lo, pred_hi] = self.pred_pp_centi.to_le_bytes();
-        let [chi_lo, chi_hi] = self.chi2_centi.to_le_bytes();
-        let [n_lo, n_hi] = self.n_samples.to_le_bytes();
-        let [sg_lo, sg_hi] = self.sigma_e_centi.to_le_bytes();
-        let [tmp_lo, tmp_hi] = self.temp_dc.to_le_bytes();
-        let [r2_lo, r2_hi] = self.rsvd2.to_le_bytes();
-        let [t0, t1, t2, t3] = self.t_commit_us.to_le_bytes();
-        let [r0, r1, r2, r3] = self.rsvd1;
         [
-            self.g_ref_phase,
+            self.ver_page,
             self.trust,
-            self.ver,
-            self.rsvd0,
+            self.g_ref_phase,
+            self.rsvd,
             gb_lo,
             gb_hi,
             gc_lo,
             gc_hi,
+        ]
+    }
+
+    /// 解码并校验页号、`trust` 保留位、参考相与保留字节。
+    ///
+    /// # Errors
+    ///
+    /// 首字节不是 `(ICD_VERSION << 4) | 0`、`trust & SLOW_TRUST_RESERVED_MASK != 0`、
+    /// `g_ref_phase > 2` 或 `rsvd != 0` 时返回 [`DecodeError::Rejected`]。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [ver_page, trust, g_ref_phase, rsvd, gb_lo, gb_hi, gc_lo, gc_hi] = *raw;
+
+        if ver_page != pack_ver_nibble(ICD_VERSION, 0)
+            || trust & SLOW_TRUST_RESERVED_MASK != 0
+            || g_ref_phase > 2
+            || rsvd != 0
+        {
+            return Err(DecodeError::Rejected);
+        }
+
+        Ok(Self {
+            ver_page,
+            trust,
+            g_ref_phase,
+            rsvd,
+            g_b_q14: u16::from_le_bytes([gb_lo, gb_hi]),
+            g_c_q14: u16::from_le_bytes([gc_lo, gc_hi]),
+        })
+    }
+}
+
+impl SlowPage1 {
+    /// 编码成 8 B 小端线格式。与 [`Self::decode`] 严格互逆。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
+        let [d_lo, d_hi] = self.d_1e5.to_le_bytes();
+        let [z_lo, z_hi] = self.z_1e4.to_le_bytes();
+        let [pred_lo, pred_hi] = self.pred_pp_centi.to_le_bytes();
+        [
+            self.ver_page,
+            self.rsvd,
             d_lo,
             d_hi,
             z_lo,
             z_hi,
             pred_lo,
             pred_hi,
+        ]
+    }
+
+    /// 解码并校验页号与保留字节。
+    ///
+    /// # Errors
+    ///
+    /// 首字节不是 `(ICD_VERSION << 4) | 1` 或 `rsvd != 0` 时返回
+    /// [`DecodeError::Rejected`]。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [ver_page, rsvd, d_lo, d_hi, z_lo, z_hi, pred_lo, pred_hi] = *raw;
+
+        if ver_page != pack_ver_nibble(ICD_VERSION, 1) || rsvd != 0 {
+            return Err(DecodeError::Rejected);
+        }
+
+        Ok(Self {
+            ver_page,
+            rsvd,
+            d_1e5: u16::from_le_bytes([d_lo, d_hi]),
+            z_1e4: u16::from_le_bytes([z_lo, z_hi]),
+            pred_pp_centi: u16::from_le_bytes([pred_lo, pred_hi]),
+        })
+    }
+}
+
+impl SlowPage2 {
+    /// 编码成 8 B 小端线格式。与 [`Self::decode`] 严格互逆。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
+        let [chi_lo, chi_hi] = self.chi2_centi.to_le_bytes();
+        let [n_lo, n_hi] = self.n_samples.to_le_bytes();
+        let [sg_lo, sg_hi] = self.sigma_e_centi.to_le_bytes();
+        [
+            self.ver_page,
+            self.dropped,
             chi_lo,
             chi_hi,
             n_lo,
             n_hi,
             sg_lo,
             sg_hi,
-            tmp_lo,
-            tmp_hi,
-            r2_lo,
-            r2_hi,
-            t0,
-            t1,
-            t2,
-            t3,
-            r0,
-            r1,
-            r2,
-            r3,
         ]
     }
 
-    /// 解码并校验版本、保留字段、`trust` 保留位与参考相。
+    /// 解码并校验页号。
     ///
     /// # Errors
     ///
-    /// 下列任一情况返回 [`DecodeError::Rejected`]，整帧丢弃并计 `dropped`：
-    ///
-    /// - `ver != ICD_VERSION`、`rsvd0 != 0`、`rsvd1 != [0; 4]` 或 `rsvd2 != 0`；
-    /// - `trust` 与 [`SLOW_TRUST_RESERVED_MASK`] 非零；
-    /// - `g_ref_phase > 2`。
-    pub fn decode(raw: &[u8; 32]) -> Result<Self, DecodeError> {
-        let [g_ref_phase, trust, ver, rsvd0, gb_lo, gb_hi, gc_lo, gc_hi, d_lo, d_hi, z_lo, z_hi, pred_lo, pred_hi, chi_lo, chi_hi, n_lo, n_hi, sg_lo, sg_hi, tmp_lo, tmp_hi, r2_lo, r2_hi, t0, t1, t2, t3, r1_0, r1_1, r1_2, r1_3] =
-            *raw;
+    /// 首字节不是 `(ICD_VERSION << 4) | 2` 时返回 [`DecodeError::Rejected`]。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [ver_page, dropped, chi_lo, chi_hi, n_lo, n_hi, sg_lo, sg_hi] = *raw;
 
-        if ver != ICD_VERSION
-            || rsvd0 != 0
-            || trust & SLOW_TRUST_RESERVED_MASK != 0
-            || g_ref_phase > 2
-            || [r1_0, r1_1, r1_2, r1_3] != [0; 4]
-            || u16::from_le_bytes([r2_lo, r2_hi]) != 0
-        {
+        if ver_page != pack_ver_nibble(ICD_VERSION, 2) {
             return Err(DecodeError::Rejected);
         }
 
         Ok(Self {
-            g_ref_phase,
-            trust,
-            ver,
-            rsvd0,
-            g_b_q14: u16::from_le_bytes([gb_lo, gb_hi]),
-            g_c_q14: u16::from_le_bytes([gc_lo, gc_hi]),
-            d_1e5: u16::from_le_bytes([d_lo, d_hi]),
-            z_1e4: u16::from_le_bytes([z_lo, z_hi]),
-            pred_pp_centi: u16::from_le_bytes([pred_lo, pred_hi]),
+            ver_page,
+            dropped,
             chi2_centi: u16::from_le_bytes([chi_lo, chi_hi]),
             n_samples: u16::from_le_bytes([n_lo, n_hi]),
             sigma_e_centi: u16::from_le_bytes([sg_lo, sg_hi]),
-            temp_dc: i16::from_le_bytes([tmp_lo, tmp_hi]),
-            rsvd2: u16::from_le_bytes([r2_lo, r2_hi]),
-            t_commit_us: u32::from_le_bytes([t0, t1, t2, t3]),
-            rsvd1: [r1_0, r1_1, r1_2, r1_3],
         })
     }
 }
 
-// 三帧的 size 与逐字段偏移。
+impl SlowPage3 {
+    /// 编码成 8 B 小端线格式。与 [`Self::decode`] 严格互逆。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
+        let [vb_lo, vb_hi] = self.vrefint.to_le_bytes();
+        let [t0, t1, t2, t3] = self.t_commit_us.to_le_bytes();
+        [
+            self.ver_page,
+            self.margin_permille,
+            vb_lo,
+            vb_hi,
+            t0,
+            t1,
+            t2,
+            t3,
+        ]
+    }
+
+    /// 解码并校验页号。
+    ///
+    /// # Errors
+    ///
+    /// 首字节不是 `(ICD_VERSION << 4) | 3` 时返回 [`DecodeError::Rejected`]。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [ver_page, margin_permille, vb_lo, vb_hi, t0, t1, t2, t3] = *raw;
+
+        if ver_page != pack_ver_nibble(ICD_VERSION, 3) {
+            return Err(DecodeError::Rejected);
+        }
+
+        Ok(Self {
+            ver_page,
+            margin_permille,
+            vrefint: u16::from_le_bytes([vb_lo, vb_hi]),
+            t_commit_us: u32::from_le_bytes([t0, t1, t2, t3]),
+        })
+    }
+}
+
+impl SlowFrame {
+    /// 纯取值：本帧的页号 `0..=3`。
+    pub const fn page(self) -> u8 {
+        match self {
+            Self::Gains(_) => 0,
+            Self::Gate(_) => 1,
+            Self::Stats(_) => 2,
+            Self::Timing(_) => 3,
+        }
+    }
+
+    /// 编码成 8 B 小端线格式，分发到对应页面。
+    pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
+        match self {
+            Self::Gains(page) => page.encode(),
+            Self::Gate(page) => page.encode(),
+            Self::Stats(page) => page.encode(),
+            Self::Timing(page) => page.encode(),
+        }
+    }
+
+    /// 按首字节版本/页号分发解码。
+    ///
+    /// # Errors
+    ///
+    /// 版本号不是 [`ICD_VERSION`]、页号不在 `0..SLOW_PAGE_COUNT`，或页面字段校验
+    /// 失败时返回 [`DecodeError::Rejected`]。
+    pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
+        let [ver_page, _, _, _, _, _, _, _] = *raw;
+        if ver_page >> 4 != ICD_VERSION {
+            return Err(DecodeError::Rejected);
+        }
+        match ver_page & 0x0F {
+            0 => SlowPage0::decode(raw).map(Self::Gains),
+            1 => SlowPage1::decode(raw).map(Self::Gate),
+            2 => SlowPage2::decode(raw).map(Self::Stats),
+            3 => SlowPage3::decode(raw).map(Self::Timing),
+            _ => Err(DecodeError::Rejected),
+        }
+    }
+}
+
+// 帧的 size 与逐字段偏移；改字段在这里编译失败。
 const _: () = assert!(cfg!(target_endian = "little"));
-const _: () = assert!(ICD_VERSION == 1);
+const _: () = assert!(ICD_VERSION == 2);
+const _: () = assert!(CLASSIC_CAN_MAX_BYTES == 8);
 const _: () = assert!(CAN_ID_CMD_BASE | (NODE_ADDR_MAX as u16) == 0x0FF);
 const _: () = assert!(CAN_ID_FB_BASE == CAN_ID_CMD_BASE + 0x080);
 const _: () = assert!(CAN_ID_SLOW_BASE == CAN_ID_FB_BASE + 0x080);
-const _: () = assert!(TTL_MS_DEFAULT == 0);
+const _: () = assert!(CAN_ID_FB_DIAG_BASE == CAN_ID_SLOW_BASE + 0x080);
+const _: () = assert!(CAN_ID_FB_DIAG_BASE <= 0x7FF - NODE_ADDR_MAX as u16);
+const _: () = assert!(TTL_STEP_DEFAULT == 0);
+const _: () = assert!(TTL_STEP_NONE == 0xFF);
+const _: () = assert!(TTL_MS_NONE == 0xFFFF);
+const _: () = assert!(effective_ttl_ms(TTL_STEP_DEFAULT) == config_budget::CAN_TIMEOUT_MS);
+const _: () = assert!(effective_ttl_ms(TTL_STEP_NONE) == TTL_MS_NONE);
+const _: () = assert!(effective_ttl_ms(254) == 2_540);
+const _: () = assert!(pack_ver_nibble(ICD_VERSION, 3) == 0x23);
+const _: () = assert!(SLOW_PAGE_COUNT == 4);
 const _: () = assert!(GAIN_Q14_ONE == 16_384);
 
-const _: () = assert!(core::mem::size_of::<CmdFrame>() == 16);
-const _: () = assert!(core::mem::offset_of!(CmdFrame, mode) == 0);
+const _: () = assert!(core::mem::size_of::<CmdFrame>() == CLASSIC_CAN_MAX_BYTES);
+const _: () = assert!(core::mem::align_of::<CmdFrame>() == 2);
+const _: () = assert!(core::mem::offset_of!(CmdFrame, ver_mode) == 0);
 const _: () = assert!(core::mem::offset_of!(CmdFrame, flags) == 1);
-const _: () = assert!(core::mem::offset_of!(CmdFrame, ttl_ms) == 2);
+const _: () = assert!(core::mem::offset_of!(CmdFrame, seq) == 2);
+const _: () = assert!(core::mem::offset_of!(CmdFrame, aux) == 3);
 const _: () = assert!(core::mem::offset_of!(CmdFrame, i_d_ref_ma) == 4);
 const _: () = assert!(core::mem::offset_of!(CmdFrame, i_q_ref_ma) == 6);
-const _: () = assert!(core::mem::offset_of!(CmdFrame, seq) == 8);
-const _: () = assert!(core::mem::offset_of!(CmdFrame, bench_phase) == 10);
-const _: () = assert!(core::mem::offset_of!(CmdFrame, bench_amps_10ma) == 11);
-const _: () = assert!(core::mem::offset_of!(CmdFrame, ver) == 12);
-const _: () = assert!(core::mem::offset_of!(CmdFrame, rsvd) == 13);
 
-const _: () = assert!(core::mem::size_of::<FbFrame>() == 32);
-const _: () = assert!(core::mem::offset_of!(FbFrame, state) == 0);
-const _: () = assert!(core::mem::offset_of!(FbFrame, t_us) == 4);
-const _: () = assert!(core::mem::offset_of!(FbFrame, isr_cycles) == 8);
-const _: () = assert!(core::mem::offset_of!(FbFrame, vrefint) == 10);
-const _: () = assert!(core::mem::offset_of!(FbFrame, i_abc_ma) == 12);
-const _: () = assert!(core::mem::offset_of!(FbFrame, i_dq_ma) == 18);
-const _: () = assert!(core::mem::offset_of!(FbFrame, theta_e) == 22);
-const _: () = assert!(core::mem::offset_of!(FbFrame, vel_crad_s) == 24);
-const _: () = assert!(core::mem::offset_of!(FbFrame, vbus_10mv) == 26);
-const _: () = assert!(core::mem::offset_of!(FbFrame, margin_permille) == 28);
-const _: () = assert!(core::mem::offset_of!(FbFrame, dropped) == 29);
-const _: () = assert!(core::mem::offset_of!(FbFrame, rsvd) == 30);
+const _: () = assert!(core::mem::size_of::<FbFrame>() == CLASSIC_CAN_MAX_BYTES);
+const _: () = assert!(core::mem::offset_of!(FbFrame, theta_e) == 0);
+const _: () = assert!(core::mem::offset_of!(FbFrame, vel_crad_s) == 2);
+const _: () = assert!(core::mem::offset_of!(FbFrame, i_q_ma) == 4);
+const _: () = assert!(core::mem::offset_of!(FbFrame, state_lo) == 6);
+const _: () = assert!(core::mem::offset_of!(FbFrame, fault_code) == 7);
 
-const _: () = assert!(core::mem::size_of::<SlowFrame>() == 32);
-const _: () = assert!(core::mem::align_of::<SlowFrame>() == 4);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, g_ref_phase) == 0);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, trust) == 1);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, ver) == 2);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, rsvd0) == 3);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, g_b_q14) == 4);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, g_c_q14) == 6);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, d_1e5) == 8);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, z_1e4) == 10);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, pred_pp_centi) == 12);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, chi2_centi) == 14);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, n_samples) == 16);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, sigma_e_centi) == 18);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, temp_dc) == 20);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, rsvd2) == 22);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, t_commit_us) == 24);
-const _: () = assert!(core::mem::offset_of!(SlowFrame, rsvd1) == 28);
+const _: () = assert!(core::mem::size_of::<FbDiagFrame>() == CLASSIC_CAN_MAX_BYTES);
+const _: () = assert!(core::mem::align_of::<FbDiagFrame>() == 4);
+const _: () = assert!(core::mem::offset_of!(FbDiagFrame, state) == 0);
+const _: () = assert!(core::mem::offset_of!(FbDiagFrame, vbus_10mv) == 4);
+const _: () = assert!(core::mem::offset_of!(FbDiagFrame, isr_cycles) == 6);
 
-// 时间戳边界：32 bit 回绕 = 71.58 min；两个方向只允许经这两个函数
+const _: () = assert!(core::mem::size_of::<SlowPage0>() == CLASSIC_CAN_MAX_BYTES);
+const _: () = assert!(core::mem::offset_of!(SlowPage0, ver_page) == 0);
+const _: () = assert!(core::mem::offset_of!(SlowPage0, trust) == 1);
+const _: () = assert!(core::mem::offset_of!(SlowPage0, g_ref_phase) == 2);
+const _: () = assert!(core::mem::offset_of!(SlowPage0, rsvd) == 3);
+const _: () = assert!(core::mem::offset_of!(SlowPage0, g_b_q14) == 4);
+const _: () = assert!(core::mem::offset_of!(SlowPage0, g_c_q14) == 6);
+
+const _: () = assert!(core::mem::size_of::<SlowPage1>() == CLASSIC_CAN_MAX_BYTES);
+const _: () = assert!(core::mem::offset_of!(SlowPage1, ver_page) == 0);
+const _: () = assert!(core::mem::offset_of!(SlowPage1, rsvd) == 1);
+const _: () = assert!(core::mem::offset_of!(SlowPage1, d_1e5) == 2);
+const _: () = assert!(core::mem::offset_of!(SlowPage1, z_1e4) == 4);
+const _: () = assert!(core::mem::offset_of!(SlowPage1, pred_pp_centi) == 6);
+
+const _: () = assert!(core::mem::size_of::<SlowPage2>() == CLASSIC_CAN_MAX_BYTES);
+const _: () = assert!(core::mem::offset_of!(SlowPage2, ver_page) == 0);
+const _: () = assert!(core::mem::offset_of!(SlowPage2, dropped) == 1);
+const _: () = assert!(core::mem::offset_of!(SlowPage2, chi2_centi) == 2);
+const _: () = assert!(core::mem::offset_of!(SlowPage2, n_samples) == 4);
+const _: () = assert!(core::mem::offset_of!(SlowPage2, sigma_e_centi) == 6);
+
+const _: () = assert!(core::mem::size_of::<SlowPage3>() == CLASSIC_CAN_MAX_BYTES);
+const _: () = assert!(core::mem::align_of::<SlowPage3>() == 4);
+const _: () = assert!(core::mem::offset_of!(SlowPage3, ver_page) == 0);
+const _: () = assert!(core::mem::offset_of!(SlowPage3, margin_permille) == 1);
+const _: () = assert!(core::mem::offset_of!(SlowPage3, vrefint) == 2);
+const _: () = assert!(core::mem::offset_of!(SlowPage3, t_commit_us) == 4);
+
+// 时间戳边界：32 bit 回绕 = 71.58 min；两个方向只允许经这两个函数。
 const _: () = assert!(TIMESTAMP_WRAP_US == (u32::MAX as u64));
 const _: () = assert!(TIMESTAMP_WRAP_US / 60_000_000 == 71);
 const _: () = assert!(timestamp_to_wire_us(TIMESTAMP_WRAP_US) == u32::MAX);
@@ -586,67 +739,69 @@ const _: () = assert!(SLOW_TRUST_COMMITTED & SLOW_TRUST_RESERVED_MASK == 0);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motor::protocol_types::Mode;
 
     fn sample_cmd() -> CmdFrame {
         CmdFrame {
-            mode: Mode::Run.as_u8(),
+            ver_mode: CmdFrame::new_ver_mode(Mode::Run.as_u8()),
             flags: CMD_FLAG_ENABLE | CMD_FLAG_REQUEST_SLOW,
-            ttl_ms: 20,
+            seq: 0xA5,
+            aux: 0xFF,
             i_d_ref_ma: 0,
             i_q_ref_ma: -1_234,
-            seq: 0xBEEF,
-            bench_phase: 0xFF,
-            bench_amps_10ma: -5,
-            ver: ICD_VERSION,
-            rsvd: [0; 3],
         }
     }
 
     fn sample_fb() -> FbFrame {
         FbFrame {
-            state: 0x0A00_1234,
-            t_us: 0xDEAD_BEEF,
-            isr_cycles: 4_123,
-            vrefint: 1_500,
-            i_abc_ma: [1_000, -2_000, 3_000],
-            i_dq_ma: [-700, 1_400],
             theta_e: 0xABCD,
             vel_crad_s: -12_345,
-            vbus_10mv: 1_200,
-            margin_permille: 250,
-            dropped: 7,
-            rsvd: 0,
+            i_q_ma: 1_400,
+            state_lo: 0xC3,
+            fault_code: FaultCode::HardFault.as_u8(),
         }
     }
 
-    fn sample_slow() -> SlowFrame {
-        SlowFrame {
-            g_ref_phase: 1,
-            trust: SLOW_TRUST_TRUSTED
-                | SLOW_TRUST_EXCITATION_OK
-                | SLOW_TRUST_AMPLITUDE_OK
-                | SLOW_TRUST_BIAS_OK
-                | SLOW_TRUST_CHANGE_OK
-                | SLOW_TRUST_COMMITTED,
-            ver: ICD_VERSION,
-            rsvd0: 0,
-            g_b_q14: GAIN_Q14_ONE + 37,
-            g_c_q14: GAIN_Q14_ONE - 21,
-            d_1e5: 200,
-            z_1e4: 123,
-            pred_pp_centi: 5,
-            chi2_centi: 921,
-            n_samples: 2_000,
-            sigma_e_centi: 260,
-            temp_dc: -125,
-            rsvd2: 0,
-            t_commit_us: 0xDEAD_BEEF,
-            rsvd1: [0; 4],
+    fn sample_diag() -> FbDiagFrame {
+        FbDiagFrame {
+            state: 0x5A0B_0043,
+            vbus_10mv: 2_400,
+            isr_cycles: 4_123,
         }
     }
 
-    /// 测试专用：把 `raw` 的某字节改成 `value`（越界直接失败，不静默）。
+    fn sample_pages() -> [SlowFrame; 4] {
+        [
+            SlowFrame::Gains(SlowPage0 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 0),
+                trust: 0x3F,
+                g_ref_phase: 1,
+                rsvd: 0,
+                g_b_q14: GAIN_Q14_ONE + 37,
+                g_c_q14: GAIN_Q14_ONE - 21,
+            }),
+            SlowFrame::Gate(SlowPage1 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 1),
+                rsvd: 0,
+                d_1e5: 200,
+                z_1e4: 123,
+                pred_pp_centi: 5,
+            }),
+            SlowFrame::Stats(SlowPage2 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 2),
+                dropped: 7,
+                chi2_centi: 921,
+                n_samples: 2_000,
+                sigma_e_centi: 260,
+            }),
+            SlowFrame::Timing(SlowPage3 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 3),
+                margin_permille: 250,
+                vrefint: 1_500,
+                t_commit_us: 0xDEAD_BEEF,
+            }),
+        ]
+    }
+
     fn poke<const N: usize>(mut raw: [u8; N], at: usize, value: u8) -> [u8; N] {
         let Some(slot) = raw.get_mut(at) else {
             panic!("offset {at} out of range for {N} bytes")
@@ -665,16 +820,19 @@ mod tests {
     fn cmd_frame_accepts_every_commandable_mode() {
         for mode in [Mode::Standby, Mode::Calibrate, Mode::Run, Mode::Bench] {
             let mut frame = sample_cmd();
-            frame.mode = mode.as_u8();
+            frame.ver_mode = CmdFrame::new_ver_mode(mode.as_u8());
             assert_eq!(CmdFrame::decode(&frame.encode()), Ok(frame), "{mode:?}");
         }
     }
 
     #[test]
     fn cmd_frame_accepts_every_bench_phase() {
-        for phase in [0u8, 1, 2, 0xFF] {
+        for phase in 0u8..=2 {
             let mut frame = sample_cmd();
-            frame.bench_phase = phase;
+            frame.flags = CMD_FLAG_BENCH_INJECT;
+            frame.aux = phase;
+            frame.i_d_ref_ma = 0;
+            frame.i_q_ref_ma = -12;
             assert_eq!(
                 CmdFrame::decode(&frame.encode()),
                 Ok(frame),
@@ -687,24 +845,10 @@ mod tests {
     fn cmd_decode_rejects_wrong_version() {
         let bad = poke(
             sample_cmd().encode(),
-            core::mem::offset_of!(CmdFrame, ver),
-            ICD_VERSION + 1,
+            core::mem::offset_of!(CmdFrame, ver_mode),
+            pack_ver_nibble(ICD_VERSION + 1, Mode::Run.as_u8()),
         );
         assert_eq!(CmdFrame::decode(&bad), Err(DecodeError::Rejected));
-    }
-
-    #[test]
-    fn cmd_decode_rejects_nonzero_reserved_bytes() {
-        let raw = sample_cmd().encode();
-        let base = core::mem::offset_of!(CmdFrame, rsvd);
-        for i in 0..3 {
-            let bad = poke(raw, base + i, 1);
-            assert_eq!(
-                CmdFrame::decode(&bad),
-                Err(DecodeError::Rejected),
-                "rsvd byte {i}"
-            );
-        }
     }
 
     #[test]
@@ -728,8 +872,8 @@ mod tests {
         for raw_mode in [Mode::SelfTest.as_u8(), Mode::Fault.as_u8(), 6, 0xFF] {
             let bad = poke(
                 sample_cmd().encode(),
-                core::mem::offset_of!(CmdFrame, mode),
-                raw_mode,
+                core::mem::offset_of!(CmdFrame, ver_mode),
+                pack_ver_nibble(ICD_VERSION, raw_mode),
             );
             assert_eq!(
                 CmdFrame::decode(&bad),
@@ -740,19 +884,26 @@ mod tests {
     }
 
     #[test]
-    fn cmd_decode_rejects_out_of_range_bench_phase() {
-        for phase in [3u8, 0xFE] {
-            let bad = poke(
-                sample_cmd().encode(),
-                core::mem::offset_of!(CmdFrame, bench_phase),
-                phase,
-            );
+    fn cmd_decode_rejects_bad_bench_fields() {
+        let mut bench = sample_cmd();
+        bench.flags = CMD_FLAG_BENCH_INJECT;
+        bench.aux = 2;
+        bench.i_d_ref_ma = 0;
+
+        for aux in [3u8, 0xFF] {
+            let bad = poke(bench.encode(), core::mem::offset_of!(CmdFrame, aux), aux);
             assert_eq!(
                 CmdFrame::decode(&bad),
                 Err(DecodeError::Rejected),
-                "phase {phase}"
+                "aux {aux}"
             );
         }
+
+        bench.i_d_ref_ma = 1;
+        assert_eq!(
+            CmdFrame::decode(&bench.encode()),
+            Err(DecodeError::Rejected)
+        );
     }
 
     #[test]
@@ -762,179 +913,413 @@ mod tests {
     }
 
     #[test]
-    fn fb_decode_rejects_nonzero_reserved_bytes() {
+    fn fb_decode_rejects_unknown_wire_codes() {
         let raw = sample_fb().encode();
-        let base = core::mem::offset_of!(FbFrame, rsvd);
-        for i in 0..2 {
-            let bad = poke(raw, base + i, 0x01);
+        let state = core::mem::offset_of!(FbFrame, state_lo);
+        let fault = core::mem::offset_of!(FbFrame, fault_code);
+
+        for mode in 6u8..=15 {
+            let bad = poke(raw, state, mode);
             assert_eq!(
                 FbFrame::decode(&bad),
                 Err(DecodeError::Rejected),
-                "rsvd byte {i}"
+                "mode {mode}"
             );
         }
-    }
-
-    #[test]
-    fn slow_frame_roundtrips() {
-        let frame = sample_slow();
-        assert_eq!(SlowFrame::decode(&frame.encode()), Ok(frame));
-    }
-
-    #[test]
-    fn slow_frame_accepts_every_reference_phase() {
-        for phase in 0u8..=2 {
-            let mut frame = sample_slow();
-            frame.g_ref_phase = phase;
+        for calib in 5u8..=7 {
+            let bad = poke(raw, state, 0x80 | (calib << 4) | Mode::Run.as_u8());
             assert_eq!(
-                SlowFrame::decode(&frame.encode()),
-                Ok(frame),
-                "phase {phase}"
-            );
-        }
-    }
-
-    #[test]
-    fn slow_decode_rejects_wrong_version() {
-        let bad = poke(
-            sample_slow().encode(),
-            core::mem::offset_of!(SlowFrame, ver),
-            ICD_VERSION + 1,
-        );
-        assert_eq!(SlowFrame::decode(&bad), Err(DecodeError::Rejected));
-    }
-
-    #[test]
-    fn slow_decode_rejects_nonzero_reserved_fields() {
-        let raw = sample_slow().encode();
-        let rsvd0 = core::mem::offset_of!(SlowFrame, rsvd0);
-        let rsvd1 = core::mem::offset_of!(SlowFrame, rsvd1);
-        let rsvd2 = core::mem::offset_of!(SlowFrame, rsvd2);
-
-        assert_eq!(
-            SlowFrame::decode(&poke(raw, rsvd0, 1)),
-            Err(DecodeError::Rejected),
-            "rsvd0"
-        );
-        for i in 0..4 {
-            assert_eq!(
-                SlowFrame::decode(&poke(raw, rsvd1 + i, 1)),
+                FbFrame::decode(&bad),
                 Err(DecodeError::Rejected),
-                "rsvd1 byte {i}"
+                "calib {calib}"
             );
         }
-        for i in 0..2 {
+        for code in 12u8..=255 {
+            let bad = poke(raw, fault, code);
             assert_eq!(
-                SlowFrame::decode(&poke(raw, rsvd2 + i, 1)),
+                FbFrame::decode(&bad),
                 Err(DecodeError::Rejected),
-                "rsvd2 byte {i}"
+                "fault {code}"
             );
         }
     }
 
     #[test]
-    fn slow_decode_rejects_reserved_trust_bits() {
-        for bit in [6, 7] {
+    fn diag_frame_roundtrips() {
+        let frame = sample_diag();
+        assert_eq!(FbDiagFrame::decode(&frame.encode()), Ok(frame));
+    }
+
+    #[test]
+    fn diag_decode_rejects_unknown_state_codes() {
+        let raw = sample_diag().encode();
+        let state = core::mem::offset_of!(FbDiagFrame, state);
+
+        let bad = poke(raw, state, 0x06);
+        assert_eq!(FbDiagFrame::decode(&bad), Err(DecodeError::Rejected));
+        let bad = poke(raw, state, 0x53);
+        assert_eq!(FbDiagFrame::decode(&bad), Err(DecodeError::Rejected));
+        let bad = poke(raw, state + 2, 12);
+        assert_eq!(FbDiagFrame::decode(&bad), Err(DecodeError::Rejected));
+    }
+
+    #[test]
+    fn slow_frames_roundtrip_all_pages() {
+        for frame in sample_pages() {
+            assert_eq!(SlowFrame::decode(&frame.encode()), Ok(frame));
+        }
+    }
+
+    #[test]
+    fn slow_decode_rejects_wrong_version_and_page() {
+        for frame in sample_pages() {
             let bad = poke(
-                sample_slow().encode(),
-                core::mem::offset_of!(SlowFrame, trust),
-                1 << bit,
+                frame.encode(),
+                0,
+                pack_ver_nibble(ICD_VERSION + 1, frame.page()),
             );
+            assert_eq!(SlowFrame::decode(&bad), Err(DecodeError::Rejected));
+        }
+        let [gains, ..] = sample_pages();
+        for page in 4u8..=0x0F {
+            let bad = poke(gains.encode(), 0, pack_ver_nibble(ICD_VERSION, page));
             assert_eq!(
                 SlowFrame::decode(&bad),
+                Err(DecodeError::Rejected),
+                "page {page}"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_decode_rejects_reserved_fields() {
+        let [gains_frame, gate_frame, stats_frame, timing_frame] = sample_pages();
+        let gains = gains_frame.encode();
+        let rsvd = core::mem::offset_of!(SlowPage0, rsvd);
+        let trust = core::mem::offset_of!(SlowPage0, trust);
+        let phase = core::mem::offset_of!(SlowPage0, g_ref_phase);
+
+        assert_eq!(
+            SlowFrame::decode(&poke(gains, rsvd, 1)),
+            Err(DecodeError::Rejected)
+        );
+        for bit in [6, 7] {
+            assert_eq!(
+                SlowFrame::decode(&poke(gains, trust, 1 << bit)),
                 Err(DecodeError::Rejected),
                 "trust bit {bit}"
             );
         }
+        for raw_phase in [3u8, 0xFF] {
+            assert_eq!(
+                SlowFrame::decode(&poke(gains, phase, raw_phase)),
+                Err(DecodeError::Rejected),
+                "phase {raw_phase}"
+            );
+        }
+
+        let rsvd = core::mem::offset_of!(SlowPage1, rsvd);
+        assert_eq!(
+            SlowFrame::decode(&poke(gate_frame.encode(), rsvd, 1)),
+            Err(DecodeError::Rejected),
+            "page {}",
+            gate_frame.page()
+        );
+        assert_eq!(
+            SlowFrame::decode(&stats_frame.encode()),
+            Ok(stats_frame),
+            "dropped 是页 2 的数据字节，不是保留位"
+        );
+        assert_eq!(
+            SlowFrame::decode(&timing_frame.encode()),
+            Ok(timing_frame),
+            "margin_permille 是页 3 的数据字节，不是保留位"
+        );
+    }
+
+    /// 手写 codec 的独立 oracle：字段值固定、字节数组手算。
+    #[test]
+    fn golden_bytes_pin_each_wire_field() {
+        let cmd = CmdFrame {
+            ver_mode: pack_ver_nibble(ICD_VERSION, Mode::Run.as_u8()),
+            flags: CMD_FLAG_ENABLE | CMD_FLAG_REQUEST_SLOW,
+            seq: 0xA5,
+            aux: 0xFF,
+            i_d_ref_ma: -500,
+            i_q_ref_ma: 1_000,
+        };
+        assert_eq!(
+            cmd.encode(),
+            [0x23, 0x09, 0xA5, 0xFF, 0x0C, 0xFE, 0xE8, 0x03]
+        );
+
+        let fb = FbFrame {
+            theta_e: 0x4000,
+            vel_crad_s: -1_234,
+            i_q_ma: 5_000,
+            state_lo: 0xC3,
+            fault_code: FaultCode::HardFault.as_u8(),
+        };
+        assert_eq!(
+            fb.encode(),
+            [0x00, 0x40, 0x2E, 0xFB, 0x88, 0x13, 0xC3, 0x0B]
+        );
+
+        let diag = FbDiagFrame {
+            state: 0x5A0B_0043,
+            vbus_10mv: 2_400,
+            isr_cycles: 0x1234,
+        };
+        assert_eq!(
+            diag.encode(),
+            [0x43, 0x00, 0x0B, 0x5A, 0x60, 0x09, 0x34, 0x12]
+        );
+
+        let [gains, gate, stats, timing] = sample_pages();
+        assert_eq!(gains.encode(), [0x20, 0x3F, 1, 0, 0x25, 0x40, 0xEB, 0x3F]);
+        assert_eq!(gate.encode(), [0x21, 0, 0xC8, 0x00, 0x7B, 0x00, 0x05, 0x00]);
+        assert_eq!(
+            stats.encode(),
+            [0x22, 7, 0x99, 0x03, 0xD0, 0x07, 0x04, 0x01]
+        );
+        assert_eq!(
+            timing.encode(),
+            [0x23, 0xFA, 0xDC, 0x05, 0xEF, 0xBE, 0xAD, 0xDE]
+        );
+    }
+
+    /// 确定性 `SplitMix64`：零外部依赖、可复现。
+    struct PropRng(u64);
+
+    impl PropRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+
+        fn u16(&mut self) -> u16 {
+            (self.next_u64() >> 48) as u16
+        }
+
+        fn i16(&mut self) -> i16 {
+            self.u16() as i16
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+
+        fn bytes8(&mut self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
+            let wide = self.next_u64().to_le_bytes();
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = wide;
+            [b0, b1, b2, b3, b4, b5, b6, b7]
+        }
+    }
+
+    const PROPS: usize = 50_000;
+
+    fn commandable_mode(rng: &mut PropRng) -> u8 {
+        match rng.below(4) {
+            0 => Mode::Standby.as_u8(),
+            1 => Mode::Calibrate.as_u8(),
+            2 => Mode::Run.as_u8(),
+            _ => Mode::Bench.as_u8(),
+        }
+    }
+
+    fn valid_mode(rng: &mut PropRng) -> u8 {
+        match rng.below(6) {
+            0 => Mode::SelfTest.as_u8(),
+            1 => Mode::Standby.as_u8(),
+            2 => Mode::Calibrate.as_u8(),
+            3 => Mode::Run.as_u8(),
+            4 => Mode::Bench.as_u8(),
+            _ => Mode::Fault.as_u8(),
+        }
+    }
+
+    fn valid_calib(rng: &mut PropRng) -> u8 {
+        (rng.below(5) as u8) << 4
+    }
+
+    fn valid_fault(rng: &mut PropRng) -> u8 {
+        rng.below(12) as u8
+    }
+
+    fn cmd_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
+        let [ver_mode, flags, _, aux, d_lo, d_hi, _, _] = *raw;
+        if ver_mode >> 4 != ICD_VERSION || flags & CMD_FLAGS_RESERVED_MASK != 0 {
+            return false;
+        }
+        if !matches!(Mode::from_u8(ver_mode & 0x0F), Some(m) if m.is_commandable()) {
+            return false;
+        }
+        let i_d_ref_ma = i16::from_le_bytes([d_lo, d_hi]);
+        flags & CMD_FLAG_BENCH_INJECT == 0 || (aux <= 2 && i_d_ref_ma == 0)
+    }
+
+    fn fb_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
+        let [_, _, _, _, _, _, state_lo, fault_code] = *raw;
+        let word = StatusWord::from_raw(u32::from(state_lo));
+        word.mode().is_some()
+            && word.calib_state().is_some()
+            && FaultCode::from_u8(fault_code).is_some()
+    }
+
+    fn diag_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
+        let [s0, s1, s2, s3, _, _, _, _] = *raw;
+        let word = StatusWord::from_raw(u32::from_le_bytes([s0, s1, s2, s3]));
+        word.mode().is_some() && word.calib_state().is_some() && word.fault_code().is_some()
+    }
+
+    fn slow_accepts(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> bool {
+        let [ver_page, b1, b2, b3, _, _, _, _] = *raw;
+        if ver_page >> 4 != ICD_VERSION {
+            return false;
+        }
+        match ver_page & 0x0F {
+            0 => b1 & SLOW_TRUST_RESERVED_MASK == 0 && b2 <= 2 && b3 == 0,
+            1 => b1 == 0,
+            2 | 3 => true,
+            _ => false,
+        }
+    }
+
+    fn valid_cmd(rng: &mut PropRng) -> CmdFrame {
+        let mode = commandable_mode(rng);
+        let flags = rng.byte() & 0x1F;
+        let bench = flags & CMD_FLAG_BENCH_INJECT != 0;
+        CmdFrame {
+            ver_mode: CmdFrame::new_ver_mode(mode),
+            flags,
+            seq: rng.byte(),
+            aux: if bench {
+                rng.below(3) as u8
+            } else {
+                rng.byte()
+            },
+            i_d_ref_ma: if bench { 0 } else { rng.i16() },
+            i_q_ref_ma: rng.i16(),
+        }
+    }
+
+    fn valid_fb(rng: &mut PropRng) -> FbFrame {
+        FbFrame {
+            theta_e: rng.u16(),
+            vel_crad_s: rng.i16(),
+            i_q_ma: rng.i16(),
+            state_lo: (rng.byte() & 0x80) | valid_calib(rng) | valid_mode(rng),
+            fault_code: valid_fault(rng),
+        }
+    }
+
+    fn valid_diag(rng: &mut PropRng) -> FbDiagFrame {
+        let mode = u32::from(valid_mode(rng));
+        let calib = u32::from(valid_calib(rng));
+        let fault = u32::from(valid_fault(rng)) << 16;
+        let seq = u32::from(rng.byte()) << 24;
+        FbDiagFrame {
+            state: seq | fault | calib | mode,
+            vbus_10mv: rng.u16(),
+            isr_cycles: rng.u16(),
+        }
+    }
+
+    fn valid_slow(rng: &mut PropRng) -> SlowFrame {
+        match rng.below(4) {
+            0 => SlowFrame::Gains(SlowPage0 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 0),
+                trust: rng.byte() & 0x3F,
+                g_ref_phase: rng.below(3) as u8,
+                rsvd: 0,
+                g_b_q14: rng.u16(),
+                g_c_q14: rng.u16(),
+            }),
+            1 => SlowFrame::Gate(SlowPage1 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 1),
+                rsvd: 0,
+                d_1e5: rng.u16(),
+                z_1e4: rng.u16(),
+                pred_pp_centi: rng.u16(),
+            }),
+            2 => SlowFrame::Stats(SlowPage2 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 2),
+                dropped: rng.byte(),
+                chi2_centi: rng.u16(),
+                n_samples: rng.u16(),
+                sigma_e_centi: rng.u16(),
+            }),
+            _ => SlowFrame::Timing(SlowPage3 {
+                ver_page: pack_ver_nibble(ICD_VERSION, 3),
+                margin_permille: rng.byte(),
+                vrefint: rng.u16(),
+                t_commit_us: rng.next_u64() as u32,
+            }),
+        }
     }
 
     #[test]
-    fn slow_decode_rejects_unknown_reference_phase() {
-        for phase in [3u8, 0xFF] {
-            let bad = poke(
-                sample_slow().encode(),
-                core::mem::offset_of!(SlowFrame, g_ref_phase),
-                phase,
-            );
+    fn valid_frames_roundtrip_50k() {
+        let mut rng = PropRng::new(0x1CD2_0000_0001);
+        for _ in 0..PROPS {
+            let cmd = valid_cmd(&mut rng);
+            assert_eq!(CmdFrame::decode(&cmd.encode()), Ok(cmd));
+
+            let fb = valid_fb(&mut rng);
+            assert_eq!(FbFrame::decode(&fb.encode()), Ok(fb));
+
+            let diag = valid_diag(&mut rng);
+            assert_eq!(FbDiagFrame::decode(&diag.encode()), Ok(diag));
+
+            let slow = valid_slow(&mut rng);
+            assert_eq!(SlowFrame::decode(&slow.encode()), Ok(slow));
             assert_eq!(
-                SlowFrame::decode(&bad),
-                Err(DecodeError::Rejected),
-                "phase {phase}"
+                slow.encode().first().copied(),
+                Some(pack_ver_nibble(ICD_VERSION, slow.page()))
             );
         }
     }
 
-    /// 手写 codec 的独立 oracle：字段值固定、字节数组手算。
-    ///
-    /// 往返测试只能证明 `encode`/`decode` 互为逆；同宽字段写反（例如 B/C 增益、两个
-    /// 时间戳）照样能往返通过。下面的字节数组是第二来源。
     #[test]
-    fn golden_bytes_pin_each_wire_field() {
-        let cmd = CmdFrame {
-            mode: 3,
-            flags: 0x11,
-            ttl_ms: 20,
-            i_d_ref_ma: -500,
-            i_q_ref_ma: 1_000,
-            seq: 0xA5B6,
-            bench_phase: 0xFF,
-            bench_amps_10ma: -12,
-            ver: ICD_VERSION,
-            rsvd: [0; 3],
-        };
-        assert_eq!(
-            cmd.encode(),
-            [3, 0x11, 20, 0, 0x0C, 0xFE, 0xE8, 0x03, 0xB6, 0xA5, 0xFF, 0xF4, 1, 0, 0, 0]
-        );
+    fn raw_fuzz_is_panic_free_and_rejects_exactly_on_invariants() {
+        let mut rng = PropRng::new(0x1CD2_0000_0002);
+        for _ in 0..PROPS {
+            let raw = rng.bytes8();
 
-        let fb = FbFrame {
-            state: 0x0A00_1234,
-            t_us: 0x1122_3344,
-            isr_cycles: 0x1234,
-            vrefint: 0x0ABC,
-            i_abc_ma: [1_000, -2_000, 3_000],
-            i_dq_ma: [-4_000, 5_000],
-            theta_e: 0x4000,
-            vel_crad_s: -1_234,
-            vbus_10mv: 2_400,
-            margin_permille: 250,
-            dropped: 7,
-            rsvd: 0,
-        };
-        assert_eq!(
-            fb.encode(),
-            [
-                0x34, 0x12, 0x00, 0x0A, 0x44, 0x33, 0x22, 0x11, 0x34, 0x12, 0xBC, 0x0A, 0xE8, 0x03,
-                0x30, 0xF8, 0xB8, 0x0B, 0x60, 0xF0, 0x88, 0x13, 0x00, 0x40, 0x2E, 0xFB, 0x60, 0x09,
-                0xFA, 0x07, 0x00, 0x00
-            ]
-        );
+            match CmdFrame::decode(&raw) {
+                Ok(frame) => assert_eq!(frame.encode(), raw),
+                Err(_) => assert!(!cmd_accepts(&raw)),
+            }
+            assert_eq!(CmdFrame::decode(&raw).is_ok(), cmd_accepts(&raw));
 
-        let slow = SlowFrame {
-            g_ref_phase: 1,
-            trust: 0x3F,
-            ver: ICD_VERSION,
-            rsvd0: 0,
-            g_b_q14: 16_384,
-            g_c_q14: 16_000,
-            d_1e5: 2_500,
-            z_1e4: 200,
-            pred_pp_centi: 5,
-            chi2_centi: 921,
-            n_samples: 3_999,
-            sigma_e_centi: 260,
-            temp_dc: 250,
-            rsvd2: 0,
-            t_commit_us: 0xDEAD_BEEF,
-            rsvd1: [0; 4],
-        };
-        assert_eq!(
-            slow.encode(),
-            [
-                1, 0x3F, 1, 0, 0x00, 0x40, 0x80, 0x3E, 0xC4, 0x09, 0xC8, 0x00, 0x05, 0x00, 0x99,
-                0x03, 0x9F, 0x0F, 0x04, 0x01, 0xFA, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x00,
-                0x00, 0x00, 0x00
-            ]
-        );
+            match FbFrame::decode(&raw) {
+                Ok(frame) => assert_eq!(frame.encode(), raw),
+                Err(_) => assert!(!fb_accepts(&raw)),
+            }
+            assert_eq!(FbFrame::decode(&raw).is_ok(), fb_accepts(&raw));
+
+            match FbDiagFrame::decode(&raw) {
+                Ok(frame) => assert_eq!(frame.encode(), raw),
+                Err(_) => assert!(!diag_accepts(&raw)),
+            }
+            assert_eq!(FbDiagFrame::decode(&raw).is_ok(), diag_accepts(&raw));
+
+            match SlowFrame::decode(&raw) {
+                Ok(frame) => assert_eq!(frame.encode(), raw),
+                Err(_) => assert!(!slow_accepts(&raw)),
+            }
+            assert_eq!(SlowFrame::decode(&raw).is_ok(), slow_accepts(&raw));
+        }
     }
 }

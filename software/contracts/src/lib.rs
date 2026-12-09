@@ -34,7 +34,10 @@ pub mod motor;
 pub use crate::joint::protocol_events::{CalibPayload, Cmd, Event};
 pub use crate::joint::protocol_faults::{CalibState, FaultCode, StatusWord};
 pub use crate::joint::protocol_fsm::{LoopAction, MotorState, Reject, SysEvent};
-pub use crate::joint::protocol_icd::{CmdFrame, DecodeError, FbFrame, SlowFrame, ICD_VERSION};
+pub use crate::joint::protocol_icd::{
+    CmdFrame, DecodeError, FbDiagFrame, FbFrame, SlowFrame, SlowPage0, SlowPage1, SlowPage2,
+    SlowPage3, CLASSIC_CAN_MAX_BYTES, ICD_VERSION, SLOW_PAGE_COUNT,
+};
 pub use crate::joint::protocol_snapshot::{
     CmdSnapshot, CmdView, FastSnapshot, FastView, GainSnapshot, GainView,
 };
