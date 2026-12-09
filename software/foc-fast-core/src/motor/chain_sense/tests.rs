@@ -63,7 +63,6 @@ fn active_calibration_supplies_offsets_and_gain() {
     assert_eq!(params.gain, cal.gain);
     assert_eq!(params.offset_code, cal.offset_lsb);
     assert_eq!(params.amps_per_count, signed);
-
     let mid = hw::ADC_MIDSCALE_CODE as u16;
     let c = currents(&params, [mid + 1, mid + 1, mid + 1]);
     assert!(close(c.a_amps, signed));

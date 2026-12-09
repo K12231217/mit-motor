@@ -12,7 +12,6 @@ fn proportional_only_is_linear_and_clamped() {
 
 #[test]
 fn integral_closes_the_steady_state_error() {
-    // 被控对象取单位直流增益（y = u），只考察积分项能否把误差压到零。
     let mut pi = Pi::new(0.0, 2_000.0, 10.0);
     let target_amps = 1.0;
     let mut measurement_amps = 0.0f32;

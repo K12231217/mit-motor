@@ -25,10 +25,8 @@ fn healthy_inside_all_windows() {
 fn comm_timeout_is_strict_at_the_boundary_and_latches() {
     let mut supervisor = armed_at(0);
     let limit_us = u32::from(budget::CAN_TIMEOUT_MS) * 1_000;
-
     beat_all(&mut supervisor, limit_us);
     assert_eq!(supervisor.poll(limit_us, true), SupervisorEvent::Healthy);
-
     beat_all(&mut supervisor, limit_us + 1);
     assert_eq!(
         supervisor.poll(limit_us + 1, true),
@@ -39,15 +37,12 @@ fn comm_timeout_is_strict_at_the_boundary_and_latches() {
         supervisor.poll(limit_us + 2, true),
         SupervisorEvent::Latched(SupervisorFault::CommTimeout)
     );
-
-    // 新帧不能自动解除锁存。
     supervisor.can_frame(limit_us + 3);
     beat_all(&mut supervisor, limit_us + 3);
     assert_eq!(
         supervisor.poll(limit_us + 3, true),
         SupervisorEvent::Latched(SupervisorFault::CommTimeout)
     );
-
     supervisor.clear(limit_us + 4);
     assert_eq!(
         supervisor.poll(limit_us + 4, true),
@@ -89,8 +84,6 @@ fn can_task_stall_is_detected_independently() {
 fn disabled_comm_check_still_supervises_tasks() {
     let mut supervisor = supervisor_with_fresh_comms(19_999);
     assert_eq!(supervisor.poll(19_999, false), SupervisorEvent::Healthy);
-
-    // 任务心跳停住：即使关掉通信检查，仍要抓当前任务停摆。
     assert_eq!(
         supervisor.poll(21_000, false),
         SupervisorEvent::TaskStalled(TaskId::Current)
@@ -109,11 +102,9 @@ fn clear_rearms_all_windows() {
     let mut supervisor = armed_at(0);
     beat_all(&mut supervisor, 20_001);
     assert_eq!(supervisor.poll(20_001, true), SupervisorEvent::CommTimeout);
-
     supervisor.clear(20_001);
     assert!(!supervisor.is_latched());
     assert_eq!(supervisor.poll(20_001, true), SupervisorEvent::Healthy);
-
     beat_all(&mut supervisor, 40_001);
     assert_eq!(supervisor.poll(40_001, true), SupervisorEvent::Healthy);
     beat_all(&mut supervisor, 40_002);

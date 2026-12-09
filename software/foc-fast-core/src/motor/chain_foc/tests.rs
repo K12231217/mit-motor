@@ -4,7 +4,6 @@ use super::{
 use contracts::motor::protocol_types::PhaseCurrent;
 use std::f32::consts::{PI, TAU};
 
-/// 移植的抛物线与 `std` 的偏差上限（源 crate 自述 0.002，留一点余量）。
 const TRIG_TOL: f32 = 2.5e-3;
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -105,7 +104,6 @@ fn cached_sincos_matches_direct_paths() {
         alpha_amps: 1.2,
         beta_amps: -0.8,
     };
-
     assert_eq!(park_with(frame, ab), park(ab, theta));
     assert_eq!(
         inverse_park_with(frame, 0.9, -0.3),
