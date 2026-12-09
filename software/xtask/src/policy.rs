@@ -1,16 +1,19 @@
-//! Governance policy and quota manifest loader (`governance/policy.json`, `governance/quotas.json`).
-//!
-//! Pure `std` minimal JSON parser so `software/xtask` keeps zero external crate dependencies.
+//! Governance manifests and the zero-dependency JSON parser.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const POLICY_PATH: &str = "governance/policy.json";
 pub const QUOTAS_PATH: &str = "governance/quotas.json";
-/// Persistent per-worktree role marker written by `cargo xtask orchestrate`.
+/// Per-worktree role marker written by `cargo xtask orchestrate`.
 pub const SANDBOX_ROLE_PATH: &str = ".scratch/sandbox-role.json";
 
-/// On-disk sandbox role fallback for shells that lost `MIT_MOTOR_ROLE` / `MIT_MOTOR_ALLOW_PATHS`.
+pub const KNOWN_SANDBOX_ROLES: [&str; 3] = ["sandbox-prod", "sandbox-explore", "sandbox-probe"];
+
+pub fn is_known_sandbox_role(role: &str) -> bool {
+    KNOWN_SANDBOX_ROLES.contains(&role)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxRole {
     pub role: String,
@@ -24,8 +27,7 @@ impl SandboxRole {
     }
 
     pub fn load_from(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let json = parse_json(&text).ok()?;
+        let json = parse_json(&std::fs::read_to_string(path).ok()?).ok()?;
         let role = json.get("role").and_then(Json::as_str)?.trim().to_string();
         if role.is_empty() {
             return None;
@@ -34,11 +36,12 @@ impl SandboxRole {
             .get("allow_paths")
             .and_then(Json::as_array)
             .map(|arr| {
-                arr.iter()
-                    .filter_map(Json::as_str)
-                    .map(|s| s.trim().replace('\\', "/"))
-                    .filter(|s| !s.is_empty())
-                    .collect()
+                parse_path_list(
+                    &arr.iter()
+                        .filter_map(Json::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
             })
             .unwrap_or_default();
         let run_id = json
@@ -53,38 +56,22 @@ impl SandboxRole {
         })
     }
 
-    pub fn write_to(
-        path: &Path,
-        role: &str,
-        allow_paths: &[String],
-        run_id: &str,
-    ) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let paths = allow_paths
-            .iter()
-            .map(|p| format!("\"{}\"", json_escape(p)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let body = format!(
-            "{{\n  \"role\": \"{}\",\n  \"allow_paths\": [{}],\n  \"run_id\": \"{}\"\n}}\n",
-            json_escape(role),
-            paths,
-            json_escape(run_id),
-        );
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, body).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("cannot install {}: {e}", path.display()))
+    pub fn write_to(path: &Path, role: &str, allow: &[String], run_id: &str) -> Result<(), String> {
+        let body = crate::support::jobject(&[
+            ("role", crate::support::jstr(role)),
+            (
+                "allow_paths",
+                crate::support::jarray(
+                    &allow
+                        .iter()
+                        .map(|p| crate::support::jstr(p))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            ("run_id", crate::support::jstr(run_id)),
+        ]);
+        crate::support::write_atomic(path, &body)
     }
-}
-
-/// Sandbox roles the orchestrator may stamp; anything else starting with `sandbox` must fail closed.
-pub const KNOWN_SANDBOX_ROLES: [&str; 3] = ["sandbox-prod", "sandbox-explore", "sandbox-probe"];
-
-pub fn is_known_sandbox_role(role: &str) -> bool {
-    KNOWN_SANDBOX_ROLES.contains(&role)
 }
 
 /// Split a comma/semicolon separated allowlist into normalized repo paths.
@@ -95,30 +82,28 @@ pub fn parse_path_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Environment wins when non-empty; otherwise fall back to the on-disk role marker.
+/// Environment wins when non-empty; otherwise the on-disk role marker.
 pub fn resolve_role(env_role: Option<&str>, disk: Option<&SandboxRole>) -> String {
-    if let Some(role) = env_role.map(str::trim).filter(|role| !role.is_empty()) {
-        return role.to_string();
-    }
-    disk.map(|d| d.role.clone()).unwrap_or_default()
+    env_role
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .map(str::to_string)
+        .or_else(|| disk.map(|d| d.role.clone()))
+        .unwrap_or_default()
 }
 
-/// Environment wins when non-empty; otherwise fall back to the on-disk allowlist.
 pub fn resolve_allow_paths(env_allow: Option<&str>, disk: Option<&SandboxRole>) -> Vec<String> {
-    if let Some(raw) = env_allow.filter(|raw| !raw.trim().is_empty()) {
-        return parse_path_list(raw);
+    match env_allow.filter(|raw| !raw.trim().is_empty()) {
+        Some(raw) => parse_path_list(raw),
+        None => disk.map(|d| d.allow_paths.clone()).unwrap_or_default(),
     }
-    disk.map(|d| d.allow_paths.clone()).unwrap_or_default()
 }
 
-/// Resolve the effective role: non-empty env var wins, otherwise the worktree marker.
 pub fn runtime_role() -> String {
     let env = std::env::var("MIT_MOTOR_ROLE").ok();
-    let disk = SandboxRole::load_default();
-    resolve_role(env.as_deref(), disk.as_ref())
+    resolve_role(env.as_deref(), SandboxRole::load_default().as_ref())
 }
 
-/// Machine-readable Tier-1 / Tier-2 / Adjudicator path policy loaded from `governance/policy.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub tier1_frozen_paths: Vec<String>,
@@ -128,7 +113,6 @@ pub struct Policy {
     pub business_code_prefixes: Vec<String>,
 }
 
-/// Per-symbol size/instruction/stack ceilings loaded from `governance/quotas.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolQuota {
     pub prefix: String,
@@ -137,7 +121,6 @@ pub struct SymbolQuota {
     pub max_stack_bytes: Option<u64>,
 }
 
-/// All numeric ELF/ASM/stack quotas loaded from `governance/quotas.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quotas {
     pub isr_stack_limit_bytes: u64,
@@ -151,9 +134,7 @@ impl Policy {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Self::parse(&text)
+        Self::parse(&crate::support::read_str(path)?)
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -198,15 +179,11 @@ impl Quotas {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Self::parse(&text)
+        Self::parse(&crate::support::read_str(path)?)
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let root = parse_json(text)?;
-        let isr_stack_limit_bytes = root.u64_field("isr_stack_limit_bytes")?;
-
         let mut crate_stack_limit_bytes = BTreeMap::new();
         if let Some(obj) = root
             .get("crate_stack_limit_bytes")
@@ -219,34 +196,31 @@ impl Quotas {
                 crate_stack_limit_bytes.insert(k.clone(), n);
             }
         }
-
-        let mut symbols = Vec::new();
-        if let Some(arr) = root.get("symbols").and_then(Json::as_array) {
-            for entry in arr {
-                let prefix = entry.string_field("prefix")?;
-                let max_bytes = entry.get("max_bytes").and_then(Json::as_u64);
-                let max_insns = entry
-                    .get("max_insns")
-                    .and_then(Json::as_u64)
-                    .map(|n| n as usize);
-                let max_stack_bytes = entry.get("max_stack_bytes").and_then(Json::as_u64);
-                symbols.push(SymbolQuota {
-                    prefix,
-                    max_bytes,
-                    max_insns,
-                    max_stack_bytes,
-                });
-            }
-        }
-
+        let symbols = root
+            .get("symbols")
+            .and_then(Json::as_array)
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| {
+                Ok(SymbolQuota {
+                    prefix: entry.string_field("prefix")?,
+                    max_bytes: entry.get("max_bytes").and_then(Json::as_u64),
+                    max_insns: entry
+                        .get("max_insns")
+                        .and_then(Json::as_u64)
+                        .map(|n| n as usize),
+                    max_stack_bytes: entry.get("max_stack_bytes").and_then(Json::as_u64),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
-            isr_stack_limit_bytes,
+            isr_stack_limit_bytes: root.u64_field("isr_stack_limit_bytes")?,
             crate_stack_limit_bytes,
             symbols,
         })
     }
 
-    /// Match a demangled symbol against configured prefix quotas (strips trailing Rust hash `::h...`).
+    /// Match a demangled symbol against configured prefix quotas.
     pub fn find_symbol(&self, demangled: &str) -> Option<&SymbolQuota> {
         let normalized = strip_rust_hash(demangled);
         self.symbols
@@ -255,7 +229,7 @@ impl Quotas {
     }
 }
 
-/// Strip trailing Rust symbol disambiguator hash (`::h0123456789abcdef`) if present.
+/// Strip the trailing Rust disambiguator (`::h<16 hex>`).
 pub fn strip_rust_hash(sym: &str) -> &str {
     if let Some((head, tail)) = sym.rsplit_once("::h") {
         if tail.len() == 16 && tail.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -265,22 +239,25 @@ pub fn strip_rust_hash(sym: &str) -> &str {
     sym
 }
 
-/// Match a normalized forward-slash repo path against a path entry (directory prefix or exact file).
+/// Match a repo-relative path against a directory prefix or an exact file.
 pub fn matches_path(path: &str, entry: &str) -> bool {
-    let norm_path = path.trim_start_matches("./");
-    let norm_entry = entry.trim_start_matches("./");
-    if norm_entry.ends_with('/') {
-        norm_path.starts_with(norm_entry)
-    } else {
-        norm_path == norm_entry || norm_path.starts_with(&format!("{norm_entry}/"))
+    let (path, entry) = (
+        path.trim_start_matches("./"),
+        entry.trim_start_matches("./"),
+    );
+    if entry.ends_with('/') {
+        return path.starts_with(entry);
     }
+    path == entry
+        || path
+            .strip_prefix(entry)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub fn matches_any(path: &str, entries: &[String]) -> bool {
     entries.iter().any(|entry| matches_path(path, entry))
 }
 
-/// Minimal JSON value tree for zero-dependency `xtask` manifest/receipt parsing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
@@ -292,7 +269,7 @@ pub enum Json {
 }
 
 impl Json {
-    fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
+    pub fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
         match self {
             Json::Object(map) => Some(map),
             _ => None,
@@ -308,7 +285,7 @@ impl Json {
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Json::Str(s) => Some(s.as_str()),
+            Json::Str(s) => Some(s),
             _ => None,
         }
     }
@@ -320,7 +297,7 @@ impl Json {
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    pub fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
             _ => None,
@@ -351,18 +328,16 @@ impl Json {
     }
 
     pub fn string_list(&self, key: &str) -> Result<Vec<String>, String> {
-        let arr = self
-            .get(key)
+        self.get(key)
             .and_then(Json::as_array)
-            .ok_or_else(|| format!("missing or invalid array field `{key}`"))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let s = item
-                .as_str()
-                .ok_or_else(|| format!("non-string element in `{key}`"))?;
-            out.push(s.to_string());
-        }
-        Ok(out)
+            .ok_or_else(|| format!("missing or invalid array field `{key}`"))?
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("non-string element in `{key}`"))
+            })
+            .collect()
     }
 }
 
@@ -371,7 +346,7 @@ pub fn parse_json(text: &str) -> Result<Json, String> {
         bytes: text.as_bytes(),
         pos: 0,
     };
-    let val = parser.parse_value()?;
+    let val = parser.value()?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(format!("trailing JSON bytes at offset {}", parser.pos));
@@ -411,16 +386,16 @@ impl<'a> Parser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self) -> Result<Json, String> {
+    fn value(&mut self) -> Result<Json, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(Json::Str),
-            Some(b't') => self.expect_literal(b"true").map(|()| Json::Bool(true)),
-            Some(b'f') => self.expect_literal(b"false").map(|()| Json::Bool(false)),
-            Some(b'n') => self.expect_literal(b"null").map(|()| Json::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"') => self.string().map(Json::Str),
+            Some(b't') => self.literal(b"true").map(|()| Json::Bool(true)),
+            Some(b'f') => self.literal(b"false").map(|()| Json::Bool(false)),
+            Some(b'n') => self.literal(b"null").map(|()| Json::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
             Some(other) => Err(format!(
                 "unexpected JSON byte `{}` at offset {}",
                 other as char, self.pos
@@ -429,16 +404,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("invalid JSON literal at offset {}", self.pos))
+    fn literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if !self.bytes[self.pos..].starts_with(lit) {
+            return Err(format!("invalid JSON literal at offset {}", self.pos));
         }
+        self.pos += lit.len();
+        Ok(())
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn string(&mut self) -> Result<String, String> {
         if self.peek() != Some(b'"') {
             return Err(format!("expected `\"` at offset {}", self.pos));
         }
@@ -450,10 +424,10 @@ impl<'a> Parser<'a> {
             match b {
                 b'"' => return Ok(out),
                 b'\\' => {
-                    if self.pos >= self.bytes.len() {
-                        return Err("unterminated JSON escape".to_string());
-                    }
-                    let esc = self.bytes[self.pos];
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "unterminated JSON escape".to_string())?;
                     self.pos += 1;
                     match esc {
                         b'"' => out.push('"'),
@@ -464,34 +438,21 @@ impl<'a> Parser<'a> {
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u escape in JSON".to_string());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|e| format!("invalid \\u escape: {e}"))?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|e| format!("invalid \\u hex `{hex}`: {e}"))?;
-                            self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                            }
-                        }
-                        other => {
-                            return Err(format!("unknown JSON escape `\\{}`", other as char));
-                        }
+                        b'u' => out.push(self.unicode_escape()?),
+                        other => return Err(format!("unknown JSON escape `\\{}`", other as char)),
                     }
                 }
                 _ => {
-                    // Decode UTF-8 multi-byte sequences cleanly.
                     let start = self.pos - 1;
-                    let width = utf8_char_width(b);
-                    if start + width > self.bytes.len() {
-                        return Err("truncated UTF-8 in JSON string".to_string());
-                    }
-                    let slice = std::str::from_utf8(&self.bytes[start..start + width])
-                        .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
-                    out.push_str(slice);
+                    let width = utf8_width(b);
+                    let slice = self
+                        .bytes
+                        .get(start..start + width)
+                        .ok_or_else(|| "truncated UTF-8 in JSON string".to_string())?;
+                    out.push_str(
+                        std::str::from_utf8(slice)
+                            .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?,
+                    );
                     self.pos = start + width;
                 }
             }
@@ -499,26 +460,35 @@ impl<'a> Parser<'a> {
         Err("unterminated JSON string".to_string())
     }
 
-    fn parse_number(&mut self) -> Result<Json, String> {
+    fn unicode_escape(&mut self) -> Result<char, String> {
+        let hex = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "truncated \\u escape in JSON".to_string())?;
+        let text = std::str::from_utf8(hex).map_err(|e| format!("invalid \\u escape: {e}"))?;
+        let code =
+            u32::from_str_radix(text, 16).map_err(|e| format!("invalid \\u hex `{text}`: {e}"))?;
+        self.pos += 4;
+        char::from_u32(code).ok_or_else(|| format!("invalid \\u code point 0x{code:x}"))
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
         let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        while self
+            .peek()
+            .is_some_and(|b| matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+        {
+            self.pos += 1;
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|e| format!("invalid number UTF-8: {e}"))?;
-        let val = raw
-            .parse::<f64>()
-            .map_err(|e| format!("invalid JSON number `{raw}`: {e}"))?;
-        Ok(Json::Number(val))
+        raw.parse::<f64>()
+            .map(Json::Number)
+            .map_err(|e| format!("invalid JSON number `{raw}`: {e}"))
     }
 
-    fn parse_array(&mut self) -> Result<Json, String> {
-        self.pos += 1; // '['
+    fn array(&mut self) -> Result<Json, String> {
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -526,7 +496,7 @@ impl<'a> Parser<'a> {
             return Ok(Json::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.value()?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -539,8 +509,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Json, String> {
-        self.pos += 1; // '{'
+    fn object(&mut self) -> Result<Json, String> {
+        self.pos += 1;
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -549,14 +519,13 @@ impl<'a> Parser<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = self.string()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(format!("expected `:` at offset {}", self.pos));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
+            map.insert(key, self.value()?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -570,15 +539,12 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn utf8_char_width(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if (first & 0xE0) == 0xC0 {
-        2
-    } else if (first & 0xF0) == 0xE0 {
-        3
-    } else {
-        4
+fn utf8_width(first: u8) -> usize {
+    match first {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
     }
 }
 
@@ -596,7 +562,10 @@ pub(crate) fn load_repo_quotas() -> Quotas {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_repo_policy, load_repo_quotas, parse_json, strip_rust_hash};
+    use super::{
+        load_repo_policy, load_repo_quotas, parse_json, parse_path_list, resolve_allow_paths,
+        resolve_role, strip_rust_hash, SandboxRole,
+    };
 
     #[test]
     fn parses_real_policy_and_quotas_manifests() {
@@ -627,45 +596,30 @@ mod tests {
 
     #[test]
     fn sandbox_role_file_round_trips_and_env_precedes() {
-        use super::{resolve_allow_paths, resolve_role, SandboxRole};
-        use std::path::Path;
-
         let dir = std::env::temp_dir().join(format!("mit-motor-role-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sandbox-role.json");
-        SandboxRole::write_to(
-            &path,
-            "sandbox-prod",
-            &["software/foc-fast-core/src/motor/chain_pid.rs".to_string()],
-            "run-42",
-        )
-        .expect("write role file");
+        let allow = vec!["software/foc-fast-core/src/motor/chain_pid.rs".to_string()];
+        SandboxRole::write_to(&path, "sandbox-prod", &allow, "run-42").expect("write role file");
 
         let disk = SandboxRole::load_from(&path).expect("role file parses");
-        assert_eq!(disk.role, "sandbox-prod");
-        assert_eq!(disk.allow_paths.len(), 1);
-        assert_eq!(disk.run_id, "run-42");
-
+        assert_eq!(
+            (&disk.role[..], disk.allow_paths.len(), &disk.run_id[..]),
+            ("sandbox-prod", 1, "run-42")
+        );
         assert_eq!(resolve_role(None, Some(&disk)), "sandbox-prod");
         assert_eq!(
             resolve_role(Some("adjudicator"), Some(&disk)),
             "adjudicator"
         );
-        assert!(resolve_role(Some("  "), Some(&disk)).eq("sandbox-prod"));
+        assert_eq!(resolve_role(Some("  "), Some(&disk)), "sandbox-prod");
         assert_eq!(resolve_role(None, None), "");
-
-        assert_eq!(
-            resolve_allow_paths(None, Some(&disk)),
-            vec!["software/foc-fast-core/src/motor/chain_pid.rs".to_string()]
-        );
+        assert_eq!(resolve_allow_paths(None, Some(&disk)), allow);
         assert_eq!(
             resolve_allow_paths(Some("a\\b, c;d"), Some(&disk)),
-            vec!["a/b".to_string(), "c".to_string(), "d".to_string()]
+            vec!["a/b", "c", "d"]
         );
-
-        assert!(
-            SandboxRole::load_from(Path::new(&format!("{}-missing", path.display()))).is_none()
-        );
+        assert!(SandboxRole::load_from(&path.with_extension("missing")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -676,5 +630,11 @@ mod tests {
         assert_eq!(j.string_field("msg").unwrap(), "中文 \"ok\"");
         assert_eq!(j.u64_field("n").unwrap(), 42);
         assert!(j.bool_field("flag").unwrap());
+        assert_eq!(
+            j.string_list("arr").unwrap_err(),
+            "non-string element in `arr`"
+        );
+        assert!(parse_json("{\"a\":1} x").is_err());
+        assert_eq!(parse_path_list(" a\\b ,, c "), vec!["a/b", "c"]);
     }
 }

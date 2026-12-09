@@ -1,7 +1,4 @@
-//! 源码树遍历与路径显示的唯一实现。
-//!
-//! `arch` 与 `hygiene` 扫的是不同的根，但"递归收集 `.rs`"和"打印成正斜杠路径"只能
-//! 有一份：复制第二份的那天，两边的忽略规则就会分叉，命中报告里的路径也会两种写法。
+//! Source-tree traversal and path display, shared by `arch` and `hygiene`.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +12,6 @@ pub const FIRMWARE_SRC_ROOTS: [&str; 6] = [
     "software/firmware/src",
 ];
 
-/// 递归收集 `dir` 下的 `.rs` 文件；顺序由文件系统决定，调用方负责排序。
 pub fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -28,20 +24,17 @@ pub fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 路径 → 正斜杠写法。命中行与注册表都用这一种，便于直接 grep。
+/// 路径 → 正斜杠写法（命中行与注册表统一这一种）。
 pub fn rel(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// 去掉一行的双引号字面量与 `//` 注释，返回"代码骨架"。
+/// 去掉一行的字符串字面量与 `//` 注释，返回代码骨架。
 ///
-/// 两道门禁都靠它避免把文本当成代码：I4 数 ISR 体的花括号，H6 找裸 `todo!()`。
-/// 已知边界：块注释（本仓由 H5 禁止）与 `'{'` 字符字面量不在覆盖内。
+/// 边界：块注释（H5 已禁止）与 `'{'` 字符字面量不在覆盖内。
 pub fn code_only(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut prev = '\0';
+    let (mut in_str, mut escaped, mut prev) = (false, false, '\0');
     for ch in line.chars() {
         if in_str {
             if escaped {
@@ -52,7 +45,6 @@ pub fn code_only(line: &str) -> String {
                 in_str = false;
             }
         } else if ch == '/' && prev == '/' {
-            // `//` 之后到行尾都是注释；上一轮已把第一个 `/` 推入 out，这里也去掉它。
             out.pop();
             break;
         } else if ch == '"' {

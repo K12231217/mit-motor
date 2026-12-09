@@ -1,42 +1,33 @@
-//! 最终 Release ELF 与独立 crate 目标码审计（`cargo xtask audit` / `cargo xtask stack`）。
+//! Final release ELF and standalone-crate target audit (`audit` / `stack`).
 //!
-//! 复用工具链自带的 `llvm-objdump`、`llvm-nm` 与 `llvm-readobj`（零外部 crate 依赖）：
-//! - `audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]`：
-//!   反汇编最终 Release ELF（`TIM1_UP_TIM16` 可达调用图）或独立 crate `thumbv7em-none-eabihf`
-//!   目标对象（`--emit=obj`），强制拦截禁用符号（`core::fmt`、`defmt`、`__rust_alloc`、
-//!   软浮点 `__aeabi_*`、`core::panicking` / `rust_begin_unwind` / `panic_probe` / `do_panic`）、
-//!   间接调用（`blx rN` / 非 `lr` 的 `bx`）与 `governance/quotas.json` 尺寸/指令配额超限。
-//! - `stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]`：
-//!   开启 `-Z emit-stack-sizes` 解析 `.stack_sizes` 段并校验最坏累计栈深与逐符号栈配额。
+//! Reuses the toolchain's `llvm-objdump` / `llvm-nm` / `llvm-readobj` (zero external crates):
+//! - `audit`: banned symbols (`core::fmt`, `defmt`, allocators, soft-float, panic paths),
+//!   indirect calls, `governance/quotas.json` size/instruction quotas, CCM/Flash placement,
+//!   vector table and `sin_cos` ordering.
+//! - `stack`: `-Z emit-stack-sizes` worst-case chain and per-symbol stack quotas.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::policy::{json_escape, strip_rust_hash, Quotas};
+use crate::policy::{strip_rust_hash, Quotas};
+use crate::support::{capture, jarray, jobject, jstr};
 use crate::{cargo, elf_path, llvm_bin_dir, rustc_output, tool, FW};
 
-/// 20 kHz 硬件中断入口符号。
 const ISR_ENTRY: &str = "TIM1_UP_TIM16";
-
-/// `audit` 基线文件（`.scratch/` 下，不强制入库；`--save-baseline` 更新）。
 const AUDIT_BASELINE_PATH: &str = ".scratch/audit-baseline.txt";
-
-/// `audit` 抽取的 ISR 反汇编落盘路径。
 const AUDIT_DISASM_PATH: &str = ".scratch/audit-isr.asm";
-
-/// `stack` 专用 target-dir（位于已 gitignore 的 `software/firmware/target/` 内），
-/// 避免 `-Z emit-stack-sizes` 污染常规 `release` 缓存。
 const STACK_TARGET_SUBDIR: &str = "target/stack-sizes";
-
-/// 独立 crate `thumbv7em-none-eabihf` 审计专用 target-dir（根 workspace 已 gitignore 的 `target/` 内）。
 const CRATE_AUDIT_TARGET_DIR: &str = "target/audit-crate";
 const CRATE_STACK_TARGET_DIR: &str = "target/stack-crate";
-
-/// 支持独立 `--crate` 目标审计的纯算 crate 白名单。
 const ALLOWED_AUDIT_CRATES: [&str; 3] = ["foc-fast-core", "algorithms", "motor-safety"];
+const UNRESOLVED_VENEER_PREFIX: &str = "__ccmram_audit_unresolved_veneer_";
 
-/// 单个函数的反汇编摘要。
+const FLASH_BANK1_START: u64 = 0x0800_0000;
+const FLASH_BANK1_END: u64 = 0x0801_0000;
+const CCMRAM_START: u64 = 0x1000_0000;
+const CCMRAM_END: u64 = 0x1000_8000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FnInfo {
     addr: u64,
@@ -46,17 +37,12 @@ struct FnInfo {
     insns: usize,
     callees: BTreeSet<String>,
     indirect_calls: usize,
-    /// 链接器长跳 veneer 的静态目标地址（`movw r12` + `movt r12` + `bx r12`），保留 Thumb 位。
+    /// Linker long-branch veneer target (`movw/movt r12; bx r12`), Thumb bit preserved.
     veneer_target: Option<u64>,
-    /// veneer 目标解析出的符号名；未解析时为 `None`。
     veneer_target_sym: Option<String>,
     disasm: String,
 }
 
-/// 未解析的长跳 veneer 目标占位前缀（命中即 FAIL，绝不静默跳过）。
-const UNRESOLVED_VENEER_PREFIX: &str = "__ccmram_audit_unresolved_veneer_";
-
-/// 基线快照（`audit --save-baseline` 生成）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AuditBaseline {
     elf_sha256: String,
@@ -65,13 +51,95 @@ struct AuditBaseline {
     reachable_fns: usize,
 }
 
-/// 入口：`cargo xtask audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]`。
-pub fn run_audit(args: &[String]) -> Result<(), String> {
-    let mut save_baseline = false;
-    let mut crate_name: Option<String> = None;
-    let mut json_out = false;
+struct WorstStack {
+    total_bytes: u64,
+    path: Vec<String>,
+}
 
-    let mut i = 0usize;
+fn audit_usage() -> String {
+    "usage: cargo xtask audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]".to_string()
+}
+
+fn stack_usage() -> String {
+    "usage: cargo xtask stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]".to_string()
+}
+
+fn crate_arg(args: &[String], i: &mut usize, usage: fn() -> String) -> Result<String, String> {
+    let Some(val) = args.get(*i + 1) else {
+        return Err(usage());
+    };
+    if !ALLOWED_AUDIT_CRATES.contains(&val.as_str()) {
+        return Err(format!(
+            "unsupported --crate `{val}` (allowed: {})",
+            ALLOWED_AUDIT_CRATES.join(", ")
+        ));
+    }
+    *i += 2;
+    Ok(val.clone())
+}
+
+struct AuditReport<'a> {
+    target: &'a str,
+    sha: &'a str,
+    fns: Vec<&'a FnInfo>,
+    banned: Vec<String>,
+    indirect: Vec<String>,
+    quota: Vec<String>,
+    layout: Vec<String>,
+}
+
+impl AuditReport<'_> {
+    fn pass(&self) -> bool {
+        self.banned.is_empty()
+            && self.indirect.is_empty()
+            && self.quota.is_empty()
+            && self.layout.is_empty()
+    }
+
+    fn finish(&self, json_out: bool) -> Result<(), String> {
+        if json_out {
+            let mut quota = self.quota.clone();
+            quota.extend(self.layout.iter().cloned());
+            println!(
+                "{}",
+                audit_json(
+                    self.target,
+                    self.sha,
+                    &self.fns,
+                    &self.banned,
+                    &self.indirect,
+                    &quota,
+                    self.pass()
+                )
+            );
+        } else if self.pass() {
+            println!(
+                "audit ({}): PASS —— {} 个函数无禁用符号、无间接调用、满足配额",
+                self.target,
+                self.fns.len()
+            );
+        } else {
+            println!("audit ({}): FAIL ——", self.target);
+            print_hits(&self.banned, &self.indirect, &self.quota, &self.layout);
+        }
+        match self.pass() {
+            true => Ok(()),
+            false => Err(format!(
+                "audit {} FAIL: banned={} indirect={} quota={} layout={}",
+                self.target,
+                self.banned.len(),
+                self.indirect.len(),
+                self.quota.len(),
+                self.layout.len()
+            )),
+        }
+    }
+}
+
+pub fn run_audit(args: &[String]) -> Result<(), String> {
+    let (mut save_baseline, mut json_out) = (false, false);
+    let mut crate_name: Option<String> = None;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--save-baseline" => {
@@ -82,27 +150,11 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
                 json_out = true;
                 i += 1;
             }
-            "--crate" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(audit_usage());
-                };
-                if !ALLOWED_AUDIT_CRATES.contains(&val.as_str()) {
-                    return Err(format!(
-                        "unsupported --crate `{val}` (allowed: {})",
-                        ALLOWED_AUDIT_CRATES.join(", ")
-                    ));
-                }
-                crate_name = Some(val.clone());
-                i += 2;
-            }
-            other => {
-                return Err(format!("{} (unexpected `{other}`)", audit_usage()));
-            }
+            "--crate" => crate_name = Some(crate_arg(args, &mut i, audit_usage)?),
+            other => return Err(format!("{} (unexpected `{other}`)", audit_usage())),
         }
     }
-
     let quotas = Quotas::load()?;
-
     if let Some(pkg) = crate_name {
         if save_baseline {
             return Err("--save-baseline is only supported for firmware ELF audit".to_string());
@@ -112,111 +164,78 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
 
     let toolchain = read_toolchain_channel()?;
     let rustc_ver = rustc_output(&["--version"])?.trim().to_string();
-
-    // 1. 编译最终 Release ELF（严禁只看独立 rlib）。
     cargo(&["build", "--release", "--locked"])?;
     let elf = elf_path()?;
     if !elf.is_file() {
         return Err(format!("release ELF 不存在：{}", elf.display()));
     }
-
-    let elf_bytes =
-        std::fs::read(&elf).map_err(|e| format!("无法读取 ELF {}: {e}", elf.display()))?;
-    let sha256 = sha256_hex(&elf_bytes);
-
+    let bytes = std::fs::read(&elf).map_err(|e| format!("无法读取 ELF {}: {e}", elf.display()))?;
+    let sha256 = sha256_hex(&bytes);
     let bin = llvm_bin_dir()?;
-    let objdump = tool(&bin, "llvm-objdump")?;
-    let objcopy = tool(&bin, "llvm-objcopy")?;
-    let nm = tool(&bin, "llvm-nm")?;
-
-    // 2. 反汇编整份 .text（mangled 用于精确边匹配），再通过 llvm-nm 取 demangled 名称。
-    let raw_disasm = run_capture(&objdump, &["-d", elf_str(&elf)?])?;
-    let (mangled_map, demangled_map, function_names) = read_symbol_maps(&nm, &elf)?;
-    let graph = parse_objdump_functions(&raw_disasm, &mangled_map, &demangled_map, &function_names);
-
-    let unresolved = unresolved_veneers(&graph);
-    if !unresolved.is_empty() {
-        return Err(format!(
-            "audit FAIL: 长跳 veneer 目标无法解析成符号（CCM-SRAM 会变成审计盲区）：{}",
-            unresolved.join("; ")
-        ));
+    let (objdump, objcopy, nm) = (
+        tool(&bin, "llvm-objdump")?,
+        tool(&bin, "llvm-objcopy")?,
+        tool(&bin, "llvm-nm")?,
+    );
+    let raw_disasm = capture(&objdump, &["-d", elf_str(&elf)?])?;
+    let (mangled, demangled, names) = read_symbol_maps(&nm, &elf)?;
+    let graph = parse_objdump_functions(&raw_disasm, &mangled, &demangled, &names);
+    for (list, label) in [
+        (
+            unresolved_veneers(&graph),
+            "长跳 veneer 目标无法解析成符号（CCM-SRAM 会变成审计盲区）",
+        ),
+        (illegal_veneer_targets(&graph), "长跳 veneer 目标越界"),
+    ] {
+        if !list.is_empty() {
+            return Err(format!("audit FAIL: {label}：{}", list.join("; ")));
+        }
     }
-    let illegal = illegal_veneer_targets(&graph);
-    if !illegal.is_empty() {
-        return Err(format!(
-            "audit FAIL: 长跳 veneer 目标越界：{}",
-            illegal.join("; ")
-        ));
-    }
-
     let Some(entry) = graph.get(ISR_ENTRY) else {
         return Err(format!(
             "最终 ELF 中找不到 20 kHz ISR 入口符号 `{ISR_ENTRY}`"
         ));
     };
-
-    // 3. 落盘 ISR 入口符号反汇编供人工与 Adjudicator 审计。
-    let disasm_flag = format!("--disassemble-symbols={ISR_ENTRY}");
-    let entry_demangled_disasm = run_capture(
+    let disasm = capture(
         &objdump,
-        &["-d", "--demangle", &disasm_flag, elf_str(&elf)?],
+        &[
+            "-d",
+            "--demangle",
+            &format!("--disassemble-symbols={ISR_ENTRY}"),
+            elf_str(&elf)?,
+        ],
     )?;
     if let Some(parent) = Path::new(AUDIT_DISASM_PATH).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(AUDIT_DISASM_PATH, &entry_demangled_disasm);
+    let _ = std::fs::write(AUDIT_DISASM_PATH, &disasm);
 
-    // 4. BFS 构造从 TIM1_UP_TIM16 出发的完整静态可达调用图、禁用符号、间接调用与配额判定。
     let paths = reachable_paths(&graph, ISR_ENTRY);
-    let mut banned_hits: Vec<String> = Vec::new();
-    let mut indirect_hits: Vec<String> = Vec::new();
-    let mut quota_hits: Vec<String> = Vec::new();
-    let mut layout_hits: Vec<String> = Vec::new();
-
+    let (mut banned, mut indirect, mut quota) = (Vec::new(), Vec::new(), Vec::new());
     for (sym, chain) in &paths {
-        let demangled = graph
+        let dem = graph
             .get(sym)
             .map(|f| f.demangled.as_str())
             .unwrap_or(sym.as_str());
-        if let Some(reason) = banned_symbol_reason(sym, demangled) {
-            let pretty_chain = format_chain(chain, &graph);
-            banned_hits.push(format!("{reason}: {pretty_chain}"));
+        if let Some(reason) = banned_symbol_reason(sym, dem) {
+            banned.push(format!("{reason}: {}", format_chain(chain, &graph)));
         }
         if let Some(info) = graph.get(sym) {
             if info.indirect_calls > 0 {
-                indirect_hits.push(format!(
+                indirect.push(format!(
                     "{} ({} indirect call(s))",
                     info.demangled, info.indirect_calls
                 ));
             }
-            quota_hits.extend(check_symbol_audit_quota(info, &quotas));
+            quota.extend(check_symbol_audit_quota(info, &quotas));
         }
     }
-
-    // 4b. 机械防回归：CCM 热路径落位、安全底线留守 Flash、向量表槽位与 ADC 窗内 sin_cos 顺序。
-    layout_hits.extend(check_memory_placement(&graph, &paths));
-    layout_hits.extend(check_sincos_before_adc(&entry.disasm));
-    let vec_tmp = std::env::temp_dir().join(format!("mit-motor-vec-{}.bin", std::process::id()));
-    let vec_ok = Command::new(&objcopy)
-        .args(["-O", "binary", "-j", ".vector_table", elf_str(&elf)?])
-        .arg(&vec_tmp)
-        .status()
-        .map_err(|e| format!("cannot run {}: {e}", objcopy.display()))?
-        .success();
-    if vec_ok {
-        let vec_bytes =
-            std::fs::read(&vec_tmp).map_err(|e| format!("cannot read vector table binary: {e}"))?;
-        let _ = std::fs::remove_file(&vec_tmp);
-        layout_hits.extend(check_vector_table(&vec_bytes, entry.addr));
-    } else {
-        let _ = std::fs::remove_file(&vec_tmp);
-        layout_hits.push("llvm-objcopy 提取 `.vector_table` 失败".to_string());
-    }
-
-    let pass = banned_hits.is_empty()
-        && indirect_hits.is_empty()
-        && quota_hits.is_empty()
-        && layout_hits.is_empty();
+    let mut layout = check_memory_placement(&graph, &paths);
+    layout.extend(check_sincos_before_adc(&entry.disasm));
+    layout.extend(check_vector_table(
+        &vector_table_bytes(&objcopy, &elf)?,
+        entry.addr,
+    ));
 
     if save_baseline {
         save_baseline_file(
@@ -229,27 +248,7 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
             },
         )?;
     }
-
-    if json_out {
-        let mut combined_quota = quota_hits.clone();
-        combined_quota.extend(layout_hits.iter().cloned());
-        println!(
-            "{}",
-            format_audit_json(
-                "firmware",
-                &sha256[..16],
-                paths.len(),
-                &paths
-                    .keys()
-                    .filter_map(|k| graph.get(k))
-                    .collect::<Vec<_>>(),
-                &banned_hits,
-                &indirect_hits,
-                &combined_quota,
-                pass,
-            )
-        );
-    } else {
+    if !json_out {
         println!("ELF audit (final Release ELF)");
         println!("  toolchain : {toolchain} ({rustc_ver})");
         println!("  elf       : {}", elf.display());
@@ -260,119 +259,70 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
         );
         println!("  disasm    : {AUDIT_DISASM_PATH}");
         println!("  reachable : {} symbol(s) from {ISR_ENTRY}", paths.len());
-        for (sym, chain) in &paths {
-            let info = graph.get(sym);
-            let bytes = info.map(|f| f.size_bytes).unwrap_or(0);
-            let insns = info.map(|f| f.insns).unwrap_or(0);
-            let label = info.map(|f| f.demangled.as_str()).unwrap_or(sym.as_str());
-            let depth = chain.len().saturating_sub(1);
-            println!("    [d={depth}] {bytes:>5} B  {insns:>4} insns  {label}");
-        }
-
-        let veneers: Vec<&FnInfo> = paths
+        let ccm = paths
             .keys()
-            .filter_map(|sym| graph.get(sym))
-            .filter(|info| info.veneer_target.is_some())
-            .collect();
-        if !veneers.is_empty() {
-            println!("  long-branch veneers (followed, not treated as indirect):");
-            for info in veneers {
-                if let Some(raw) = info.veneer_target {
-                    let target = info
-                        .veneer_target_sym
-                        .as_deref()
-                        .and_then(|sym| graph.get(sym))
-                        .map(|f| f.demangled.as_str())
-                        .or(info.veneer_target_sym.as_deref())
-                        .unwrap_or("?");
-                    println!("    {} -> {} @ 0x{:08x}", info.demangled, target, raw & !1);
-                }
-            }
-        }
-
-        let ccm: Vec<(&str, &Vec<String>)> = paths
-            .iter()
-            .filter(|(sym, _)| {
+            .filter(|s| {
                 graph
-                    .get(*sym)
-                    .is_some_and(|info| (0x1000_0000..0x1000_8000).contains(&info.addr))
+                    .get(*s)
+                    .is_some_and(|i| (CCMRAM_START..CCMRAM_END).contains(&i.addr))
             })
-            .map(|(sym, chain)| (sym.as_str(), chain))
-            .collect();
-        if !ccm.is_empty() {
-            println!("  CCM-SRAM reachable call chains:");
-            for (sym, chain) in ccm {
-                let label = graph.get(sym).map(|f| f.demangled.as_str()).unwrap_or(sym);
-                println!("    {label}  <= {}", format_chain(chain, &graph));
-            }
-        }
-
-        if let Some(base) = load_baseline(Path::new(AUDIT_BASELINE_PATH)) {
-            let d_bytes = entry.size_bytes as i64 - base.isr_bytes as i64;
-            let d_insns = entry.insns as i64 - base.isr_insns as i64;
-            let d_reach = paths.len() as i64 - base.reachable_fns as i64;
-            println!(
+            .count();
+        println!("  ccm       : {ccm} reachable symbol(s) in CCM-SRAM");
+        match load_baseline(Path::new(AUDIT_BASELINE_PATH)) {
+            Some(base) => println!(
                 "  baseline  : {}  delta_bytes={:+} B  delta_insns={:+}  delta_reachable={:+}",
-                base.elf_sha256, d_bytes, d_insns, d_reach
-            );
-        } else {
-            println!("  baseline  : (none; run `cargo xtask audit --save-baseline` to record)");
+                base.elf_sha256,
+                entry.size_bytes as i64 - base.isr_bytes as i64,
+                entry.insns as i64 - base.isr_insns as i64,
+                paths.len() as i64 - base.reachable_fns as i64
+            ),
+            None => {
+                println!("  baseline  : (none; run `cargo xtask audit --save-baseline` to record)")
+            }
         }
         if save_baseline {
             println!("  saved baseline -> {AUDIT_BASELINE_PATH}");
         }
         println!();
     }
-
-    if pass {
-        if !json_out {
-            println!(
-                "audit: PASS —— {ISR_ENTRY} 可达链（{} 符号）无禁用符号、无间接调用、满足配额",
-                paths.len()
-            );
-        }
-        Ok(())
-    } else {
-        if !json_out {
-            println!("audit: FAIL —— {ISR_ENTRY} 审计未通过：");
-            for hit in &banned_hits {
-                println!("  [banned]   {hit}");
-            }
-            for hit in &indirect_hits {
-                println!("  [indirect] {hit}");
-            }
-            for hit in &quota_hits {
-                println!("  [quota]    {hit}");
-            }
-            for hit in &layout_hits {
-                println!("  [layout]   {hit}");
-            }
-        }
-        Err(format!(
-            "audit FAIL: banned={} indirect={} quota={} layout={}",
-            banned_hits.len(),
-            indirect_hits.len(),
-            quota_hits.len(),
-            layout_hits.len()
-        ))
+    AuditReport {
+        target: "firmware",
+        sha: &sha256[..16],
+        fns: paths.keys().filter_map(|k| graph.get(k)).collect(),
+        banned,
+        indirect,
+        quota,
+        layout,
     }
+    .finish(json_out)
 }
 
-/// 独立 crate `thumbv7em-none-eabihf` 目标对象审计（`--emit=obj`，不依赖 `main.rs` 链接）。
+fn vector_table_bytes(objcopy: &Path, elf: &Path) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("mit-motor-vec-{}.bin", std::process::id()));
+    let ok = Command::new(objcopy)
+        .args(["-O", "binary", "-j", ".vector_table", elf_str(elf)?])
+        .arg(&tmp)
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", objcopy.display()))?
+        .success();
+    let bytes = ok
+        .then(|| std::fs::read(&tmp))
+        .transpose()
+        .map_err(|e| format!("cannot read vector table binary: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    bytes.ok_or_else(|| "llvm-objcopy 提取 `.vector_table` 失败".to_string())
+}
+
 fn run_crate_audit(pkg: &str, quotas: &Quotas, json_out: bool) -> Result<(), String> {
     let obj = compile_crate_obj(pkg, CRATE_AUDIT_TARGET_DIR, false)?;
-    let obj_bytes =
+    let bytes =
         std::fs::read(&obj).map_err(|e| format!("无法读取对象文件 {}: {e}", obj.display()))?;
-    let sha256 = sha256_hex(&obj_bytes);
-
+    let sha256 = sha256_hex(&bytes);
     let bin = llvm_bin_dir()?;
-    let objdump = tool(&bin, "llvm-objdump")?;
-    let nm = tool(&bin, "llvm-nm")?;
-
-    // `-d -r` 同时打印重定位目标，捕获未链接 `.o` 内的跨函数 `bl`/`b` 目标。
-    let raw_disasm = run_capture(&objdump, &["-d", "-r", elf_str(&obj)?])?;
-    let demangled_by_mangled = read_demangled_by_mangled(&nm, &obj)?;
-    let graph = parse_objdump_object(&raw_disasm, &demangled_by_mangled);
+    let (objdump, nm) = (tool(&bin, "llvm-objdump")?, tool(&bin, "llvm-nm")?);
+    let raw_disasm = capture(&objdump, &["-d", "-r", elf_str(&obj)?])?;
+    let demangled = read_demangled_by_mangled(&nm, &obj)?;
+    let graph = parse_objdump_object(&raw_disasm, &demangled);
     if graph.is_empty() {
         return Err(format!(
             "audit --crate {pkg} FAIL: 目标对象 {} 中未发射任何函数符号（拒绝静默空通过）",
@@ -380,108 +330,66 @@ fn run_crate_audit(pkg: &str, quotas: &Quotas, json_out: bool) -> Result<(), Str
         ));
     }
 
-    let undef_syms = read_undefined_symbols(&nm, &obj)?;
-    let mut banned_hits = Vec::new();
-    let mut indirect_hits = Vec::new();
-    let mut quota_hits = Vec::new();
-
+    let (mut banned, mut indirect, mut quota) = (Vec::new(), Vec::new(), Vec::new());
     for info in graph.values() {
         if info.indirect_calls > 0 {
-            indirect_hits.push(format!(
+            indirect.push(format!(
                 "{} ({} indirect call(s))",
                 info.demangled, info.indirect_calls
             ));
         }
         for callee in &info.callees {
-            let callee_dem = demangled_by_mangled
+            let dem = demangled
                 .get(callee)
                 .map(String::as_str)
                 .unwrap_or(callee.as_str());
-            if let Some(reason) = banned_symbol_reason(callee, callee_dem) {
-                banned_hits.push(format!("{reason}: {} -> {callee_dem}", info.demangled));
+            if let Some(reason) = banned_symbol_reason(callee, dem) {
+                banned.push(format!("{reason}: {} -> {dem}", info.demangled));
             }
         }
-        quota_hits.extend(check_symbol_audit_quota(info, quotas));
+        quota.extend(check_symbol_audit_quota(info, quotas));
     }
-
-    for (mangled, demangled) in &undef_syms {
-        if let Some(reason) = banned_symbol_reason(mangled, demangled) {
-            let entry = format!("{reason}: unresolved {demangled}");
-            if !banned_hits.iter().any(|h| h.contains(demangled)) {
-                banned_hits.push(entry);
+    for (mangled, dem) in read_undefined_symbols(&nm, &obj)? {
+        if let Some(reason) = banned_symbol_reason(&mangled, &dem) {
+            if !banned.iter().any(|h| h.contains(&dem)) {
+                banned.push(format!("{reason}: unresolved {dem}"));
             }
         }
     }
-
-    let pass = banned_hits.is_empty() && indirect_hits.is_empty() && quota_hits.is_empty();
-    let fns: Vec<&FnInfo> = graph.values().collect();
-
-    if json_out {
-        println!(
-            "{}",
-            format_audit_json(
-                pkg,
-                &sha256[..16],
-                fns.len(),
-                &fns,
-                &banned_hits,
-                &indirect_hits,
-                &quota_hits,
-                pass,
-            )
-        );
-    } else {
+    if !json_out {
         println!("Crate target audit ({pkg}, thumbv7em-none-eabihf --emit=obj)");
         println!("  obj       : {}", obj.display());
         println!("  sha256    : {}", &sha256[..16]);
-        println!("  emitted   : {} function(s)", fns.len());
-        for info in &fns {
-            println!(
-                "    {:>5} B  {:>4} insns  {}",
-                info.size_bytes, info.insns, info.demangled
-            );
-        }
-        println!();
+        println!("  emitted   : {} function(s)\n", graph.len());
     }
-
-    if pass {
-        if !json_out {
-            println!(
-                "audit ({pkg}): PASS —— {} 个发射函数无禁用符号、无间接调用、满足配额",
-                fns.len()
-            );
-        }
-        Ok(())
-    } else {
-        if !json_out {
-            println!("audit ({pkg}): FAIL ——");
-            for hit in &banned_hits {
-                println!("  [banned]   {hit}");
-            }
-            for hit in &indirect_hits {
-                println!("  [indirect] {hit}");
-            }
-            for hit in &quota_hits {
-                println!("  [quota]    {hit}");
-            }
-        }
-        Err(format!(
-            "audit --crate {pkg} FAIL: banned={} indirect={} quota={}",
-            banned_hits.len(),
-            indirect_hits.len(),
-            quota_hits.len()
-        ))
+    AuditReport {
+        target: pkg,
+        sha: &sha256[..16],
+        fns: graph.values().collect(),
+        banned,
+        indirect,
+        quota,
+        layout: Vec::new(),
     }
+    .finish(json_out)
 }
 
-/// 入口：`cargo xtask stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]`。
+fn print_hits(banned: &[String], indirect: &[String], quota: &[String], layout: &[String]) {
+    for (label, hits) in [
+        ("[banned]", banned),
+        ("[indirect]", indirect),
+        ("[quota]", quota),
+        ("[layout]", layout),
+    ] {
+        for hit in hits {
+            println!("  {label:<10} {hit}");
+        }
+    }
+}
 pub fn run_stack(args: &[String]) -> Result<(), String> {
     let quotas = Quotas::load()?;
-    let mut limit_override: Option<u64> = None;
-    let mut crate_name: Option<String> = None;
-    let mut json_out = false;
-
-    let mut i = 0usize;
+    let (mut limit_override, mut crate_name, mut json_out) = (None, None, false);
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--max-bytes" => {
@@ -494,26 +402,12 @@ pub fn run_stack(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
-            "--crate" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(stack_usage());
-                };
-                if !ALLOWED_AUDIT_CRATES.contains(&val.as_str()) {
-                    return Err(format!(
-                        "unsupported --crate `{val}` (allowed: {})",
-                        ALLOWED_AUDIT_CRATES.join(", ")
-                    ));
-                }
-                crate_name = Some(val.clone());
-                i += 2;
-            }
+            "--crate" => crate_name = Some(crate_arg(args, &mut i, stack_usage)?),
             "--json" => {
                 json_out = true;
                 i += 1;
             }
-            other => {
-                return Err(format!("{} (unexpected `{other}`)", stack_usage()));
-            }
+            other => return Err(format!("{} (unexpected `{other}`)", stack_usage())),
         }
     }
 
@@ -523,13 +417,15 @@ pub fn run_stack(args: &[String]) -> Result<(), String> {
             .get(&pkg)
             .copied()
             .unwrap_or(quotas.isr_stack_limit_bytes);
-        let limit = limit_override.unwrap_or(default_cap);
-        return run_crate_stack(&pkg, limit, &quotas, json_out);
+        return run_crate_stack(
+            &pkg,
+            limit_override.unwrap_or(default_cap),
+            &quotas,
+            json_out,
+        );
     }
-
     let limit = limit_override.unwrap_or(quotas.isr_stack_limit_bytes);
 
-    // 1. 开启 -Z emit-stack-sizes 编译独立 target-dir 的最终 Release ELF。
     let mut cmd = Command::new("cargo");
     cmd.current_dir(FW)
         .args([
@@ -546,45 +442,40 @@ pub fn run_stack(args: &[String]) -> Result<(), String> {
     if !stack_elf.is_file() {
         return Err(format!("stack-sizes ELF 不存在：{}", stack_elf.display()));
     }
-    let elf_bytes = std::fs::read(&stack_elf)
+    let bytes = std::fs::read(&stack_elf)
         .map_err(|e| format!("无法读取 ELF {}: {e}", stack_elf.display()))?;
-    let sha256 = sha256_hex(&elf_bytes);
-
+    let sha256 = sha256_hex(&bytes);
     let bin = llvm_bin_dir()?;
-    let readobj = tool(&bin, "llvm-readobj")?;
-    let objdump = tool(&bin, "llvm-objdump")?;
-    let nm = tool(&bin, "llvm-nm")?;
+    let (readobj, objdump, nm) = (
+        tool(&bin, "llvm-readobj")?,
+        tool(&bin, "llvm-objdump")?,
+        tool(&bin, "llvm-nm")?,
+    );
 
-    // 2. 解析 .stack_sizes 段与静态调用图。
-    let stack_out = run_capture(&readobj, &["--stack-sizes", elf_str(&stack_elf)?])?;
-    let frame_sizes = parse_stack_sizes(&stack_out);
-
-    let raw_disasm = run_capture(&objdump, &["-d", elf_str(&stack_elf)?])?;
+    let frame_sizes = parse_stack_sizes(&capture(
+        &readobj,
+        &["--stack-sizes", elf_str(&stack_elf)?],
+    )?);
+    let raw_disasm = capture(&objdump, &["-d", elf_str(&stack_elf)?])?;
     let (mangled_map, demangled_map, function_names) = read_symbol_maps(&nm, &stack_elf)?;
     let graph = parse_objdump_functions(&raw_disasm, &mangled_map, &demangled_map, &function_names);
-
     if !graph.contains_key(ISR_ENTRY) {
         return Err(format!("stack-sizes ELF 缺少 `{ISR_ENTRY}`"));
     }
-
-    let unresolved = unresolved_veneers(&graph);
-    if !unresolved.is_empty() {
-        return Err(format!(
-            "stack FAIL: 长跳 veneer 目标无法解析（栈深链会断在 CCM-SRAM 入口）：{}",
-            unresolved.join("; ")
-        ));
-    }
-    let illegal = illegal_veneer_targets(&graph);
-    if !illegal.is_empty() {
-        return Err(format!(
-            "stack FAIL: 长跳 veneer 目标越界：{}",
-            illegal.join("; ")
-        ));
+    for (list, label) in [
+        (
+            unresolved_veneers(&graph),
+            "长跳 veneer 目标无法解析（栈深链会断在 CCM-SRAM 入口）",
+        ),
+        (illegal_veneer_targets(&graph), "长跳 veneer 目标越界"),
+    ] {
+        if !list.is_empty() {
+            return Err(format!("stack FAIL: {label}：{}", list.join("; ")));
+        }
     }
 
     let paths = reachable_paths(&graph, ISR_ENTRY);
     let worst = worst_case_stack(&graph, &frame_sizes, ISR_ENTRY)?;
-
     let mut missing_frames = Vec::new();
     let mut quota_hits = Vec::new();
     for sym in paths.keys() {
@@ -592,41 +483,33 @@ pub fn run_stack(args: &[String]) -> Result<(), String> {
             .get(sym)
             .map(|f| f.demangled.as_str())
             .unwrap_or(sym.as_str());
-        if let Some(sz) = frame_sizes.get(sym) {
-            if let Some(hit) = check_symbol_stack_quota(label, *sz, &quotas) {
-                quota_hits.push(hit);
-            }
-        } else if sym == ISR_ENTRY {
-            missing_frames.push(sym.clone());
+        match frame_sizes.get(sym) {
+            Some(sz) => quota_hits.extend(check_symbol_stack_quota(label, *sz, &quotas)),
+            None if sym == ISR_ENTRY => missing_frames.push(sym.clone()),
+            None => {}
         }
     }
-
     let pass = missing_frames.is_empty() && worst.total_bytes <= limit && quota_hits.is_empty();
 
     if json_out {
         println!(
-            "{{\n  \"target\": \"firmware\",\n  \"sha256\": \"{}\",\n  \"limit_bytes\": {limit},\n  \"worst_case_bytes\": {},\n  \"worst_path\": \"{}\",\n  \"quota_violations\": {},\n  \"pass\": {pass}\n}}",
-            &sha256[..16],
-            worst.total_bytes,
-            json_escape(&format_chain(&worst.path, &graph)),
-            quota_hits.len()
+            "{}",
+            jobject(&[
+                ("target", jstr("firmware")),
+                ("sha256", jstr(&sha256[..16])),
+                ("limit_bytes", limit.to_string()),
+                ("worst_case_bytes", worst.total_bytes.to_string()),
+                ("worst_path", jstr(&format_chain(&worst.path, &graph))),
+                ("quota_violations", quota_hits.len().to_string()),
+                ("pass", pass.to_string()),
+            ])
         );
     } else {
         println!("ISR stack gate (-Z emit-stack-sizes, final Release ELF)");
         println!("  elf       : {}", stack_elf.display());
         println!("  sha256    : {}", &sha256[..16]);
         println!("  threshold : <= {limit} B (software frames only; excludes HW exception frame 32 B / 104 B with FPU)");
-        println!("  reachable frames from {ISR_ENTRY}:");
-        for sym in paths.keys() {
-            let label = graph
-                .get(sym)
-                .map(|f| f.demangled.as_str())
-                .unwrap_or(sym.as_str());
-            match frame_sizes.get(sym) {
-                Some(sz) => println!("    {sz:>5} B  {label}"),
-                None => println!("      n/a  {label}  (no .stack_sizes entry)"),
-            }
-        }
+        println!("  frames    : {} reachable from {ISR_ENTRY}", paths.len());
         println!(
             "  worst-case: {} B  path: {}",
             worst.total_bytes,
@@ -635,64 +518,60 @@ pub fn run_stack(args: &[String]) -> Result<(), String> {
         println!();
     }
 
-    if !pass {
-        if !json_out {
-            if !missing_frames.is_empty() {
-                println!("stack: FAIL —— 入口符号 {ISR_ENTRY} 缺少 .stack_sizes 记录");
-            }
-            if worst.total_bytes > limit {
-                println!(
-                    "stack: FAIL —— {ISR_ENTRY} 最坏累计栈消耗 {} B 超过硬阈值 {} B（越界路径：{}）",
-                    worst.total_bytes,
-                    limit,
-                    format_chain(&worst.path, &graph)
-                );
-            }
-            for hit in &quota_hits {
-                println!("stack: FAIL [quota] {hit}");
-            }
-        }
-        Err(format!(
-            "stack FAIL: worst={} B limit={} B quota_violations={}",
-            worst.total_bytes,
-            limit,
-            quota_hits.len()
-        ))
-    } else {
+    if pass {
         if !json_out {
             println!(
                 "stack: PASS —— {ISR_ENTRY} 最坏累计栈消耗 {} B <= {} B（逐符号配额全过）",
                 worst.total_bytes, limit
             );
         }
-        Ok(())
+        return Ok(());
     }
+    if !json_out {
+        if !missing_frames.is_empty() {
+            println!("stack: FAIL —— 入口符号 {ISR_ENTRY} 缺少 .stack_sizes 记录");
+        }
+        if worst.total_bytes > limit {
+            println!(
+                "stack: FAIL —— {ISR_ENTRY} 最坏累计栈消耗 {} B 超过硬阈值 {} B（越界路径：{}）",
+                worst.total_bytes,
+                limit,
+                format_chain(&worst.path, &graph)
+            );
+        }
+        for hit in &quota_hits {
+            println!("stack: FAIL [quota] {hit}");
+        }
+    }
+    Err(format!(
+        "stack FAIL: worst={} B limit={} B quota_violations={}",
+        worst.total_bytes,
+        limit,
+        quota_hits.len()
+    ))
 }
 
-/// 独立 crate `thumbv7em-none-eabihf` 栈深门禁（`-Z emit-stack-sizes --emit=obj`）。
 fn run_crate_stack(pkg: &str, limit: u64, quotas: &Quotas, json_out: bool) -> Result<(), String> {
     let obj = compile_crate_obj(pkg, CRATE_STACK_TARGET_DIR, true)?;
-    let obj_bytes =
+    let bytes =
         std::fs::read(&obj).map_err(|e| format!("无法读取对象文件 {}: {e}", obj.display()))?;
-    let sha256 = sha256_hex(&obj_bytes);
-
+    let sha256 = sha256_hex(&bytes);
     let bin = llvm_bin_dir()?;
-    let readobj = tool(&bin, "llvm-readobj")?;
-    let objdump = tool(&bin, "llvm-objdump")?;
-    let nm = tool(&bin, "llvm-nm")?;
+    let (readobj, objdump, nm) = (
+        tool(&bin, "llvm-readobj")?,
+        tool(&bin, "llvm-objdump")?,
+        tool(&bin, "llvm-nm")?,
+    );
 
-    let stack_out = run_capture(&readobj, &["--stack-sizes", elf_str(&obj)?])?;
-    let frame_sizes = parse_stack_sizes(&stack_out);
+    let frame_sizes = parse_stack_sizes(&capture(&readobj, &["--stack-sizes", elf_str(&obj)?])?);
     if frame_sizes.is_empty() {
         return Err(format!(
             "stack --crate {pkg} FAIL: 目标对象 {} 缺少 .stack_sizes 记录（拒绝静默空通过）",
             obj.display()
         ));
     }
-
-    let raw_disasm = run_capture(&objdump, &["-d", "-r", elf_str(&obj)?])?;
-    let demangled_by_mangled = read_demangled_by_mangled(&nm, &obj)?;
-    let graph = parse_objdump_object(&raw_disasm, &demangled_by_mangled);
+    let raw_disasm = capture(&objdump, &["-d", "-r", elf_str(&obj)?])?;
+    let graph = parse_objdump_object(&raw_disasm, &read_demangled_by_mangled(&nm, &obj)?);
     if graph.is_empty() {
         return Err(format!(
             "stack --crate {pkg} FAIL: 目标对象 {} 未发射任何函数符号",
@@ -703,12 +582,9 @@ fn run_crate_stack(pkg: &str, limit: u64, quotas: &Quotas, json_out: bool) -> Re
     let mut worst_bytes = 0u64;
     let mut worst_path: Vec<String> = Vec::new();
     let mut quota_hits = Vec::new();
-
     for (sym, info) in &graph {
         if let Some(sz) = frame_sizes.get(sym) {
-            if let Some(hit) = check_symbol_stack_quota(&info.demangled, *sz, quotas) {
-                quota_hits.push(hit);
-            }
+            quota_hits.extend(check_symbol_stack_quota(&info.demangled, *sz, quotas));
         }
         let w = worst_case_stack(&graph, &frame_sizes, sym)?;
         if w.total_bytes > worst_bytes {
@@ -716,55 +592,52 @@ fn run_crate_stack(pkg: &str, limit: u64, quotas: &Quotas, json_out: bool) -> Re
             worst_path = w.path;
         }
     }
-
     let pass = worst_bytes <= limit && quota_hits.is_empty();
 
     if json_out {
         println!(
-            "{{\n  \"target\": \"{}\",\n  \"sha256\": \"{}\",\n  \"emitted_fns\": {},\n  \"limit_bytes\": {limit},\n  \"worst_case_bytes\": {worst_bytes},\n  \"worst_path\": \"{}\",\n  \"quota_violations\": {},\n  \"pass\": {pass}\n}}",
-            json_escape(pkg),
-            &sha256[..16],
-            graph.len(),
-            json_escape(&format_chain(&worst_path, &graph)),
-            quota_hits.len()
+            "{}",
+            jobject(&[
+                ("target", jstr(pkg)),
+                ("sha256", jstr(&sha256[..16])),
+                ("emitted_fns", graph.len().to_string()),
+                ("limit_bytes", limit.to_string()),
+                ("worst_case_bytes", worst_bytes.to_string()),
+                ("worst_path", jstr(&format_chain(&worst_path, &graph))),
+                ("quota_violations", quota_hits.len().to_string()),
+                ("pass", pass.to_string()),
+            ])
         );
     } else {
         println!("Crate stack gate ({pkg}, -Z emit-stack-sizes --emit=obj)");
         println!("  obj       : {}", obj.display());
         println!("  sha256    : {}", &sha256[..16]);
         println!("  threshold : <= {limit} B");
-        for (sym, info) in &graph {
-            match frame_sizes.get(sym) {
-                Some(sz) => println!("    {sz:>5} B  {}", info.demangled),
-                None => println!("      n/a  {}", info.demangled),
-            }
-        }
+        println!("  frames    : {} emitted", graph.len());
         println!(
             "  worst-case: {worst_bytes} B  path: {}",
             format_chain(&worst_path, &graph)
         );
         println!();
     }
-
-    if !pass {
-        if !json_out {
-            if worst_bytes > limit {
-                println!("stack ({pkg}): FAIL —— 最坏栈深 {worst_bytes} B > {limit} B");
-            }
-            for hit in &quota_hits {
-                println!("stack ({pkg}): FAIL [quota] {hit}");
-            }
-        }
-        Err(format!(
-            "stack --crate {pkg} FAIL: worst={worst_bytes} B limit={limit} B quota_violations={}",
-            quota_hits.len()
-        ))
-    } else {
+    if pass {
         if !json_out {
             println!("stack ({pkg}): PASS —— 最坏累计栈深 {worst_bytes} B <= {limit} B");
         }
-        Ok(())
+        return Ok(());
     }
+    if !json_out {
+        if worst_bytes > limit {
+            println!("stack ({pkg}): FAIL —— 最坏栈深 {worst_bytes} B > {limit} B");
+        }
+        for hit in &quota_hits {
+            println!("stack ({pkg}): FAIL [quota] {hit}");
+        }
+    }
+    Err(format!(
+        "stack --crate {pkg} FAIL: worst={worst_bytes} B limit={limit} B quota_violations={}",
+        quota_hits.len()
+    ))
 }
 
 fn compile_crate_obj(
@@ -779,7 +652,6 @@ fn compile_crate_obj(
         .map_err(|e| format!("cannot create {}: {e}", abs_dir.display()))?;
     let obj_path = abs_dir.join(format!("{}.o", pkg.replace('-', "_")));
     let emit_arg = format!("--emit=obj={}", elf_str(&obj_path)?);
-
     let mut cmd = Command::new("cargo");
     cmd.current_dir(".").args([
         "rustc",
@@ -801,7 +673,6 @@ fn compile_crate_obj(
         cmd.env("RUSTFLAGS", "-Z emit-stack-sizes");
     }
     crate::run(&mut cmd)?;
-
     if !obj_path.is_file() {
         return Err(format!("未生成目标对象 {}", obj_path.display()));
     }
@@ -809,97 +680,78 @@ fn compile_crate_obj(
 }
 
 fn check_symbol_audit_quota(info: &FnInfo, quotas: &Quotas) -> Vec<String> {
-    let mut hits = Vec::new();
     let Some(q) = quotas.find_symbol(&info.demangled) else {
-        return hits;
+        return Vec::new();
     };
     let name = strip_rust_hash(&info.demangled);
-    if let Some(max_b) = q.max_bytes {
-        if info.size_bytes > max_b {
-            hits.push(format!(
-                "{name}: size {} B > quota {max_b} B",
-                info.size_bytes
-            ));
-        }
+    let mut hits = Vec::new();
+    if let Some(max_b) = q.max_bytes.filter(|m| info.size_bytes > *m) {
+        hits.push(format!(
+            "{name}: size {} B > quota {max_b} B",
+            info.size_bytes
+        ));
     }
-    if let Some(max_i) = q.max_insns {
-        if info.insns > max_i {
-            hits.push(format!(
-                "{name}: {} insns > quota {max_i} insns",
-                info.insns
-            ));
-        }
+    if let Some(max_i) = q.max_insns.filter(|m| info.insns > *m) {
+        hits.push(format!(
+            "{name}: {} insns > quota {max_i} insns",
+            info.insns
+        ));
     }
     hits
 }
 
 fn check_symbol_stack_quota(demangled: &str, stack_bytes: u64, quotas: &Quotas) -> Option<String> {
-    let q = quotas.find_symbol(demangled)?;
-    let max_s = q.max_stack_bytes?;
-    if stack_bytes > max_s {
-        Some(format!(
+    let max_s = quotas.find_symbol(demangled)?.max_stack_bytes?;
+    (stack_bytes > max_s).then(|| {
+        format!(
             "{}: frame {stack_bytes} B > quota {max_s} B",
             strip_rust_hash(demangled)
-        ))
-    } else {
-        None
-    }
+        )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn format_audit_json(
+fn audit_json(
     target: &str,
     sha16: &str,
-    fn_count: usize,
     fns: &[&FnInfo],
     banned: &[String],
     indirect: &[String],
-    quotas: &[String],
+    quota: &[String],
     pass: bool,
 ) -> String {
-    let mut sym_rows = Vec::with_capacity(fns.len());
-    for f in fns {
-        sym_rows.push(format!(
-            "    {{\"symbol\": \"{}\", \"bytes\": {}, \"insns\": {}, \"indirect_calls\": {}}}",
-            json_escape(strip_rust_hash(&f.demangled)),
-            f.size_bytes,
-            f.insns,
-            f.indirect_calls
-        ));
-    }
-    format!(
-        "{{\n  \"target\": \"{}\",\n  \"sha256\": \"{sha16}\",\n  \"function_count\": {fn_count},\n  \"banned_count\": {},\n  \"indirect_count\": {},\n  \"quota_violation_count\": {},\n  \"pass\": {pass},\n  \"functions\": [\n{}\n  ]\n}}",
-        json_escape(target),
-        banned.len(),
-        indirect.len(),
-        quotas.len(),
-        sym_rows.join(",\n")
-    )
+    let rows: Vec<String> = fns
+        .iter()
+        .map(|f| {
+            jobject(&[
+                ("symbol", jstr(strip_rust_hash(&f.demangled))),
+                ("bytes", f.size_bytes.to_string()),
+                ("insns", f.insns.to_string()),
+                ("indirect_calls", f.indirect_calls.to_string()),
+            ])
+            .trim_end()
+            .to_string()
+        })
+        .collect();
+    jobject(&[
+        ("target", jstr(target)),
+        ("sha256", jstr(sha16)),
+        ("function_count", fns.len().to_string()),
+        ("banned_count", banned.len().to_string()),
+        ("indirect_count", indirect.len().to_string()),
+        ("quota_violation_count", quota.len().to_string()),
+        ("pass", pass.to_string()),
+        ("functions", jarray(&rows)),
+    ])
 }
 
-fn audit_usage() -> String {
-    "usage: cargo xtask audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]"
-        .to_string()
-}
-
-fn stack_usage() -> String {
-    "usage: cargo xtask stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]"
-        .to_string()
-}
-
-struct WorstStack {
-    total_bytes: u64,
-    path: Vec<String>,
-}
-
-/// 在 DAG 上求从 `entry` 出发的最大累计栈消耗；若发现递归环直接返回 Err。
+/// Max cumulative stack from `entry`; a recursion cycle is an error.
 fn worst_case_stack(
     graph: &BTreeMap<String, FnInfo>,
     frames: &BTreeMap<String, u64>,
     entry: &str,
 ) -> Result<WorstStack, String> {
     let mut visiting = BTreeSet::new();
-    let mut memo: BTreeMap<String, (u64, Vec<String>)> = BTreeMap::new();
+    let mut memo = BTreeMap::new();
     let (total_bytes, path) = dfs_max_stack(entry, graph, frames, &mut visiting, &mut memo)?;
     Ok(WorstStack { total_bytes, path })
 }
@@ -917,11 +769,8 @@ fn dfs_max_stack(
     if !visiting.insert(node.to_string()) {
         return Err(format!("调用链存在递归环（节点 `{node}`），栈深无界"));
     }
-
-    let self_frame = frames.get(node).copied().unwrap_or(0);
     let mut best_sub = 0u64;
     let mut best_tail: Vec<String> = Vec::new();
-
     if let Some(info) = graph.get(node) {
         for callee in &info.callees {
             let (sub_bytes, sub_path) = dfs_max_stack(callee, graph, frames, visiting, memo)?;
@@ -931,46 +780,43 @@ fn dfs_max_stack(
             }
         }
     }
-
     visiting.remove(node);
-    let mut path = Vec::with_capacity(1 + best_tail.len());
-    path.push(node.to_string());
+    let mut path = vec![node.to_string()];
     path.extend(best_tail);
-    let total = self_frame.saturating_add(best_sub);
+    let total = frames
+        .get(node)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(best_sub);
     memo.insert(node.to_string(), (total, path.clone()));
     Ok((total, path))
 }
 
-/// 解析 `llvm-readobj --stack-sizes` 输出，返回 `mangled_symbol -> stack_bytes`。
+/// Parse `llvm-readobj --stack-sizes` into `mangled_symbol -> stack_bytes`.
 fn parse_stack_sizes(text: &str) -> BTreeMap<String, u64> {
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, u64> = BTreeMap::new();
     let mut cur_fns: Vec<String> = Vec::new();
-
     for raw in text.lines() {
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("Functions:") {
-            let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
-            cur_fns = inner
+            cur_fns = rest
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
         } else if let Some(rest) = line.strip_prefix("Size:") {
             let val = rest.trim();
-            let parsed =
-                if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
-                    u64::from_str_radix(hex, 16).ok()
-                } else {
-                    val.parse::<u64>().ok()
-                };
+            let parsed = match val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => val.parse::<u64>().ok(),
+            };
             if let Some(size) = parsed {
                 for f in cur_fns.drain(..) {
                     map.entry(f)
-                        .and_modify(|prev| {
-                            if size > *prev {
-                                *prev = size;
-                            }
-                        })
+                        .and_modify(|prev| *prev = (*prev).max(size))
                         .or_insert(size);
                 }
             }
@@ -979,11 +825,6 @@ fn parse_stack_sizes(text: &str) -> BTreeMap<String, u64> {
     map
 }
 
-/// 解析已链接 ELF 的 `llvm-objdump -d <elf>` 构建函数表与直接调用边。
-///
-/// 已链接 ELF 会在 Flash ↔ CCM-SRAM 之间插入长跳 veneer（`movw r12/movt r12/bx r12`）；
-/// 这里把 veneer 的静态目标解析成真实符号并加入调用边，保证 `audit` 与 `stack`
-/// 继续穿透到 CCM-SRAM，而不是把 `bx r12` 当成间接调用或断链。
 fn parse_objdump_functions(
     disasm: &str,
     mangled_by_addr: &BTreeMap<u64, String>,
@@ -993,8 +834,6 @@ fn parse_objdump_functions(
     parse_objdump_inner(
         disasm,
         |addr, sym| {
-            // 链接脚本符号（如 `_sccmram`）可能与函数同地址并成为 objdump 标签；
-            // 只在这种情况下改用 nm 的真实函数名，避免把链接符号当成函数。
             let mangled = if function_names.contains(sym) {
                 sym.to_string()
             } else {
@@ -1013,19 +852,20 @@ fn parse_objdump_functions(
     )
 }
 
-/// 解析未链接 `.o` 的 `llvm-objdump -d -r <obj>`（各 section 地址均从 0 起，按 mangled 名查 demangled）。
 fn parse_objdump_object(
     disasm: &str,
     demangled_by_mangled: &BTreeMap<String, String>,
 ) -> BTreeMap<String, FnInfo> {
     parse_objdump_inner(
         disasm,
-        |_addr, sym| {
-            let demangled = demangled_by_mangled
-                .get(sym)
-                .cloned()
-                .unwrap_or_else(|| sym.to_string());
-            (sym.to_string(), demangled)
+        |_, sym| {
+            (
+                sym.to_string(),
+                demangled_by_mangled
+                    .get(sym)
+                    .cloned()
+                    .unwrap_or_else(|| sym.to_string()),
+            )
         },
         false,
     )
@@ -1039,7 +879,6 @@ fn parse_objdump_inner(
     let mut map: BTreeMap<String, FnInfo> = BTreeMap::new();
     let mut current: Option<FnInfo> = None;
     let mut last_end_addr = 0u64;
-
     for line in disasm.lines() {
         if let Some((addr, sym)) = parse_fn_header(line) {
             if let Some(mut prev) = current.take() {
@@ -1062,19 +901,15 @@ fn parse_objdump_inner(
             });
             continue;
         }
-
-        let Some(ref mut info) = current else {
+        let Some(info) = current.as_mut() else {
             continue;
         };
-
-        // 未链接 `.o` 文件的重定位行（如 `000000b8:  R_ARM_THM_CALL\t_ZN...`）。
-        if let Some(reloc_target) = parse_reloc_call_target(line) {
-            if reloc_target != info.mangled {
-                info.callees.insert(reloc_target);
+        if let Some(target) = parse_reloc_call_target(line) {
+            if target != info.mangled {
+                info.callees.insert(target);
             }
             continue;
         }
-
         if let Some((insn_addr, byte_len, mnemonic, operands)) = parse_insn_line(line) {
             info.disasm.push_str(line);
             info.disasm.push('\n');
@@ -1085,27 +920,24 @@ fn parse_objdump_inner(
             if is_indirect_call(mnemonic, operands) {
                 info.indirect_calls += 1;
             } else if is_branch_or_call(mnemonic) {
-                if let Some(target) = extract_target_symbol(operands) {
-                    if target != info.mangled {
-                        info.callees.insert(target);
-                    }
+                if let Some(target) = extract_target_symbol(operands).filter(|t| *t != info.mangled)
+                {
+                    info.callees.insert(target);
                 }
             }
         }
     }
-
     if let Some(mut prev) = current.take() {
         finalize_fn(&mut prev, last_end_addr, linked);
         map.insert(prev.mangled.clone(), prev);
     }
-
     if linked {
         resolve_veneers(&mut map);
     }
     map
 }
 
-/// 计算函数尺寸；链接后的 ELF 里再识别长跳 veneer 并清掉其伪调用边/间接调用计数。
+/// Size from the last instruction end; linked ELFs additionally fold long-branch veneers.
 fn finalize_fn(info: &mut FnInfo, last_end_addr: u64, linked: bool) {
     if last_end_addr >= info.addr {
         info.size_bytes = last_end_addr - info.addr;
@@ -1117,70 +949,59 @@ fn finalize_fn(info: &mut FnInfo, last_end_addr: u64, linked: bool) {
         return;
     };
     info.veneer_target = Some(target);
-    // veneer 的 `bx r12` 是链接器生成的静态跳转，不是间接调用；后面的填充字节
-    // 还可能被反汇编成伪指令（如 `bmi`），所以清空解析阶段收集的所有调用边。
+    // `bx r12` is a static jump, and trailing padding may disassemble as fake calls.
     info.indirect_calls = 0;
     info.callees.clear();
 }
 
-/// 识别 `movw r12, #lo; movt r12, #hi; bx r12` 固定序列并返回静态目标地址。
 fn detect_veneer(disasm: &str) -> Option<u64> {
     let mut insns = disasm.lines().filter_map(parse_insn_line);
     let (_, _, m0, o0) = insns.next()?;
     let (_, _, m1, o1) = insns.next()?;
     let (_, _, m2, o2) = insns.next()?;
-    if mnemonic_base(m0) != "movw" || mnemonic_base(m1) != "movt" || mnemonic_base(m2) != "bx" {
+    let ok =
+        mnemonic_base(m0) == "movw" && mnemonic_base(m1) == "movt" && mnemonic_base(m2) == "bx";
+    if !(ok && is_r12(o0) && is_r12(o1) && is_r12(o2)) {
         return None;
     }
-    if !is_r12(o0) || !is_r12(o1) || !is_r12(o2) {
-        return None;
-    }
-    let lo = parse_immediate(o0)?;
-    let hi = parse_immediate(o1)?;
-    Some((hi << 16) | lo)
+    Some((parse_immediate(o1)? << 16) | parse_immediate(o0)?)
 }
 
 fn mnemonic_base(mnemonic: &str) -> &str {
     mnemonic.split('.').next().unwrap_or(mnemonic)
 }
 
-/// `r12, #0x1234` → true；接受 LLVM 的 `r12` 与 ARM 别名 `ip`。
 fn is_r12(operands: &str) -> bool {
     let op = operands.split('@').next().unwrap_or(operands).trim();
     let reg = op.split(',').next().unwrap_or(op).trim();
     reg == "r12" || reg == "ip"
 }
 
-/// 从 `r12, #0x1234` 中取 `#` 后的 16 位立即数。
 fn parse_immediate(operands: &str) -> Option<u64> {
     let (_, rest) = operands.split_once('#')?;
     let token = rest
         .split(|c: char| c == ',' || c.is_whitespace())
         .next()?
         .trim();
-    let parsed = if let Some(hex) = token
+    let parsed = match token
         .strip_prefix("0x")
         .or_else(|| token.strip_prefix("0X"))
     {
-        u64::from_str_radix(hex, 16).ok()?
-    } else {
-        token.parse::<u64>().ok()?
+        Some(hex) => u64::from_str_radix(hex, 16).ok()?,
+        None => token.parse::<u64>().ok()?,
     };
     (parsed <= u32::from(u16::MAX) as u64).then_some(parsed)
 }
 
-/// 把 veneer 的静态目标地址解析成函数符号；未解析的目标写成显式占位符，由调用方 FAIL。
 fn resolve_veneers(map: &mut BTreeMap<String, FnInfo>) {
     let ranges: Vec<(u64, u64, String)> = map
         .values()
         .map(|f| (f.addr, f.size_bytes, f.mangled.clone()))
         .collect();
-
     for info in map.values_mut() {
         let Some(raw) = info.veneer_target else {
             continue;
         };
-        // `bx r12` 的目标带 Thumb 位；查符号时清掉。
         let target = raw & !1;
         let resolved = ranges
             .iter()
@@ -1191,7 +1012,6 @@ fn resolve_veneers(map: &mut BTreeMap<String, FnInfo>) {
                 })
             })
             .map(|(_, _, sym)| sym.clone());
-
         match resolved {
             Some(sym) => {
                 info.callees.insert(sym.clone());
@@ -1205,30 +1025,30 @@ fn resolve_veneers(map: &mut BTreeMap<String, FnInfo>) {
     }
 }
 
-/// 收集未解析的 veneer 目标（`audit` / `stack` 都必须 FAIL，不能把 CCM-SRAM 变成盲区）。
 fn unresolved_veneers(graph: &BTreeMap<String, FnInfo>) -> Vec<String> {
-    let mut hits = Vec::new();
-    for info in graph.values() {
-        for callee in &info.callees {
-            if callee.starts_with(UNRESOLVED_VENEER_PREFIX) {
-                hits.push(format!(
-                    "{} -> {}",
-                    info.demangled,
-                    callee.trim_start_matches(UNRESOLVED_VENEER_PREFIX)
-                ));
-            }
-        }
-    }
-    hits
+    graph
+        .values()
+        .flat_map(|info| {
+            info.callees
+                .iter()
+                .filter(|c| c.starts_with(UNRESOLVED_VENEER_PREFIX))
+                .map(|c| {
+                    format!(
+                        "{} -> {}",
+                        info.demangled,
+                        c.trim_start_matches(UNRESOLVED_VENEER_PREFIX)
+                    )
+                })
+        })
+        .collect()
 }
 
-/// veneer 目标必须落在 Flash bank 1 或 CCM-SRAM 的合法符号区间。
 fn veneer_target_in_legal_region(raw: u64) -> bool {
     let addr = raw & !1;
-    (0x0800_0000..0x0801_0000).contains(&addr) || (0x1000_0000..0x1000_8000).contains(&addr)
+    (FLASH_BANK1_START..FLASH_BANK1_END).contains(&addr)
+        || (CCMRAM_START..CCMRAM_END).contains(&addr)
 }
 
-/// 收集越界的 veneer 目标（例如链接脚本把热路径放到未声明的内存）。
 fn illegal_veneer_targets(graph: &BTreeMap<String, FnInfo>) -> Vec<String> {
     graph
         .values()
@@ -1245,12 +1065,7 @@ fn illegal_veneer_targets(graph: &BTreeMap<String, FnInfo>) -> Vec<String> {
         .collect()
 }
 
-const FLASH_BANK1_START: u64 = 0x0800_0000;
-const FLASH_BANK1_END: u64 = 0x0801_0000;
-const CCMRAM_START: u64 = 0x1000_0000;
-const CCMRAM_END: u64 = 0x1000_8000;
-
-/// 核验 20 kHz 热路径落入 0-WS CCM-SRAM，而复位/异常处理/搬运函数 100% 留守 Flash bank 1。
+/// 20 kHz hot path in 0-WS CCM-SRAM; reset/exception/mover functions stay in Flash bank 1.
 fn check_memory_placement(
     graph: &BTreeMap<String, FnInfo>,
     paths: &BTreeMap<String, Vec<String>>,
@@ -1262,7 +1077,6 @@ fn check_memory_placement(
         "clamp_vq_saturated",
     ];
     const MUST_BE_FLASH: [&str; 4] = ["Reset", "HardFault", "rust_begin_unwind", "init_ccmram"];
-
     let mut hits = Vec::new();
     for needle in MUST_BE_CCM {
         let matched: Vec<&FnInfo> = paths
@@ -1273,7 +1087,6 @@ fn check_memory_placement(
             .collect();
         if matched.is_empty() {
             hits.push(format!("CCM 热路径缺失可达符号 `{needle}`"));
-            continue;
         }
         for info in matched {
             if !(CCMRAM_START..CCMRAM_END).contains(&info.addr) {
@@ -1284,7 +1097,6 @@ fn check_memory_placement(
             }
         }
     }
-
     for needle in MUST_BE_FLASH {
         let matched: Vec<&FnInfo> = graph
             .values()
@@ -1299,7 +1111,6 @@ fn check_memory_placement(
             .collect();
         if matched.is_empty() {
             hits.push(format!("安全/启动符号 `{needle}` 在 ELF 中缺失"));
-            continue;
         }
         for info in matched {
             if !(FLASH_BANK1_START..FLASH_BANK1_END).contains(&info.addr) {
@@ -1310,11 +1121,9 @@ fn check_memory_placement(
             }
         }
     }
-
     hits
 }
 
-/// 核验向量表：系统异常全部指向 Flash bank 1，IRQ25 (`TIM1_UP_TIM16`) 指向 CCM-SRAM 入口。
 fn check_vector_table(vec_bytes: &[u8], expected_isr_addr: u64) -> Vec<String> {
     const SYSTEM_SLOTS: [(usize, &str); 9] = [
         (1, "Reset"),
@@ -1328,7 +1137,6 @@ fn check_vector_table(vec_bytes: &[u8], expected_isr_addr: u64) -> Vec<String> {
         (15, "SysTick"),
     ];
     const TIM1_UP_SLOT: usize = 16 + 25;
-
     let mut hits = Vec::new();
     let needed = (TIM1_UP_SLOT + 1) * 4;
     if vec_bytes.len() < needed {
@@ -1338,7 +1146,6 @@ fn check_vector_table(vec_bytes: &[u8], expected_isr_addr: u64) -> Vec<String> {
         ));
         return hits;
     }
-
     let read_slot = |slot: usize| -> u64 {
         let off = slot * 4;
         u64::from(u32::from_le_bytes([
@@ -1348,71 +1155,58 @@ fn check_vector_table(vec_bytes: &[u8], expected_isr_addr: u64) -> Vec<String> {
             vec_bytes[off + 3],
         ]))
     };
-
     for (slot, name) in SYSTEM_SLOTS {
         let raw = read_slot(slot);
-        let addr = raw & !1;
-        if (raw & 1) == 0 || !(FLASH_BANK1_START..FLASH_BANK1_END).contains(&addr) {
+        if (raw & 1) == 0 || !(FLASH_BANK1_START..FLASH_BANK1_END).contains(&(raw & !1)) {
             hits.push(format!(
                 "向量表槽位 {slot} ({name}) = 0x{raw:08x} 非合法 Flash bank 1 Thumb 入口"
             ));
         }
     }
-
     let isr_raw = read_slot(TIM1_UP_SLOT);
     let expected_raw = expected_isr_addr | 1;
-    let isr_addr = isr_raw & !1;
-    if isr_raw != expected_raw || !(CCMRAM_START..CCMRAM_END).contains(&isr_addr) {
-        hits.push(format!(
-            "向量表 IRQ25 (TIM1_UP_TIM16) = 0x{isr_raw:08x}，期望 CCM-SRAM 入口 0x{expected_raw:08x}"
-        ));
+    if isr_raw != expected_raw || !(CCMRAM_START..CCMRAM_END).contains(&(isr_raw & !1)) {
+        hits.push(format!("向量表 IRQ25 (TIM1_UP_TIM16) = 0x{isr_raw:08x}，期望 CCM-SRAM 入口 0x{expected_raw:08x}"));
     }
-
     hits
 }
 
-/// 核验 `TIM1_UP_TIM16` 在进入 ADC 采样前执行 `sin_cos` 浮点多项式（与 592 cyc 转换窗重叠）。
+/// `update_encoder_view < sin_cos FPU < take_sample` inside the TIM1 ISR.
 fn check_sincos_before_adc(isr_disasm: &str) -> Vec<String> {
-    let mut enc_addr: Option<u64> = None;
-    let mut fpu_addr: Option<u64> = None;
-    let mut adc_addr: Option<u64> = None;
-
+    let (mut enc, mut fpu, mut adc) = (None, None, None);
     for line in isr_disasm.lines() {
         let Some((addr, _, mnemonic, operands)) = parse_insn_line(line) else {
             continue;
         };
-        if enc_addr.is_none() && operands.contains("update_encoder_view") {
-            enc_addr = Some(addr);
+        if enc.is_none() && operands.contains("update_encoder_view") {
+            enc = Some(addr);
         }
-        if adc_addr.is_none()
+        if adc.is_none()
             && (operands.contains("take_sample") || operands.contains("take_sample_bounded"))
         {
-            adc_addr = Some(addr);
+            adc = Some(addr);
         }
-        if enc_addr.is_some()
-            && adc_addr.is_none()
-            && fpu_addr.is_none()
+        if enc.is_some()
+            && adc.is_none()
+            && fpu.is_none()
             && matches!(mnemonic_base(mnemonic), "vmla" | "vfma" | "vfnma" | "vmls")
         {
-            fpu_addr = Some(addr);
+            fpu = Some(addr);
         }
     }
-
-    match (enc_addr, fpu_addr, adc_addr) {
+    match (enc, fpu, adc) {
         (Some(e), Some(f), Some(a)) if e < f && f < a => Vec::new(),
         _ => vec![format!(
-            "TIM1_UP_TIM16 反汇编未满足 `update_encoder_view < sin_cos(FPU) < take_sample` 顺序（enc={enc_addr:?}, fpu={fpu_addr:?}, adc={adc_addr:?}）"
+            "TIM1_UP_TIM16 反汇编未满足 `update_encoder_view < sin_cos(FPU) < take_sample` 顺序（enc={enc:?}, fpu={fpu:?}, adc={adc:?}）"
         )],
     }
 }
 
 fn parse_reloc_call_target(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let (_, after_colon) = trimmed.split_once(':')?;
+    let (_, after_colon) = line.trim().split_once(':')?;
     let mut parts = after_colon.split_whitespace();
-    let reloc_type = parts.next()?;
     if !matches!(
-        reloc_type,
+        parts.next()?,
         "R_ARM_THM_CALL" | "R_ARM_THM_JUMP24" | "R_ARM_CALL" | "R_ARM_JUMP24"
     ) {
         return None;
@@ -1422,8 +1216,7 @@ fn parse_reloc_call_target(line: &str) -> Option<String> {
 }
 
 fn parse_fn_header(line: &str) -> Option<(u64, String)> {
-    let rest = line.strip_suffix(">:")?;
-    let (addr_str, sym) = rest.split_once(" <")?;
+    let (addr_str, sym) = line.strip_suffix(">:")?.split_once(" <")?;
     let addr = u64::from_str_radix(addr_str.trim(), 16).ok()?;
     Some((addr, sym.to_string()))
 }
@@ -1435,8 +1228,7 @@ fn parse_insn_line(line: &str) -> Option<(u64, u64, &str, &str)> {
         return None;
     }
     let addr = u64::from_str_radix(addr_hex, 16).ok()?;
-    let after_colon = after_colon.trim_start();
-    let (bytes_col, asm_part) = after_colon.split_once('\t')?;
+    let (bytes_col, asm_part) = after_colon.trim_start().split_once('\t')?;
     let byte_len: u64 = bytes_col
         .split_whitespace()
         .map(|tok| (tok.len() / 2) as u64)
@@ -1450,9 +1242,8 @@ fn parse_insn_line(line: &str) -> Option<(u64, u64, &str, &str)> {
 }
 
 fn is_branch_or_call(mnemonic: &str) -> bool {
-    let base = mnemonic.split('.').next().unwrap_or(mnemonic);
     matches!(
-        base,
+        mnemonic_base(mnemonic),
         "bl" | "blx"
             | "b"
             | "beq"
@@ -1477,16 +1268,14 @@ fn is_branch_or_call(mnemonic: &str) -> bool {
 }
 
 fn is_indirect_call(mnemonic: &str, operands: &str) -> bool {
-    let base = mnemonic.split('.').next().unwrap_or(mnemonic);
     let op = operands.split('@').next().unwrap_or(operands).trim();
-    match base {
+    match mnemonic_base(mnemonic) {
         "blx" => !op.starts_with("0x") && !op.contains('<'),
         "bx" => op != "lr",
         _ => false,
     }
 }
 
-/// 从操作数中提取 `<symbol>` 目标（去掉 `+0x...` 偏移）。
 fn extract_target_symbol(operands: &str) -> Option<String> {
     let start = operands.find('<')? + 1;
     let end = operands[start..].find('>')? + start;
@@ -1495,23 +1284,20 @@ fn extract_target_symbol(operands: &str) -> Option<String> {
     (!sym.is_empty()).then(|| sym.to_string())
 }
 
-/// BFS 从 `entry` 出发，返回 `reachable_symbol -> 最短调用路径`。
 fn reachable_paths(graph: &BTreeMap<String, FnInfo>, entry: &str) -> BTreeMap<String, Vec<String>> {
     let mut visited: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut queue = VecDeque::new();
     visited.insert(entry.to_string(), vec![entry.to_string()]);
-    queue.push_back(entry.to_string());
-
+    let mut queue = VecDeque::from([entry.to_string()]);
     while let Some(cur) = queue.pop_front() {
         let Some(info) = graph.get(&cur) else {
             continue;
         };
-        let cur_path = visited.get(&cur).cloned().unwrap_or_default();
+        let base = visited.get(&cur).cloned().unwrap_or_default();
         for callee in &info.callees {
             if !visited.contains_key(callee) {
-                let mut next_path = cur_path.clone();
-                next_path.push(callee.clone());
-                visited.insert(callee.clone(), next_path);
+                let mut path = base.clone();
+                path.push(callee.clone());
+                visited.insert(callee.clone(), path);
                 queue.push_back(callee.clone());
             }
         }
@@ -1519,7 +1305,6 @@ fn reachable_paths(graph: &BTreeMap<String, FnInfo>, entry: &str) -> BTreeMap<St
     visited
 }
 
-/// 判定某符号是否命中 20 kHz ISR / 纯算目标码禁区（零豁免，含 `::do_panic::`）。
 fn banned_symbol_reason(mangled: &str, demangled: &str) -> Option<&'static str> {
     if demangled.contains("core::fmt") || mangled.contains("4core3fmt") {
         return Some("core::fmt");
@@ -1545,13 +1330,10 @@ fn banned_symbol_reason(mangled: &str, demangled: &str) -> Option<&'static str> 
     {
         return Some("panic-path");
     }
-    if is_softfloat_aeabi(mangled) || is_softfloat_aeabi(demangled) {
-        return Some("soft-float __aeabi_");
-    }
-    None
+    (is_softfloat_aeabi(mangled) || is_softfloat_aeabi(demangled)).then_some("soft-float __aeabi_")
 }
 
-/// 软浮点 `__aeabi_*` 符号判定（放行内存搬运 `__aeabi_memcpy*` / `__aeabi_memclr*` / `__aeabi_memset*`）。
+/// Soft-float `__aeabi_*` detection (memory-move `__aeabi_mem*` variants are allowed).
 fn is_softfloat_aeabi(sym: &str) -> bool {
     const PREFIXES: [&str; 12] = [
         "__aeabi_f",
@@ -1590,11 +1372,10 @@ type SymbolMaps = (
 );
 
 fn read_symbol_maps(nm: &Path, elf: &Path) -> Result<SymbolMaps, String> {
-    let raw = run_capture(nm, &["-n", elf_str(elf)?])?;
-    let dem = run_capture(nm, &["-n", "--demangle", elf_str(elf)?])?;
-    let mut mangled_by_addr = BTreeMap::new();
-    let mut demangled_by_addr = BTreeMap::new();
-    let mut function_names = BTreeSet::new();
+    let raw = capture(nm, &["-n", elf_str(elf)?])?;
+    let dem = capture(nm, &["-n", "--demangle", elf_str(elf)?])?;
+    let (mut mangled_by_addr, mut demangled_by_addr, mut function_names) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
     for (r, d) in raw.lines().zip(dem.lines()) {
         let Some((addr, kind, name)) = parse_nm_line(r) else {
             continue;
@@ -1622,25 +1403,26 @@ fn parse_nm_line(line: &str) -> Option<(u64, &str, &str)> {
     (!name.is_empty()).then_some((addr, kind, name))
 }
 
-/// 用同一组 flag 跑两次 `llvm-nm`（原始 + `--demangle`），按行配对符号名。
+/// Run `llvm-nm` twice (raw + `--demangle`) and pair symbol names by line.
 fn nm_symbol_pairs(nm: &Path, flags: &[&str], obj: &Path) -> Result<Vec<(String, String)>, String> {
     let file = elf_str(obj)?;
-    let mut raw_args = flags.to_vec();
+    let (mut raw_args, mut dem_args) = (flags.to_vec(), flags.to_vec());
     raw_args.push(file);
-    let mut dem_args = flags.to_vec();
     dem_args.extend(["--demangle", file]);
-    let raw = run_capture(nm, &raw_args)?;
-    let dem = run_capture(nm, &dem_args)?;
-    let mut pairs = Vec::new();
-    for (r, d) in raw.lines().zip(dem.lines()) {
-        if let (Some(rsym), Some(dsym)) = (nm_symbol_name(r), nm_symbol_name(d)) {
-            pairs.push((rsym.to_string(), dsym.to_string()));
-        }
-    }
-    Ok(pairs)
+    let raw = capture(nm, &raw_args)?;
+    let dem = capture(nm, &dem_args)?;
+    Ok(raw
+        .lines()
+        .zip(dem.lines())
+        .filter_map(|(r, d)| {
+            Some((
+                nm_symbol_name(r)?.to_string(),
+                nm_symbol_name(d)?.to_string(),
+            ))
+        })
+        .collect())
 }
 
-/// 针对 `.o` 文件建立 `mangled -> demangled` 映射（行号配对，避免多 section 同为地址 0 冲突）。
 fn read_demangled_by_mangled(nm: &Path, obj: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(nm_symbol_pairs(nm, &["--no-sort"], obj)?
         .into_iter()
@@ -1660,8 +1442,8 @@ fn nm_symbol_name(line: &str) -> Option<&str> {
         return Some(rest.trim());
     }
     let mut parts = trimmed.splitn(3, ' ');
-    let _addr = parts.next()?;
-    let _kind = parts.next()?;
+    parts.next()?;
+    parts.next()?;
     Some(parts.next()?.trim())
 }
 
@@ -1685,15 +1467,14 @@ fn stack_elf_path() -> Result<PathBuf, String> {
 fn read_toolchain_channel() -> Result<String, String> {
     let text = std::fs::read_to_string("rust-toolchain.toml")
         .map_err(|e| format!("无法读取 rust-toolchain.toml: {e}"))?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("channel") {
-            if let Some((_, val)) = rest.split_once('=') {
-                return Ok(val.trim().trim_matches('"').to_string());
-            }
-        }
-    }
-    Err("rust-toolchain.toml 缺少 channel 字段".to_string())
+    text.lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("channel")?
+                .split_once('=')
+                .map(|(_, v)| v.trim().trim_matches('"').to_string())
+        })
+        .ok_or_else(|| "rust-toolchain.toml 缺少 channel 字段".to_string())
 }
 
 fn elf_str(path: &Path) -> Result<&str, String> {
@@ -1701,61 +1482,29 @@ fn elf_str(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()))
 }
 
-fn run_capture(program: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| format!("无法运行 {}: {e}", program.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{} failed ({}): {}",
-            program.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 fn load_baseline(path: &Path) -> Option<AuditBaseline> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut sha = None;
-    let mut bytes = None;
-    let mut insns = None;
-    let mut reach = None;
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        match k.trim() {
-            "elf_sha256" => sha = Some(v.trim().to_string()),
-            "isr_bytes" => bytes = v.trim().parse().ok(),
-            "isr_insns" => insns = v.trim().parse().ok(),
-            "reachable_fns" => reach = v.trim().parse().ok(),
-            _ => {}
-        }
-    }
+    let get = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")).map(str::trim))
+    };
     Some(AuditBaseline {
-        elf_sha256: sha?,
-        isr_bytes: bytes?,
-        isr_insns: insns?,
-        reachable_fns: reach?,
+        elf_sha256: get("elf_sha256")?.to_string(),
+        isr_bytes: get("isr_bytes")?.parse().ok()?,
+        isr_insns: get("isr_insns")?.parse().ok()?,
+        reachable_fns: get("reachable_fns")?.parse().ok()?,
     })
 }
 
 fn save_baseline_file(path: &Path, base: &AuditBaseline) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
-    }
     let body = format!(
         "elf_sha256={}\nisr_bytes={}\nisr_insns={}\nreachable_fns={}\n",
         base.elf_sha256, base.isr_bytes, base.isr_insns, base.reachable_fns
     );
-    std::fs::write(path, body).map_err(|e| format!("无法写入 {}: {e}", path.display()))
+    crate::support::write_atomic(path, &body)
 }
 
-/// 纯标准库 FIPS 180-4 SHA-256（零外部依赖，保持 xtask Cargo.lock 最小化）。
+/// Pure-std FIPS 180-4 SHA-256.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -1773,16 +1522,14 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
     padded.push(0x80);
-    while (padded.len() % 64) != 56 {
+    while padded.len() % 64 != 56 {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-
     for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
@@ -1801,20 +1548,16 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
             let t1 = hh
                 .wrapping_add(s1)
-                .wrapping_add(ch)
+                .wrapping_add((e & f) ^ ((!e) & g))
                 .wrapping_add(K[i])
                 .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
+            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
             hh = g;
             g = f;
             f = e;
@@ -1824,22 +1567,11 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = t1.wrapping_add(t2);
         }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(v);
+        }
     }
-
-    let mut hex = String::with_capacity(64);
-    for word in h {
-        hex.push_str(&format!("{word:08x}"));
-    }
-    hex
+    h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
 #[cfg(test)]
@@ -1873,21 +1605,20 @@ mod tests {
 
 08002abc <helper_ok>:
  8002abc: f003 f800    \tbl\t0x8006000 <_ZN4core3fmt5writeE>
- 8002ac0: 4770         \tbx\tlr
+ 80002ac0: 4770         \tbx\tlr
 
 08006000 <_ZN4core3fmt5writeE>:
  8006000: 4770         \tbx\tlr
 ";
-        let mut demangled = BTreeMap::new();
-        demangled.insert(0x08000230, "TIM1_UP_TIM16".to_string());
-        demangled.insert(0x08002abc, "helper_ok".to_string());
-        demangled.insert(0x08006000, "core::fmt::write".to_string());
-
+        let demangled = BTreeMap::from([
+            (0x08000230, "TIM1_UP_TIM16".to_string()),
+            (0x08002abc, "helper_ok".to_string()),
+            (0x08006000, "core::fmt::write".to_string()),
+        ]);
         let graph = parse_objdump_functions(disasm, &BTreeMap::new(), &demangled, &BTreeSet::new());
         assert_eq!(graph["TIM1_UP_TIM16"].insns, 4);
         assert_eq!(graph["TIM1_UP_TIM16"].size_bytes, 10);
         assert_eq!(graph["TIM1_UP_TIM16"].indirect_calls, 0);
-
         let paths = reachable_paths(&graph, "TIM1_UP_TIM16");
         assert_eq!(
             paths["_ZN4core3fmt5writeE"],
@@ -1924,28 +1655,18 @@ mod tests {
 \t\t\t00000004:  R_ARM_THM_CALL\t_ZN4core3f328do_panic7runtimeE
        8: bd80         \tpop\t{r7, pc}
 ";
-        let mut dem = BTreeMap::new();
-        dem.insert(
-            "_ZN13foc_fast_core5motor9chain_pid2Pi6update17h7e06a17950c5903aE".to_string(),
+        let key = "_ZN13foc_fast_core5motor9chain_pid2Pi6update17h7e06a17950c5903aE";
+        let dem = BTreeMap::from([(
+            key.to_string(),
             "foc_fast_core::motor::chain_pid::Pi::update::h7e06a17950c5903a".to_string(),
-        );
+        )]);
         let graph = parse_objdump_object(obj_disasm, &dem);
-        let info = &graph["_ZN13foc_fast_core5motor9chain_pid2Pi6update17h7e06a17950c5903aE"];
+        let info = &graph[key];
         assert_eq!(info.indirect_calls, 1);
         assert!(info.callees.contains("_ZN4core3f328do_panic7runtimeE"));
 
         let quotas = Quotas::parse(
-            r#"{
-              "isr_stack_limit_bytes": 256,
-              "symbols": [
-                {
-                  "prefix": "foc_fast_core::motor::chain_pid::Pi::update",
-                  "max_bytes": 4,
-                  "max_insns": 2,
-                  "max_stack_bytes": 4
-                }
-              ]
-            }"#,
+            r#"{"isr_stack_limit_bytes": 256, "symbols": [{"prefix": "foc_fast_core::motor::chain_pid::Pi::update", "max_bytes": 4, "max_insns": 2, "max_stack_bytes": 4}]}"#,
         )
         .expect("quotas");
         assert_eq!(check_symbol_audit_quota(info, &quotas).len(), 2);
@@ -1977,16 +1698,15 @@ mod tests {
         assert_eq!(thunk.indirect_calls, 0);
         assert!(thunk.callees.contains("ccm_hot"));
         assert!(!thunk.callees.contains("bogus_padding"));
-
         let paths = reachable_paths(&graph, "TIM1_UP_TIM16");
         assert_eq!(
             paths["ccm_hot"],
             vec!["TIM1_UP_TIM16", "__Thumbv7ABSLongThunk_ccm", "ccm_hot"]
         );
-
-        let mut frames = BTreeMap::new();
-        frames.insert("TIM1_UP_TIM16".to_string(), 100);
-        frames.insert("ccm_hot".to_string(), 80);
+        let frames = BTreeMap::from([
+            ("TIM1_UP_TIM16".to_string(), 100),
+            ("ccm_hot".to_string(), 80),
+        ]);
         let worst = worst_case_stack(&graph, &frames, "TIM1_UP_TIM16").expect("acyclic");
         assert_eq!(worst.total_bytes, 180);
         assert!(worst.path.iter().any(|s| s == "ccm_hot"));
@@ -2094,7 +1814,6 @@ StackSizes [
         assert!(check_memory_placement(&graph, &paths).is_empty());
         assert!(check_sincos_before_adc(&graph["TIM1_UP_TIM16"].disasm).is_empty());
 
-        // Regression 1: HardFault accidentally moved to CCM-SRAM and run_fast_step dropped to Flash.
         let bad_disasm = good_disasm
             .replace("08008ff2 <HardFault>:", "10000600 <HardFault>:")
             .replace(" 8008ff2:", "10000600:")
@@ -2107,29 +1826,25 @@ StackSizes [
             &BTreeMap::new(),
             &BTreeSet::new(),
         );
-        let bad_paths = reachable_paths(&bad_graph, "TIM1_UP_TIM16");
-        let hits = check_memory_placement(&bad_graph, &bad_paths);
+        let hits =
+            check_memory_placement(&bad_graph, &reachable_paths(&bad_graph, "TIM1_UP_TIM16"));
         assert!(hits.iter().any(|h| h.contains("HardFault")));
         assert!(hits.iter().any(|h| h.contains("run_fast_step")));
 
-        // Regression 2: sin_cos FPU instruction missing before take_sample_bounded.
         let no_sincos = "\
 10000100: f000 f800    \tbl\t0x10000300 <update_encoder_view>
 10000104: f000 f800    \tbl\t0x10000200 <take_sample_bounded>
 ";
         assert!(!check_sincos_before_adc(no_sincos).is_empty());
 
-        // Regression 3: Vector table check catches HardFault in CCM or TIM1_UP in Flash.
         let mut vt = vec![0u8; 42 * 4];
         for slot in [1, 2, 3, 4, 5, 6, 11, 14, 15] {
             vt[slot * 4..slot * 4 + 4].copy_from_slice(&0x0800_01d9u32.to_le_bytes());
         }
         vt[41 * 4..41 * 4 + 4].copy_from_slice(&0x1000_0101u32.to_le_bytes());
         assert!(check_vector_table(&vt, 0x1000_0100).is_empty());
-
         vt[3 * 4..3 * 4 + 4].copy_from_slice(&0x1000_0601u32.to_le_bytes());
         vt[41 * 4..41 * 4 + 4].copy_from_slice(&0x0800_1001u32.to_le_bytes());
-        let vt_hits = check_vector_table(&vt, 0x1000_0100);
-        assert_eq!(vt_hits.len(), 2);
+        assert_eq!(check_vector_table(&vt, 0x1000_0100).len(), 2);
     }
 }

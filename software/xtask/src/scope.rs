@@ -1,15 +1,9 @@
-//! Tier-1 / Tier-2 / Role path-scope diff gate (`cargo xtask scope-check`).
+//! Tier-1/Tier-2/role path-scope diff gate (`cargo xtask scope-check`).
 //!
-//! Mechanically enforces:
-//! - Tier-1 Physical Survival Lock (`software/bsp/**`, `memory.x`, `policy.json`, etc.)
-//!   frozen across `prod`, `explore`, and `adjudicator` modes (exit 42).
-//! - Tier-2 Architecture & Oracle Lock (`contracts`, `xtask`, `.agents`, `AGENTS.md`,
-//!   `quotas.json`, `**/tests.rs`) locked in `prod` mode, plus `--allow` allowlist and
-//!   zero new `#[allow(...)]` / `unsafe` in added diff lines (exit 42).
-//! - Exploration isolation (`explore` stamps `.scratch/EXPLORATION_ONLY`; `merge` rejects it).
-//! - Adjudicator read-only on business code (`adjudicator` cannot edit business `.rs` files).
-//! - Read-only impact probe (`probe` passes only on an empty changed set).
-//! - Agent read-only bench receipt (`governance/bench-receipt.json` survives every agent mode).
+//! Enforces the frozen surfaces mechanically: Tier-1 Physical Survival Lock, Tier-2
+//! contract/oracle lock, Iron Plate anchors, agent read-only bench receipts, exploration
+//! isolation, read-only probe, Adjudicator read-only business code, and the added-line
+//! `#[allow]`/`unsafe` guard (exit 42).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -17,31 +11,22 @@ use std::process::Command;
 
 use crate::fs::code_only;
 use crate::policy::{
-    is_known_sandbox_role, matches_any, resolve_allow_paths, resolve_role, Policy, SandboxRole,
+    is_known_sandbox_role, matches_any, matches_path, resolve_allow_paths, resolve_role, Policy,
+    SandboxRole,
 };
+use crate::support::git;
 use crate::{TaskError, EXIT_CIRCUIT_SCOPE};
 
-/// Marker written by `explore` mode so exploratory worktrees can never be merged cleanly.
 pub const EXPLORATION_MARKER: &str = ".scratch/EXPLORATION_ONLY";
 
-/// Receipts only a non-sandbox human may rewrite; agents can read but never tamper.
 pub const AGENT_READONLY_RECEIPT_PATHS: [&str; 1] = ["governance/bench-receipt.json"];
 
-/// Iron Plate read-only anchors: physics ground truth that execution agents may never rewrite.
-///
-/// Built into `xtask` so the lock survives a lost/edited `governance/policy.json`; the
-/// Tier-1 mirror is a separate human-approved change.
+/// Physics ground truth built into `xtask` so the lock survives an edited policy file.
 pub const IRON_PLATE_PATHS: [&str; 3] = [
     "anchors/hardware_golden/",
     "governance/provenance.json",
     "software/sim-replay/tests/physics_anchors.rs",
 ];
-
-fn is_iron_plate(path: &str) -> bool {
-    IRON_PLATE_PATHS
-        .iter()
-        .any(|entry| crate::policy::matches_path(path, entry))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -75,10 +60,64 @@ pub struct ScopeOpts {
     pub allow_constitutional: bool,
 }
 
-/// CLI entry: `cargo xtask scope-check --mode <prod|explore|probe|adjudicator|merge> ...`.
+fn usage() -> String {
+    "usage: cargo xtask scope-check --mode <prod|explore|probe|adjudicator|merge> [--base <ref>] [--allow <path-prefix>]... [--committed-only] [--allow-constitutional]".to_string()
+}
+
+fn break_scope(tag: &str, title: &str, hits: &[String]) -> TaskError {
+    println!("FAIL  scope-check ({title})");
+    for hit in hits {
+        println!("          {hit}");
+    }
+    TaskError::with_code(
+        EXIT_CIRCUIT_SCOPE,
+        format!("{tag} ({} violation(s))", hits.len()),
+    )
+}
+
 pub fn run(args: &[String]) -> Result<(), TaskError> {
-    let opts = parse_args(args).map_err(TaskError::generic)?;
-    check(&opts)
+    check(&parse_args(args).map_err(TaskError::generic)?)
+}
+
+fn parse_args(args: &[String]) -> Result<ScopeOpts, String> {
+    let mut opts = ScopeOpts {
+        mode: Mode::Prod,
+        base: None,
+        allow: Vec::new(),
+        committed_only: false,
+        allow_constitutional: false,
+    };
+    let mut mode = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let value = || args.get(i + 1).map(String::as_str).ok_or_else(usage);
+        match arg {
+            "--mode" => {
+                mode = Some(Mode::parse(value()?)?);
+                i += 2;
+            }
+            "--base" => {
+                opts.base = Some(value()?.to_string());
+                i += 2;
+            }
+            "--allow" => {
+                opts.allow.push(value()?.replace('\\', "/"));
+                i += 2;
+            }
+            "--committed-only" => {
+                opts.committed_only = true;
+                i += 1;
+            }
+            "--allow-constitutional" => {
+                opts.allow_constitutional = true;
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument `{other}`\n{}", usage())),
+        }
+    }
+    opts.mode = mode.ok_or_else(usage)?;
+    Ok(opts)
 }
 
 pub fn check(opts: &ScopeOpts) -> Result<(), TaskError> {
@@ -96,17 +135,13 @@ pub fn check(opts: &ScopeOpts) -> Result<(), TaskError> {
     if opts.mode == Mode::Merge && Path::new(EXPLORATION_MARKER).exists() {
         return Err(TaskError::with_code(
             EXIT_CIRCUIT_SCOPE,
-            format!(
-                "CIRCUIT_BREAK: EXPLORATION_NOT_MERGEABLE ({EXPLORATION_MARKER} exists; \
-                 discard exploratory code and re-implement cleanly in a prod sandbox)"
-            ),
+            format!("CIRCUIT_BREAK: EXPLORATION_NOT_MERGEABLE ({EXPLORATION_MARKER} exists; discard exploratory code and re-implement cleanly in a prod sandbox)"),
         ));
     }
 
     let base_ref = resolve_base(opts.base.as_deref()).map_err(TaskError::generic)?;
     let changed = collect_changed_paths(base_ref.as_deref(), opts.committed_only)
         .map_err(TaskError::generic)?;
-
     let violations = evaluate_scope(
         &policy,
         opts.mode,
@@ -117,34 +152,21 @@ pub fn check(opts: &ScopeOpts) -> Result<(), TaskError> {
     )?;
 
     if !violations.is_empty() {
-        println!("FAIL  scope-check ({:?})", opts.mode);
-        for v in &violations {
-            println!("          {v}");
-        }
         let tag = match opts.mode {
             Mode::Adjudicator => "CIRCUIT_BREAK: ADJUDICATOR_NO_BIZ_PATCH",
             _ => "CIRCUIT_BREAK: OUT_OF_SCOPE",
         };
-        return Err(TaskError::with_code(
-            EXIT_CIRCUIT_SCOPE,
-            format!("{tag} ({} violation(s))", violations.len()),
-        ));
+        return Err(break_scope(tag, &format!("{:?}", opts.mode), &violations));
     }
 
     if opts.mode == Mode::Prod {
-        let added_hits = scan_added_diff_lines(base_ref.as_deref(), &changed, opts.committed_only)
+        let added = scan_added_diff_lines(base_ref.as_deref(), &changed, opts.committed_only)
             .map_err(TaskError::generic)?;
-        if !added_hits.is_empty() {
-            println!("FAIL  scope-check (prod added-line guard)");
-            for h in &added_hits {
-                println!("          {h}");
-            }
-            return Err(TaskError::with_code(
-                EXIT_CIRCUIT_SCOPE,
-                format!(
-                    "CIRCUIT_BREAK: OUT_OF_SCOPE (forbidden #[allow]/unsafe in {} added line(s))",
-                    added_hits.len()
-                ),
+        if !added.is_empty() {
+            return Err(break_scope(
+                "CIRCUIT_BREAK: OUT_OF_SCOPE",
+                "prod added-line guard",
+                &added,
             ));
         }
     }
@@ -167,7 +189,7 @@ pub fn check(opts: &ScopeOpts) -> Result<(), TaskError> {
     Ok(())
 }
 
-/// Pure policy evaluator (unit-tested directly without shelling out to git).
+/// Pure policy evaluator (unit-tested without shelling out to git).
 pub fn evaluate_scope(
     policy: &Policy,
     mode: Mode,
@@ -179,119 +201,87 @@ pub fn evaluate_scope(
     if role.starts_with("sandbox") && !is_known_sandbox_role(role) {
         return Err(TaskError::with_code(
             EXIT_CIRCUIT_SCOPE,
-            format!(
-                "CIRCUIT_BREAK: UNKNOWN_SANDBOX_ROLE (`{role}` fails closed; \
-                 expected sandbox-prod|sandbox-explore|sandbox-probe)"
-            ),
+            format!("CIRCUIT_BREAK: UNKNOWN_SANDBOX_ROLE (`{role}` fails closed; expected sandbox-prod|sandbox-explore|sandbox-probe)"),
         ));
     }
 
-    // Read-only impact probe: any repository mutation (tracked or untracked) is a hard stop.
     if mode == Mode::Probe && !changed.is_empty() {
-        println!("FAIL  scope-check (read-only impact probe)");
-        for path in changed {
-            println!("          mutated path: {path}");
-        }
-        return Err(TaskError::with_code(
-            EXIT_CIRCUIT_SCOPE,
-            format!(
-                "CIRCUIT_BREAK: PROBE_READ_ONLY_VIOLATION ({} path(s) mutated)",
-                changed.len()
-            ),
+        let hits: Vec<String> = changed
+            .iter()
+            .map(|p| format!("mutated path: {p}"))
+            .collect();
+        return Err(break_scope(
+            "CIRCUIT_BREAK: PROBE_READ_ONLY_VIOLATION",
+            "read-only impact probe",
+            &hits,
         ));
     }
 
     let is_agent_role = role.starts_with("sandbox") || role == "adjudicator";
     let constitutional_ok = mode == Mode::Merge && allow_constitutional && !is_agent_role;
 
-    let mut receipt_hits = Vec::new();
-    for path in changed {
-        if AGENT_READONLY_RECEIPT_PATHS
-            .iter()
-            .any(|entry| crate::policy::matches_path(path, entry))
-            && !constitutional_ok
-        {
-            receipt_hits.push(format!(
-                "AGENT_READONLY_RECEIPT: {path} is agent read-only (human constitutional merge only)"
-            ));
-        }
-    }
+    let receipt_hits: Vec<String> = changed
+        .iter()
+        .filter(|p| {
+            AGENT_READONLY_RECEIPT_PATHS
+                .iter()
+                .any(|e| matches_path(p, e))
+                && !constitutional_ok
+        })
+        .map(|p| {
+            format!(
+                "AGENT_READONLY_RECEIPT: {p} is agent read-only (human constitutional merge only)"
+            )
+        })
+        .collect();
     if !receipt_hits.is_empty() {
-        println!("FAIL  scope-check (agent read-only bench receipt)");
-        for h in &receipt_hits {
-            println!("          {h}");
-        }
-        return Err(TaskError::with_code(
-            EXIT_CIRCUIT_SCOPE,
-            format!(
-                "CIRCUIT_BREAK: AGENT_READONLY_RECEIPT ({} file(s))",
-                receipt_hits.len()
-            ),
+        return Err(break_scope(
+            "CIRCUIT_BREAK: AGENT_READONLY_RECEIPT",
+            "agent read-only bench receipt",
+            &receipt_hits,
         ));
     }
 
-    // Iron Plate lock applies in every mode: `prod`/`explore` unconditionally, and
-    // adjudicator too, so only a human constitutional `merge` can rewrite ground truth.
-    // Checked before generic Tier-1 so callers always see the specific IRON_PLATE_LOCK reason.
-    let mut iron_hits = Vec::new();
-    for path in changed {
-        if is_iron_plate(path) && !constitutional_ok {
-            iron_hits.push(format!(
-                "IRON_PLATE_LOCK: {path} is a read-only physics/hardware anchor"
-            ));
-        }
-    }
+    let iron_hits: Vec<String> = changed
+        .iter()
+        .filter(|p| IRON_PLATE_PATHS.iter().any(|e| matches_path(p, e)) && !constitutional_ok)
+        .map(|p| format!("IRON_PLATE_LOCK: {p} is a read-only physics/hardware anchor"))
+        .collect();
     if !iron_hits.is_empty() {
-        println!("FAIL  scope-check (Iron Plate read-only lock)");
-        for h in &iron_hits {
-            println!("          {h}");
-        }
-        return Err(TaskError::with_code(
-            EXIT_CIRCUIT_SCOPE,
-            format!(
-                "CIRCUIT_BREAK: IRON_PLATE_LOCK ({} file(s))",
-                iron_hits.len()
-            ),
+        return Err(break_scope(
+            "CIRCUIT_BREAK: IRON_PLATE_LOCK",
+            "Iron Plate read-only lock",
+            &iron_hits,
         ));
     }
 
-    let mut tier1_hits = Vec::new();
-    for path in changed {
-        if policy.is_tier1(path) && !constitutional_ok {
-            tier1_hits.push(format!("Tier-1 frozen path modified: {path}"));
-        }
-    }
+    let tier1_hits: Vec<String> = changed
+        .iter()
+        .filter(|p| policy.is_tier1(p) && !constitutional_ok)
+        .map(|p| format!("Tier-1 frozen path modified: {p}"))
+        .collect();
     if !tier1_hits.is_empty() {
-        println!("FAIL  scope-check (Tier-1 Physical Survival Lock)");
-        for h in &tier1_hits {
-            println!("          {h}");
-        }
-        return Err(TaskError::with_code(
-            EXIT_CIRCUIT_SCOPE,
-            format!("CIRCUIT_BREAK: TIER1_FROZEN ({} file(s))", tier1_hits.len()),
+        return Err(break_scope(
+            "CIRCUIT_BREAK: TIER1_FROZEN",
+            "Tier-1 Physical Survival Lock",
+            &tier1_hits,
         ));
     }
 
     let mut violations = Vec::new();
-
     match mode {
         Mode::Prod => {
             if allow.is_empty() {
                 return Err(TaskError::generic(
-                    "scope-check --mode prod requires at least one --allow <path-prefix> (or MIT_MOTOR_ALLOW_PATHS)"
-                        .to_string(),
+                    "scope-check --mode prod requires at least one --allow <path-prefix> (or MIT_MOTOR_ALLOW_PATHS)".to_string(),
                 ));
             }
             for path in changed {
                 if policy.is_tier2(path) {
                     violations.push(format!("Tier-2 locked path forbidden in prod: {path}"));
-                    continue;
-                }
-                if policy.is_oracle(path) {
+                } else if policy.is_oracle(path) {
                     violations.push(format!("Oracle test file locked in prod: {path}"));
-                    continue;
-                }
-                if !matches_any(path, allow) {
+                } else if !matches_any(path, allow) {
                     violations.push(format!(
                         "path outside assigned sandbox allowlist ({}): {path}",
                         allow.join(", ")
@@ -299,105 +289,37 @@ pub fn evaluate_scope(
                 }
             }
         }
-        Mode::Explore => {
-            // Tier-1 already checked above; Tier-2 is open in explore mode.
-        }
-        Mode::Probe => {
-            // Read-only: an empty changed set was already verified above.
-        }
+        Mode::Explore | Mode::Probe | Mode::Merge => {}
         Mode::Adjudicator => {
             for path in changed {
                 if policy.is_business_code(path) {
-                    violations.push(format!(
-                        "Adjudicator is read-only on business code (re-dispatch sandbox instead): {path}"
-                    ));
+                    violations.push(format!("Adjudicator is read-only on business code (re-dispatch sandbox instead): {path}"));
                 } else if !policy.is_adjudicator_writable(path) {
                     violations.push(format!("path outside adjudicator_writable_paths: {path}"));
                 }
             }
         }
-        Mode::Merge => {
-            // Tier-1 and EXPLORATION_ONLY marker already verified above.
-        }
     }
-
     Ok(violations)
 }
 
-fn parse_args(args: &[String]) -> Result<ScopeOpts, String> {
-    let mut mode: Option<Mode> = None;
-    let mut base: Option<String> = None;
-    let mut allow: Vec<String> = Vec::new();
-    let mut committed_only = false;
-    let mut allow_constitutional = false;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mode" => {
-                let val = args.get(i + 1).ok_or_else(usage)?;
-                mode = Some(Mode::parse(val)?);
-                i += 2;
-            }
-            "--base" => {
-                let val = args.get(i + 1).ok_or_else(usage)?;
-                base = Some(val.clone());
-                i += 2;
-            }
-            "--allow" => {
-                let val = args.get(i + 1).ok_or_else(usage)?;
-                allow.push(val.replace('\\', "/"));
-                i += 2;
-            }
-            "--committed-only" => {
-                committed_only = true;
-                i += 1;
-            }
-            "--allow-constitutional" => {
-                allow_constitutional = true;
-                i += 1;
-            }
-            other => return Err(format!("unexpected argument `{other}`\n{}", usage())),
-        }
-    }
-
-    let mode = mode.ok_or_else(usage)?;
-    Ok(ScopeOpts {
-        mode,
-        base,
-        allow,
-        committed_only,
-        allow_constitutional,
-    })
-}
-
-fn usage() -> String {
-    "usage: cargo xtask scope-check --mode <prod|explore|probe|adjudicator|merge> [--base <ref>] [--allow <path-prefix>]... [--committed-only] [--allow-constitutional]"
-        .to_string()
-}
-
 fn resolve_base(explicit: Option<&str>) -> Result<Option<String>, String> {
+    let usable = |b: &str| !b.is_empty() && !b.bytes().all(|c| c == b'0');
     if let Some(b) = explicit {
-        if b.bytes().all(|c| c == b'0') {
-            return Ok(None);
-        }
-        return Ok(Some(b.to_string()));
+        return Ok(usable(b).then(|| b.to_string()));
     }
     if let Ok(env_base) = std::env::var("TIER_BASE") {
-        if !env_base.is_empty() && !env_base.bytes().all(|c| c == b'0') {
+        if usable(&env_base) {
             return Ok(Some(env_base));
         }
     }
-    let ok = Command::new("git")
-        .args(["rev-parse", "--verify", "origin/main"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if ok {
-        Ok(Some("origin/main".to_string()))
+    let base = if crate::support::git_ok(Path::new("."), &["rev-parse", "--verify", "origin/main"])
+    {
+        "origin/main"
     } else {
-        Ok(Some("HEAD".to_string()))
-    }
+        "HEAD"
+    };
+    Ok(Some(base.to_string()))
 }
 
 pub(crate) fn collect_changed_paths(
@@ -405,27 +327,15 @@ pub(crate) fn collect_changed_paths(
     committed_only: bool,
 ) -> Result<Vec<String>, String> {
     let mut set = BTreeSet::new();
-
     if let Some(b) = base {
         let range = format!("{b}...HEAD");
-        let out = Command::new("git")
-            .args(["diff", "--name-only", &range])
-            .output()
-            .map_err(|e| format!("cannot run git diff: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git diff {range} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for line in git(Path::new("."), &["diff", "--name-only", &range])?.lines() {
             let p = line.trim().replace('\\', "/");
-            if !p.is_empty() && !is_ignored_scratch_or_target(&p) {
+            if !p.is_empty() && !is_ignored(&p) {
                 set.insert(p);
             }
         }
     }
-
     if !committed_only {
         let out = Command::new("git")
             .args(["status", "--porcelain", "-uall"])
@@ -442,23 +352,21 @@ pub(crate) fn collect_changed_paths(
                 continue;
             }
             let raw = line[3..].trim();
-            // Handle rename syntax `old -> new`.
             let p = raw
                 .rsplit_once(" -> ")
                 .map(|(_, new)| new)
                 .unwrap_or(raw)
                 .trim_matches('"')
                 .replace('\\', "/");
-            if !p.is_empty() && !is_ignored_scratch_or_target(&p) {
+            if !p.is_empty() && !is_ignored(&p) {
                 set.insert(p);
             }
         }
     }
-
     Ok(set.into_iter().collect())
 }
 
-fn is_ignored_scratch_or_target(path: &str) -> bool {
+fn is_ignored(path: &str) -> bool {
     if path.starts_with(".scratch/") && path != ".scratch/handoff.md" {
         return true;
     }
@@ -468,7 +376,7 @@ fn is_ignored_scratch_or_target(path: &str) -> bool {
         || path.starts_with(".embeddedskills/")
 }
 
-/// Scan added Rust diff lines (and new untracked `.rs` files) for forbidden `#[allow` / `unsafe`.
+/// Scan added Rust diff lines (and new untracked `.rs` files) for `#[allow` / `unsafe`.
 fn scan_added_diff_lines(
     base: Option<&str>,
     changed: &[String],
@@ -478,67 +386,54 @@ fn scan_added_diff_lines(
     if rs_files.is_empty() {
         return Ok(Vec::new());
     }
-
-    let mut hits = Vec::new();
     let rev = base.unwrap_or("HEAD");
     let mut cmd = Command::new("git");
     cmd.args(["diff", "-U0"]);
-    if committed_only {
-        cmd.arg(format!("{rev}...HEAD"));
-    } else {
-        cmd.arg(rev);
+    match committed_only {
+        true => cmd.arg(format!("{rev}...HEAD")),
+        false => cmd.arg(rev),
+    };
+    cmd.arg("--").args(&rs_files);
+    let mut hits = Vec::new();
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            hits.extend(scan_diff_text_for_forbidden(&String::from_utf8_lossy(
+                &out.stdout,
+            )));
+        }
     }
-    cmd.arg("--");
-    for f in &rs_files {
-        cmd.arg(f);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("cannot run git diff for added-line scan: {e}"))?;
-    if out.status.success() {
-        let diff_text = String::from_utf8_lossy(&out.stdout);
-        hits.extend(scan_diff_text_for_forbidden(&diff_text));
-    }
-
-    // Also scan untracked `.rs` files (not shown in `git diff <rev>`).
     if !committed_only {
         let untracked = Command::new("git")
             .args(["ls-files", "--others", "--exclude-standard"])
-            .output()
-            .map_err(|e| format!("cannot run git ls-files: {e}"))?;
-        if untracked.status.success() {
-            for line in String::from_utf8_lossy(&untracked.stdout).lines() {
-                let p = line.trim().replace('\\', "/");
-                if !p.ends_with(".rs") || is_ignored_scratch_or_target(&p) {
-                    continue;
-                }
-                if let Ok(src) = std::fs::read_to_string(&p) {
-                    for (idx, l) in src.lines().enumerate() {
-                        if let Some(reason) = forbidden_added_code_line(l) {
-                            hits.push(format!("{p}:{}: {reason}: {}", idx + 1, l.trim()));
+            .output();
+        if let Ok(out) = untracked {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let p = line.trim().replace('\\', "/");
+                    if !p.ends_with(".rs") || is_ignored(&p) {
+                        continue;
+                    }
+                    if let Ok(src) = std::fs::read_to_string(&p) {
+                        for (idx, l) in src.lines().enumerate() {
+                            if let Some(reason) = forbidden_added_code_line(l) {
+                                hits.push(format!("{p}:{}: {reason}: {}", idx + 1, l.trim()));
+                            }
                         }
                     }
                 }
             }
         }
     }
-
     Ok(hits)
 }
 
 fn scan_diff_text_for_forbidden(diff: &str) -> Vec<String> {
     let mut hits = Vec::new();
     let mut cur_file = String::new();
-    for raw in diff.lines() {
-        let line = raw.trim_end_matches('\r');
+    for line in diff.lines().map(|l| l.trim_end_matches('\r')) {
         if let Some(rest) = line.strip_prefix("+++ b/") {
             cur_file = rest.to_string();
-            continue;
-        }
-        if let Some(added) = line.strip_prefix('+') {
-            if line.starts_with("+++") {
-                continue;
-            }
+        } else if let Some(added) = line.strip_prefix('+').filter(|_| !line.starts_with("+++")) {
             if let Some(reason) = forbidden_added_code_line(added) {
                 hits.push(format!("{cur_file}: {reason}: {}", added.trim()));
             }
@@ -552,107 +447,93 @@ fn forbidden_added_code_line(line: &str) -> Option<&'static str> {
     if code.contains("#[allow(") || code.contains("#![allow(") {
         return Some("unauthorized #[allow(...)]");
     }
-    if code.contains("unsafe") && !code.contains("unsafe_code") {
-        return Some("unauthorized unsafe");
-    }
-    None
+    (code.contains("unsafe") && !code.contains("unsafe_code")).then_some("unauthorized unsafe")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
     use super::{evaluate_scope, scan_diff_text_for_forbidden, Mode, IRON_PLATE_PATHS};
     use crate::policy::load_repo_policy;
     use crate::EXIT_CIRCUIT_SCOPE;
 
+    fn scope(
+        mode: Mode,
+        changed: &[&str],
+        allow: &[&str],
+        constitutional: bool,
+        role: &str,
+    ) -> Result<Vec<String>, crate::TaskError> {
+        let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
+        let allow: Vec<String> = allow.iter().map(|s| s.to_string()).collect();
+        evaluate_scope(
+            &load_repo_policy(),
+            mode,
+            &changed,
+            &allow,
+            constitutional,
+            role,
+        )
+    }
+
     #[test]
     fn tier1_bsp_is_frozen_in_all_agent_modes() {
-        let policy = load_repo_policy();
-        let changed = vec!["software/bsp/src/motor/bus_pwm.rs".to_string()];
-        let allow = vec!["software/bsp/".to_string()];
-
+        let changed = ["software/bsp/src/motor/bus_pwm.rs"];
+        let allow = ["software/bsp/"];
         for mode in [Mode::Prod, Mode::Explore, Mode::Adjudicator] {
-            let err = evaluate_scope(&policy, mode, &changed, &allow, true, "sandbox-prod")
+            let err = scope(mode, &changed, &allow, true, "sandbox-prod")
                 .expect_err("Tier-1 bsp must fail");
             assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
         }
-
-        // Merge without constitutional flag also fails.
-        let err = evaluate_scope(&policy, Mode::Merge, &changed, &[], false, "")
-            .expect_err("merge without constitutional approval must fail");
-        assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
-
-        // Merge WITH human constitutional flag succeeds.
-        let ok = evaluate_scope(&policy, Mode::Merge, &changed, &[], true, "")
-            .expect("human constitutional merge");
-        assert!(ok.is_empty());
+        assert_eq!(
+            scope(Mode::Merge, &changed, &[], false, "")
+                .unwrap_err()
+                .code,
+            EXIT_CIRCUIT_SCOPE
+        );
+        assert!(scope(Mode::Merge, &changed, &[], true, "")
+            .expect("human constitutional merge")
+            .is_empty());
     }
 
     #[test]
     fn prod_mode_locks_tier2_oracles_and_enforces_allowlist() {
-        let policy = load_repo_policy();
-        let allow = vec!["software/foc-fast-core/src/motor/chain_pid.rs".to_string()];
-
-        // Allowed module passes.
-        let ok = evaluate_scope(
-            &policy,
-            Mode::Prod,
-            &["software/foc-fast-core/src/motor/chain_pid.rs".to_string()],
-            &allow,
-            false,
-            "sandbox-prod",
-        )
-        .expect("allowed edit");
-        assert!(ok.is_empty());
-
-        // Tier-2 contract edit fails.
-        let hits = evaluate_scope(
-            &policy,
-            Mode::Prod,
-            &["software/contracts/src/motor/protocol_types.rs".to_string()],
-            &allow,
-            false,
-            "sandbox-prod",
-        )
-        .expect("returns violations");
-        assert!(!hits.is_empty());
-
-        // Oracle tests.rs edit fails even inside same folder.
-        let dir_allow = vec!["software/foc-fast-core/src/motor/chain_pid".to_string()];
-        let hits = evaluate_scope(
-            &policy,
-            Mode::Prod,
-            &["software/foc-fast-core/src/motor/chain_pid/tests.rs".to_string()],
-            &dir_allow,
-            false,
-            "sandbox-prod",
-        )
-        .expect("returns violations");
-        assert!(!hits.is_empty());
-
-        // Out-of-sandbox module edit fails.
-        let hits = evaluate_scope(
-            &policy,
-            Mode::Prod,
-            &["software/foc-fast-core/src/motor/chain_svpwm.rs".to_string()],
-            &allow,
-            false,
-            "sandbox-prod",
-        )
-        .expect("returns violations");
-        assert!(!hits.is_empty());
+        let allow = ["software/foc-fast-core/src/motor/chain_pid.rs"];
+        assert!(scope(Mode::Prod, &allow, &allow, false, "sandbox-prod")
+            .expect("allowed edit")
+            .is_empty());
+        let dir_allow = ["software/foc-fast-core/src/motor/chain_pid"];
+        for (changed, allow) in [
+            ("software/contracts/src/motor/protocol_types.rs", &allow[..]),
+            (
+                "software/foc-fast-core/src/motor/chain_pid/tests.rs",
+                &dir_allow[..],
+            ),
+            (
+                "software/foc-fast-core/src/motor/chain_svpwm.rs",
+                &allow[..],
+            ),
+        ] {
+            assert!(
+                !scope(Mode::Prod, &[changed], allow, false, "sandbox-prod")
+                    .expect("returns violations")
+                    .is_empty(),
+                "{changed}"
+            );
+        }
     }
 
     #[test]
     fn adjudicator_can_edit_contracts_and_tests_but_never_business_code() {
-        let policy = load_repo_policy();
-
-        let ok = evaluate_scope(
-            &policy,
+        let ok = scope(
             Mode::Adjudicator,
             &[
-                "software/contracts/src/motor/protocol_types.rs".to_string(),
-                "software/foc-fast-core/src/motor/chain_pid/tests.rs".to_string(),
-                "governance/quotas.json".to_string(),
+                "software/contracts/src/motor/protocol_types.rs",
+                "software/foc-fast-core/src/motor/chain_pid/tests.rs",
+                "governance/quotas.json",
             ],
             &[],
             false,
@@ -660,22 +541,19 @@ mod tests {
         )
         .expect("adjudicator allowed");
         assert!(ok.is_empty());
-
-        let hits = evaluate_scope(
-            &policy,
+        assert!(!scope(
             Mode::Adjudicator,
-            &["software/foc-fast-core/src/motor/chain_pid.rs".to_string()],
+            &["software/foc-fast-core/src/motor/chain_pid.rs"],
             &[],
             false,
-            "adjudicator",
+            "adjudicator"
         )
-        .expect("violations");
-        assert!(!hits.is_empty());
+        .expect("violations")
+        .is_empty());
     }
 
     #[test]
     fn iron_plates_are_frozen_in_prod_and_explore_even_with_allowlist() {
-        let policy = load_repo_policy();
         let changed = IRON_PLATE_PATHS.map(|p| {
             if p.ends_with('/') {
                 format!("{p}MANIFEST.json")
@@ -683,24 +561,16 @@ mod tests {
                 p.to_string()
             }
         });
-        let allow = vec![
-            "software/sim-replay/".to_string(),
-            "anchors/".to_string(),
-            "governance/".to_string(),
-            "software/".to_string(),
+        let allow = [
+            "software/sim-replay/",
+            "anchors/",
+            "governance/",
+            "software/",
         ];
-
         for mode in [Mode::Prod, Mode::Explore] {
             for path in &changed {
-                let err = evaluate_scope(
-                    &policy,
-                    mode,
-                    std::slice::from_ref(path),
-                    &allow,
-                    false,
-                    "sandbox-prod",
-                )
-                .expect_err("iron plate must stay read-only");
+                let err = scope(mode, &[path], &allow, false, "sandbox-prod")
+                    .expect_err("iron plate must stay read-only");
                 assert_eq!(err.code, EXIT_CIRCUIT_SCOPE, "path={path}");
                 assert!(
                     err.message.contains("IRON_PLATE_LOCK"),
@@ -713,7 +583,6 @@ mod tests {
 
     #[test]
     fn iron_plates_need_human_constitutional_merge_not_agent_flag() {
-        let policy = load_repo_policy();
         let changed = IRON_PLATE_PATHS.map(|p| {
             if p.ends_with('/') {
                 format!("{p}MANIFEST.json")
@@ -721,40 +590,19 @@ mod tests {
                 p.to_string()
             }
         });
-
         for path in &changed {
-            let err = evaluate_scope(
-                &policy,
-                Mode::Adjudicator,
-                std::slice::from_ref(path),
-                &[],
-                true,
-                "adjudicator",
-            )
-            .expect_err("adjudicator cannot rewrite ground truth");
+            let err = scope(Mode::Adjudicator, &[path], &[], true, "adjudicator")
+                .expect_err("adjudicator cannot rewrite ground truth");
             assert!(err.message.contains("IRON_PLATE_LOCK"), "{path}");
-
-            let err = evaluate_scope(
-                &policy,
-                Mode::Merge,
-                std::slice::from_ref(path),
-                &[],
-                false,
-                "",
-            )
-            .expect_err("merge without approval must fail");
+            let err = scope(Mode::Merge, &[path], &[], false, "")
+                .expect_err("merge without approval must fail");
             assert!(err.message.contains("IRON_PLATE_LOCK"), "{path}");
-
-            let ok = evaluate_scope(
-                &policy,
-                Mode::Merge,
-                std::slice::from_ref(path),
-                &[],
-                true,
-                "",
-            )
-            .expect("human constitutional merge");
-            assert!(ok.is_empty(), "{path}");
+            assert!(
+                scope(Mode::Merge, &[path], &[], true, "")
+                    .expect("human constitutional merge")
+                    .is_empty(),
+                "{path}"
+            );
         }
     }
 
@@ -767,23 +615,18 @@ mod tests {
 +#[allow(clippy::indexing_slicing)]
 +unsafe fn sneak() {}
 ";
-        let hits = scan_diff_text_for_forbidden(diff);
-        assert_eq!(hits.len(), 2);
+        assert_eq!(scan_diff_text_for_forbidden(diff).len(), 2);
     }
 
     #[test]
     fn probe_mode_only_passes_on_an_empty_changed_set() {
-        let policy = load_repo_policy();
-
-        let ok = evaluate_scope(&policy, Mode::Probe, &[], &[], false, "sandbox-probe")
-            .expect("clean probe");
-        assert!(ok.is_empty());
-
-        let err = evaluate_scope(
-            &policy,
+        assert!(scope(Mode::Probe, &[], &[], false, "sandbox-probe")
+            .expect("clean probe")
+            .is_empty());
+        let err = scope(
             Mode::Probe,
-            &["software/contracts/src/lib.rs".to_string()],
-            &["software/contracts/".to_string()],
+            &["software/contracts/src/lib.rs"],
+            &["software/contracts/"],
             false,
             "sandbox-probe",
         )
@@ -794,54 +637,48 @@ mod tests {
 
     #[test]
     fn bench_receipt_is_agent_readonly_and_human_constitutional_only() {
-        let policy = load_repo_policy();
-        let changed = vec!["governance/bench-receipt.json".to_string()];
-        let allow = vec!["governance/".to_string()];
-
+        let changed = ["governance/bench-receipt.json"];
+        let allow = ["governance/"];
         for (mode, role) in [
             (Mode::Prod, "sandbox-prod"),
             (Mode::Explore, "sandbox-explore"),
             (Mode::Probe, "sandbox-probe"),
             (Mode::Adjudicator, "adjudicator"),
         ] {
-            let err = evaluate_scope(&policy, mode, &changed, &allow, false, role)
-                .expect_err("agents may never rewrite the bench receipt");
-            assert_eq!(err.code, EXIT_CIRCUIT_SCOPE, "role={role}");
+            assert_eq!(
+                scope(mode, &changed, &allow, false, role)
+                    .expect_err("agents may never rewrite the bench receipt")
+                    .code,
+                EXIT_CIRCUIT_SCOPE,
+                "role={role}"
+            );
         }
-
-        let err = evaluate_scope(&policy, Mode::Merge, &changed, &[], true, "sandbox-prod")
-            .expect_err("agents cannot self-authorize a receipt rewrite");
-        assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
-
-        let ok = evaluate_scope(&policy, Mode::Merge, &changed, &[], true, "")
-            .expect("human constitutional merge");
-        assert!(ok.is_empty());
+        assert_eq!(
+            scope(Mode::Merge, &changed, &[], true, "sandbox-prod")
+                .unwrap_err()
+                .code,
+            EXIT_CIRCUIT_SCOPE
+        );
+        assert!(scope(Mode::Merge, &changed, &[], true, "")
+            .expect("human constitutional merge")
+            .is_empty());
     }
 
     #[test]
     fn unknown_sandbox_roles_fail_closed() {
-        let policy = load_repo_policy();
-        let err = evaluate_scope(&policy, Mode::Explore, &[], &[], false, "sandbox-rogue")
-            .expect_err("unknown sandbox roles must never inherit explore permissions");
+        let err = scope(Mode::Explore, &[], &[], false, "sandbox-rogue")
+            .expect_err("unknown sandbox roles must fail closed");
         assert_eq!(err.code, EXIT_CIRCUIT_SCOPE);
         assert!(err.message.contains("UNKNOWN_SANDBOX_ROLE"));
     }
 
     #[test]
     fn guardrails_hook_enforces_tier1_tier2_adjudicator_and_hw_command_blocks() {
-        use std::io::Write;
-        use std::path::Path;
-        use std::process::{Command, Stdio};
-
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
             .expect("repo root");
-        let hook = root
-            .join(".agents")
-            .join("hooks")
-            .join("guardrails_hook.py");
-
+        let hook = root.join(".agents/hooks/guardrails_hook.py");
         let python = if Command::new("python").arg("--version").output().is_ok() {
             "python"
         } else {
@@ -868,89 +705,114 @@ mod tests {
             assert!(out.status.success(), "hook must exit 0");
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
+        let edit = |path: &str| {
+            format!(
+                r#"{{"hookEventName":"PreToolUse","toolCall":{{"name":"edit_file","args":{{"Path":"{path}"}}}}}}"#
+            )
+        };
+        let cmd = |line: &str| {
+            format!(
+                r#"{{"hookEventName":"PreToolUse","toolCall":{{"name":"run_command","args":{{"CommandLine":"{line}"}}}}}}"#
+            )
+        };
+        let produce = |label: &str, out: String| assert!(out.contains(label), "{out}");
 
-        // 1. Tier-1 bsp edit denied in sandbox-prod, sandbox-explore, and adjudicator.
-        let bsp_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/bsp/src/motor/bus_pwm.rs"}}}"#;
         for role in ["sandbox-prod", "sandbox-explore", "adjudicator"] {
-            let out = run_hook(role, "software/bsp/", bsp_payload);
-            assert!(out.contains("\"deny\""), "role={role} must deny bsp: {out}");
+            produce(
+                "\"deny\"",
+                run_hook(
+                    role,
+                    "software/bsp/",
+                    &edit("software/bsp/src/motor/bus_pwm.rs"),
+                ),
+            );
         }
+        produce(
+            "\"deny\"",
+            run_hook(
+                "sandbox-prod",
+                "software/foc-fast-core/src/motor/chain_pid.rs",
+                &edit("software/contracts/src/motor/config_hw.rs"),
+            ),
+        );
+        produce(
+            "\"deny\"",
+            run_hook(
+                "sandbox-prod",
+                "software/foc-fast-core/src/motor/chain_pid",
+                &edit("software/foc-fast-core/src/motor/chain_pid/tests.rs"),
+            ),
+        );
+        let ok_edit = edit("software/foc-fast-core/src/motor/chain_pid.rs");
+        produce(
+            "\"allow\"",
+            run_hook(
+                "sandbox-prod",
+                "software/foc-fast-core/src/motor/chain_pid.rs",
+                &ok_edit,
+            ),
+        );
 
-        // 2. Tier-2 contract & Oracle test denied in sandbox-prod; assigned module allowed.
-        let contract_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/contracts/src/motor/config_hw.rs"}}}"#;
-        assert!(run_hook(
-            "sandbox-prod",
-            "software/foc-fast-core/src/motor/chain_pid.rs",
-            contract_payload
-        )
-        .contains("\"deny\""));
+        produce("\"deny\"", run_hook("adjudicator", "", &ok_edit));
+        produce(
+            "\"allow\"",
+            run_hook(
+                "adjudicator",
+                "",
+                &edit("software/foc-fast-core/src/motor/chain_pid/tests.rs"),
+            ),
+        );
+        produce(
+            "\"allow\"",
+            run_hook("adjudicator", "", &edit("governance/quotas.json")),
+        );
 
-        let oracle_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/chain_pid/tests.rs"}}}"#;
-        assert!(run_hook(
-            "sandbox-prod",
-            "software/foc-fast-core/src/motor/chain_pid",
-            oracle_payload
-        )
-        .contains("\"deny\""));
-
-        let ok_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/foc-fast-core/src/motor/chain_pid.rs"}}}"#;
-        assert!(run_hook(
-            "sandbox-prod",
-            "software/foc-fast-core/src/motor/chain_pid.rs",
-            ok_payload
-        )
-        .contains("\"allow\""));
-
-        // 3. Adjudicator denied on business code, allowed on tests.rs and quotas.json.
-        assert!(run_hook("adjudicator", "", ok_payload).contains("\"deny\""));
-        assert!(run_hook("adjudicator", "", oracle_payload).contains("\"allow\""));
-        let quotas_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"governance/quotas.json"}}}"#;
-        assert!(run_hook("adjudicator", "", quotas_payload).contains("\"allow\""));
-
-        // 4. Sandbox roles denied on hardware commands (probe-rs, openocd, ovp_check.py, xtask bench).
-        for cmd in [
+        for line in [
             "probe-rs run --chip STM32G474RB main",
             "python tools/ovp_check.py",
             "cargo xtask bench --enable-zero",
             "cargo xtask flash",
         ] {
-            let cmd_payload = format!(
-                r#"{{"hookEventName":"PreToolUse","toolCall":{{"name":"run_command","args":{{"CommandLine":"{cmd}"}}}}}}"#
-            );
-            let out = run_hook("sandbox-prod", "", &cmd_payload);
-            assert!(out.contains("\"deny\""), "sandbox must deny `{cmd}`: {out}");
+            produce("\"deny\"", run_hook("sandbox-prod", "", &cmd(line)));
         }
-        // Adjudicator allowed to run bench.
-        let bench_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"cargo xtask bench"}}}"#;
-        assert!(run_hook("adjudicator", "", bench_payload).contains("\"allow\""));
+        produce(
+            "\"allow\"",
+            run_hook("adjudicator", "", &cmd("cargo xtask bench")),
+        );
 
-        // 5. `sandbox-probe` may write only the read-only impact-probe artifacts.
-        let probe_ok = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/impact-probe.json"}}}"#;
-        assert!(run_hook("sandbox-probe", "", probe_ok).contains("\"allow\""));
-        let probe_md = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/impact-probe.md"}}}"#;
-        assert!(run_hook("sandbox-probe", "", probe_md).contains("\"allow\""));
-        assert!(run_hook("sandbox-probe", "", ok_payload).contains("\"deny\""));
+        produce(
+            "\"allow\"",
+            run_hook("sandbox-probe", "", &edit(".scratch/impact-probe.json")),
+        );
+        produce(
+            "\"allow\"",
+            run_hook("sandbox-probe", "", &edit(".scratch/impact-probe.md")),
+        );
+        produce("\"deny\"", run_hook("sandbox-probe", "", &ok_edit));
+        produce("\"deny\"", run_hook("sandbox-rogue", "", &ok_edit));
+        produce(
+            "\"deny\"",
+            run_hook(
+                "sandbox-rogue",
+                "",
+                &edit("software/contracts/src/motor/config_hw.rs"),
+            ),
+        );
 
-        // 6. Unknown `sandbox-*` roles fail closed instead of falling through to human prompts.
-        assert!(run_hook("sandbox-rogue", "", ok_payload).contains("\"deny\""));
-        let contract_ok_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"software/contracts/src/motor/config_hw.rs"}}}"#;
-        assert!(run_hook("sandbox-rogue", "", contract_ok_payload).contains("\"deny\""));
-
-        // 7. Agent roles can never rewrite the HIL/bench receipts.
-        let receipt_payload = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"governance/bench-receipt.json"}}}"#;
         for role in [
             "sandbox-prod",
             "sandbox-explore",
             "sandbox-probe",
             "adjudicator",
         ] {
-            let out = run_hook(role, "", receipt_payload);
-            assert!(
-                out.contains("\"deny\""),
-                "role={role} must deny receipt: {out}"
+            produce(
+                "\"deny\"",
+                run_hook(role, "", &edit("governance/bench-receipt.json")),
             );
         }
-        let hil_receipt = r#"{"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":".scratch/hil/bench-receipt.json"}}}"#;
-        assert!(run_hook("adjudicator", "", hil_receipt).contains("\"deny\""));
+        produce(
+            "\"deny\"",
+            run_hook("adjudicator", "", &edit(".scratch/hil/bench-receipt.json")),
+        );
     }
 }

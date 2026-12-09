@@ -1,7 +1,4 @@
-//! Repo entry point: `cargo xtask <cmd>`.
-//!
-//! Every build / check / size / audit / scope / bench action lives here so IDEs,
-//! agents and CI execute the same code path. Zero external crate dependencies.
+//! Repo entry point: `cargo xtask <cmd>`. One code path for IDEs, agents and CI.
 
 mod anchors;
 mod bench_guard;
@@ -14,6 +11,7 @@ mod hygiene;
 mod orchestrate;
 mod policy;
 mod scope;
+mod support;
 mod tier;
 
 use std::collections::BTreeMap;
@@ -29,12 +27,10 @@ pub(crate) const FW: &str = "software/firmware";
 pub(crate) const XTASK: &str = "software/xtask";
 pub(crate) const BSP: &str = "software/bsp";
 
-/// Distinct circuit-breaker exit codes for mechanical sandbox halting.
 pub(crate) const EXIT_CIRCUIT_SCOPE: u8 = 42;
 pub(crate) const EXIT_CIRCUIT_REPEAT: u8 = 43;
 pub(crate) const EXIT_CONSTITUTIONAL: u8 = 44;
 
-/// Structured xtask error carrying process exit code (1 = normal, 42 = scope/Tier/role break, 43 = repeat break).
 #[derive(Clone, Debug)]
 pub struct TaskError {
     pub code: u8,
@@ -63,7 +59,6 @@ pub(crate) struct Workspace {
     doc_targets: &'static [&'static str],
 }
 
-/// 验证类命令（`check` / `clippy` / `doc` / `fmt` / `fmt-check`）的唯一覆盖面。
 pub(crate) const WORKSPACES: [Workspace; 4] = [
     Workspace {
         dir: FW,
@@ -87,7 +82,7 @@ pub(crate) const WORKSPACES: [Workspace; 4] = [
     },
 ];
 
-/// `AGENTS.md` §2 对外承诺的门禁子命令（H7 用来比对文档与分发器一致）。
+/// Gate subcommands promised by `AGENTS.md` §2 (H7 compares both sides).
 pub(crate) const GATE_COMMANDS: [&str; 15] = [
     "verify",
     "sandbox-check",
@@ -110,7 +105,6 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".to_string());
     let rest: Vec<String> = args.collect();
-
     match dispatch(&cmd, &rest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -122,24 +116,38 @@ fn main() -> ExitCode {
     }
 }
 
+fn no_args(
+    cmd: &'static str,
+    rest: &[String],
+    f: impl FnOnce() -> Result<(), String>,
+) -> Result<(), TaskError> {
+    if !rest.is_empty() {
+        return Err(TaskError::generic(format!(
+            "`{cmd}` takes no arguments (got {})",
+            rest.join(" ")
+        )));
+    }
+    f().map_err(TaskError::from)
+}
+
 pub(crate) fn dispatch(cmd: &str, rest: &[String]) -> Result<(), TaskError> {
+    let text = |r: Result<(), String>| r.map_err(TaskError::from);
     match cmd {
-        "check" => each_workspace(|ws| cargo_in(ws.dir, "check", ws.lint_targets, &[], &[]))
-            .map_err(TaskError::from),
-        "build" => cargo(&["build", "--locked"]).map_err(TaskError::from),
-        "rel" | "release" => cargo(&["build", "--release", "--locked"]).map_err(TaskError::from),
-        "fmt" => each_workspace(|ws| fmt_in(ws.dir, &[])).map_err(TaskError::from),
-        "fmt-check" => {
-            each_workspace(|ws| fmt_in(ws.dir, &["--", "--check"])).map_err(TaskError::from)
-        }
-        "clippy" => each_workspace(|ws| {
+        "check" => text(each_workspace(|ws| {
+            cargo_in(ws.dir, "check", ws.lint_targets, &[], &[])
+        })),
+        "build" => text(cargo(&["build", "--locked"])),
+        "rel" | "release" => text(cargo(&["build", "--release", "--locked"])),
+        "fmt" => text(each_workspace(|ws| fmt_in(ws.dir, &[]))),
+        "fmt-check" => text(each_workspace(|ws| fmt_in(ws.dir, &["--", "--check"]))),
+        "clippy" => text(each_workspace(|ws| {
             cargo_in(ws.dir, "clippy", ws.lint_targets, &["-D", "warnings"], &[])
-        })
-        .map_err(TaskError::from),
-        "test" => cargo_in(".", "test", &["--workspace"], &[], &[])
-            .and_then(|()| cargo_in(XTASK, "test", &[], &[], &[]))
-            .map_err(TaskError::from),
-        "doc" => each_workspace(|ws| {
+        })),
+        "test" => text(
+            cargo_in(".", "test", &["--workspace"], &[], &[])
+                .and_then(|()| cargo_in(XTASK, "test", &[], &[], &[])),
+        ),
+        "doc" => text(each_workspace(|ws| {
             cargo_in(
                 ws.dir,
                 "doc",
@@ -147,28 +155,19 @@ pub(crate) fn dispatch(cmd: &str, rest: &[String]) -> Result<(), TaskError> {
                 &[],
                 &[("RUSTDOCFLAGS", "-D warnings")],
             )
-        })
-        .map_err(TaskError::from),
-        "size" => size().map_err(TaskError::from),
+        })),
+        "size" => text(size()),
         "flash" => flash(),
         "rtt" => rtt(rest),
         "hil" => hil(rest),
         "bench" | "hil-bench" => hil_bench::run(rest),
         "recover" => recover(rest),
         "dac" => dac(rest),
-        "arch" if rest.is_empty() => checks::run().map_err(TaskError::from),
-        "arch" => Err(TaskError::generic(format!(
-            "`arch` takes no arguments (got {})",
-            rest.join(" ")
-        ))),
-        "audit" => elf_audit::run_audit(rest).map_err(TaskError::from),
-        "stack" => elf_audit::run_stack(rest).map_err(TaskError::from),
-        "hygiene" if rest.is_empty() => hygiene::run().map_err(TaskError::from),
-        "hygiene" => Err(TaskError::generic(format!(
-            "`hygiene` takes no arguments (got {})",
-            rest.join(" ")
-        ))),
-        "tier" => tier::run(rest).map_err(TaskError::from),
+        "arch" => no_args("arch", rest, checks::run),
+        "audit" => text(elf_audit::run_audit(rest)),
+        "stack" => text(elf_audit::run_stack(rest)),
+        "hygiene" => no_args("hygiene", rest, hygiene::run),
+        "tier" => text(tier::run(rest)),
         "scope-check" => scope::run(rest),
         "sandbox-check" => circuit::run_sandbox_check(rest),
         "circuit-reset" => circuit::run_reset(rest),
@@ -186,46 +185,29 @@ pub(crate) fn dispatch(cmd: &str, rest: &[String]) -> Result<(), TaskError> {
     }
 }
 
-/// 一键完整软件门禁（无硬件访问）：覆盖四 workspace 检查、host+xtask 单测、ELF/crate 审计、栈深、卫生与 tier。
+/// Full software gate (no hardware): four workspaces, host tests, ELF/crate audit, stack, hygiene, tier.
 fn verify(rest: &[String]) -> Result<(), TaskError> {
-    let steps: Vec<(&str, Vec<String>)> = vec![
-        ("fmt-check", vec![]),
-        ("check", vec![]),
-        ("clippy", vec![]),
-        ("rel", vec![]),
-        ("size", vec![]),
-        ("test", vec![]),
-        ("doc", vec![]),
-        ("arch", vec![]),
-        ("audit", vec![]),
-        (
-            "audit",
-            vec!["--crate".to_string(), "foc-fast-core".to_string()],
-        ),
-        (
-            "audit",
-            vec!["--crate".to_string(), "algorithms".to_string()],
-        ),
-        (
-            "audit",
-            vec!["--crate".to_string(), "motor-safety".to_string()],
-        ),
-        ("stack", vec![]),
-        (
-            "stack",
-            vec!["--crate".to_string(), "foc-fast-core".to_string()],
-        ),
-        (
-            "stack",
-            vec!["--crate".to_string(), "algorithms".to_string()],
-        ),
-        (
-            "stack",
-            vec!["--crate".to_string(), "motor-safety".to_string()],
-        ),
-        ("hygiene", vec![]),
-        ("tier", rest.to_vec()),
-    ];
+    let mut steps: Vec<(&str, Vec<String>)> = [
+        "fmt-check",
+        "check",
+        "clippy",
+        "rel",
+        "size",
+        "test",
+        "doc",
+        "arch",
+    ]
+    .iter()
+    .map(|cmd| (*cmd, vec![]))
+    .collect();
+    for gate in ["audit", "stack"] {
+        steps.push((gate, vec![]));
+        for krate in ["foc-fast-core", "algorithms", "motor-safety"] {
+            steps.push((gate, vec!["--crate".to_string(), krate.to_string()]));
+        }
+    }
+    steps.push(("hygiene", vec![]));
+    steps.push(("tier", rest.to_vec()));
 
     for (cmd, extra) in &steps {
         let label = if extra.is_empty() {
@@ -236,7 +218,6 @@ fn verify(rest: &[String]) -> Result<(), TaskError> {
         println!("=== verify: cargo xtask {label} ===");
         dispatch(cmd, extra)?;
     }
-
     println!();
     println!("verify: PASS (all {} gates green)", steps.len());
     Ok(())
@@ -247,57 +228,32 @@ fn help() {
         "\
 usage: cargo xtask <command> [args]
 
-  verify [tier-args]
-              run all software gates end-to-end (fmt-check, check, clippy, rel, size,
-              test, doc, arch, audit [firmware + foc-fast-core + algorithms + motor-safety],
-              stack [firmware + foc-fast-core + algorithms + motor-safety], hygiene, tier)
+  verify [tier-args]          all gates: fmt-check, check, clippy, rel, size, test, doc, arch,
+                              audit/stack (firmware + 3 crates), hygiene, tier
   sandbox-check --allow <path>... [--base <ref>] [--max-retries <2|3>] [--crate <c>]
-              Production Sandbox gate + mechanical circuit breaker (exit 42 on scope/Tier
-              violation, exit 43 after repeated identical failures)
-  circuit-reset
-              clear .scratch/circuit-state.json lock (Adjudicator / human only)
+                              prod sandbox gate + circuit breaker (42 scope/Tier, 43 repeats)
+  circuit-reset               clear .scratch/circuit-state.json (Adjudicator / human only)
   orchestrate <full|explore|probe|green> [...]
-              one-click read-only impact probe -> exploration -> adjudication -> clean-room
-              prod -> verify ratchet (see `cargo xtask orchestrate help` and
-              .scratch/orchestrate/<run>/REPORT.md)
+                              probe -> blind exploration -> contract freeze -> clean prod -> verify
   scope-check --mode <prod|explore|probe|adjudicator|merge> [--base <ref>] [--allow <p>]...
-              [--committed-only] [--allow-constitutional]
-              enforce Tier-1 Physical Survival Lock, Tier-2 Oracle/Contract Lock,
-              read-only impact-probe isolation, Exploration isolation, agent read-only
-              bench receipt, and Adjudicator business-code read-only rule (exit 42)
-  check       cargo check --locked            (firmware + root + xtask + bsp)
-  build       cargo build --locked            (firmware, dev profile)
-  rel         cargo build --release --locked  (firmware, acceptance profile)
-  fmt         cargo fmt --all                 (firmware + root + xtask + bsp)
-  fmt-check   cargo fmt --all -- --check      (same four workspaces)
-  clippy      cargo clippy --locked -- -D warnings (all four workspaces)
-  test        cargo test --locked --workspace (root) + cargo test --locked (xtask)
-  doc         cargo doc --locked --no-deps    (all four workspaces, -D warnings)
-  size        build --release --locked, then print ELF sections and flash image
-              against the FLASH length in software/firmware/memory.x
-  arch        architecture invariants: I1 deps, I2 unsafe, I3 fresh no-heap, I4 ISR purity,
-              I7 FSM owner, I8 no #[allow], I9 no static mut / dyn
-  audit [--crate <foc-fast-core|algorithms|motor-safety>] [--save-baseline] [--json]
-              Release ELF or standalone crate thumbv7em objdump audit: banned symbols
-              (incl. do_panic & soft-float), zero indirect calls, governance/quotas.json
-  stack [--crate <foc-fast-core|algorithms|motor-safety>] [--max-bytes <N>] [--json]
-              -Z emit-stack-sizes worst-case call-chain & per-symbol stack quotas
-  hygiene     H2 TODO(owner, trigger), H4 file tree, H5 comment structure,
-              H6 module registry, H7 control-doc links/paths/command sync
+                              [--committed-only] [--allow-constitutional] (exit 42)
+  check | build | rel | fmt | fmt-check | clippy | test | doc
+                              four-workspace cargo gates (firmware + root + xtask + bsp)
+  size                        release ELF sections and flash image vs memory.x FLASH
+  arch                        I1 deps, I2 unsafe, I3 fresh no-heap, I4 ISR purity, I7 FSM owner,
+                              I8 no #[allow], I9 no static mut/dyn, I10 silicon guards
+  audit [--crate <c>] [--save-baseline] [--json]
+                              banned symbols, indirect calls, quotas (release ELF or crate obj)
+  stack [--crate <c>] [--max-bytes <N>] [--json]
+                              -Z emit-stack-sizes worst-case chain and per-symbol quotas
+  hygiene                     H2 TODO(owner, trigger), H4 file tree, H5 comments, H6 registry,
+                              H7 control-doc links/command sync, H8 iron plates
   tier [base] [--committed-only]
-              H3 hardware-linked Tier B gate (dynamic firmware Cargo.toml deps) bound
-              to structured bench-receipt.json (hand-written HIL: PASS no longer passes)
+                              H3 hardware-linked Tier B bound to structured bench-receipt.json
   bench | hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]
-              guarded Adjudicator/human safe-mode bench runner (role check + OS board mutex,
-              manual KA3005P power) -> writes .scratch/hil/bench-receipt.json
-  flash       guarded release flash via probe-rs (--no-catch-reset + board mutex)
-  rtt         guarded probe-rs attach (--no-catch-reset + board mutex)
-  hil [--enable-zero] [--secs <N>]
-              guarded interactive bench bring-up capture (+ board mutex)
-  recover [--no-reset]
-              guarded DEMCR.VC_CORERESET clear (+ board mutex)
-  dac <1|2> <code>
-              guarded DAC1 bench hold (+ board mutex)"
+                              guarded real-board bench -> .scratch/hil/bench-receipt.json
+  flash | rtt | recover [--no-reset] | hil [--enable-zero] [--secs <N>] | dac <1|2> <code>
+                              guarded probe-rs hardware access (board mutex + role check)"
     );
 }
 
@@ -344,7 +300,7 @@ fn run_attached(cmd: &mut Command) -> Result<(), String> {
     finish(cmd, true)
 }
 
-/// 执行子进程；`accept_ctrl_c` 决定交互式 attach 是否把 Ctrl-C 当正常退出。
+/// Run a child; `accept_ctrl_c` lets interactive attach treat Ctrl-C as a clean exit.
 fn finish(cmd: &mut Command, accept_ctrl_c: bool) -> Result<(), String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let status = cmd
@@ -376,41 +332,35 @@ pub(crate) fn elf_path() -> Result<PathBuf, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let meta = parse_json(&text).map_err(|e| format!("cargo metadata: invalid JSON: {e}"))?;
+    let meta = parse_json(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|e| format!("cargo metadata: invalid JSON: {e}"))?;
     let target_dir = meta
         .get("target_directory")
         .and_then(Json::as_str)
         .ok_or_else(|| "cargo metadata: no target_directory".to_string())?;
     let bin =
         first_bin_name(&meta).ok_or_else(|| "cargo metadata: no [[bin]] target".to_string())?;
-    let triple = build_target()?;
     Ok(PathBuf::from(target_dir)
-        .join(triple)
+        .join(build_target()?)
         .join("release")
         .join(bin))
 }
 
-/// cargo metadata 里第一个 `kind = ["bin"]` 目标的名字。
 fn first_bin_name(meta: &Json) -> Option<&str> {
-    for pkg in meta.get("packages")?.as_array()? {
-        let Some(targets) = pkg.get("targets").and_then(Json::as_array) else {
-            continue;
-        };
-        for target in targets {
+    meta.get("packages")?.as_array()?.iter().find_map(|pkg| {
+        pkg.get("targets")?.as_array()?.iter().find_map(|target| {
             let is_bin = target
                 .get("kind")
                 .and_then(Json::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin")));
-            if is_bin {
-                return target.get("name").and_then(Json::as_str);
-            }
-        }
-    }
-    None
+                .is_some_and(|k| k.iter().any(|k| k.as_str() == Some("bin")));
+            is_bin
+                .then(|| target.get("name").and_then(Json::as_str))
+                .flatten()
+        })
+    })
 }
 
-/// `software/firmware/.cargo/config.toml` 的唯一读取点（target 与 runner 都从这里取）。
+/// Sole reader of `software/firmware/.cargo/config.toml` (target and runner both come from it).
 fn firmware_config() -> Result<(PathBuf, String), String> {
     let path = Path::new(FW).join(".cargo").join("config.toml");
     let src = std::fs::read_to_string(&path)
@@ -420,27 +370,27 @@ fn firmware_config() -> Result<(PathBuf, String), String> {
 
 fn build_target() -> Result<String, String> {
     let (path, src) = firmware_config()?;
-    for line in src.lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("target =") {
-            return Ok(value.trim().trim_matches('"').to_string());
-        }
-    }
-    Err(format!("no `target = ...` in {}", path.display()))
+    src.lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("target =")
+                .map(|v| v.trim().trim_matches('"').to_string())
+        })
+        .ok_or_else(|| format!("no `target = ...` in {}", path.display()))
 }
 
 fn size() -> Result<(), String> {
     cargo(&["build", "--release", "--locked"])?;
-
     let elf = elf_path()?;
     let elf = elf
         .to_str()
         .ok_or_else(|| format!("non-UTF-8 path: {}", elf.display()))?;
-
     let bin = llvm_bin_dir()?;
-    let llvm_size = tool(&bin, "llvm-size")?;
-    let objcopy = tool(&bin, "llvm-objcopy")?;
-    let objdump = tool(&bin, "llvm-objdump")?;
+    let (llvm_size, objcopy, objdump) = (
+        tool(&bin, "llvm-size")?,
+        tool(&bin, "llvm-objcopy")?,
+        tool(&bin, "llvm-objdump")?,
+    );
 
     let out = Command::new(&llvm_size)
         .args(["-A", elf])
@@ -449,16 +399,14 @@ fn size() -> Result<(), String> {
     if !out.status.success() {
         return Err("llvm-size failed".to_string());
     }
-
     let mut sections: BTreeMap<String, u64> = BTreeMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut it = line.split_whitespace();
-        let (Some(name), Some(size)) = (it.next(), it.next()) else {
-            continue;
-        };
-        if matches!(name, ".text" | ".rodata" | ".data" | ".bss") {
-            if let Ok(n) = size.parse::<u64>() {
-                sections.insert(name.to_string(), n);
+        if let (Some(name), Some(size)) = (it.next(), it.next()) {
+            if matches!(name, ".text" | ".rodata" | ".data" | ".bss") {
+                if let Ok(n) = size.parse::<u64>() {
+                    sections.insert(name.to_string(), n);
+                }
             }
         }
     }
@@ -473,8 +421,8 @@ fn size() -> Result<(), String> {
         .len();
     let _ = std::fs::remove_file(&tmp);
 
-    // `.ccmram` 的 VMA 在 CCM-SRAM、LMA 在 FLASH；objcopy -O binary 按 LMA 生成镜像，
-    // 因此它的 Flash 负载必须被 image 覆盖，不能只按 VMA 看 `.text` 缩小就以为省了 Flash。
+    // `.ccmram` VMA lives in CCM-SRAM while its LMA is in FLASH: `objcopy -O binary` follows the
+    // LMA, so the image must cover that payload even when `.text` shrinks by VMA.
     let header = Command::new(&objdump)
         .args(["-h", elf])
         .output()
@@ -482,10 +430,10 @@ fn size() -> Result<(), String> {
     if !header.status.success() {
         return Err("llvm-objdump -h failed".to_string());
     }
-    let mut ccmram: Option<(u64, u64, u64)> = None; // (vma, lma, size)
+    let mut ccmram: Option<(u64, u64, u64)> = None;
     for line in String::from_utf8_lossy(&header.stdout).lines() {
         let mut it = line.split_whitespace();
-        let (Some(_idx), Some(name), Some(size), Some(vma), Some(lma)) =
+        let (Some(_), Some(name), Some(size), Some(vma), Some(lma)) =
             (it.next(), it.next(), it.next(), it.next(), it.next())
         else {
             continue;
@@ -501,14 +449,11 @@ fn size() -> Result<(), String> {
 
     let (flash_origin, flash) = memory_region("FLASH")?;
     let (ccm_origin, ccm_len) = memory_region("CCMRAM")?;
-    let Some((ccm_vma, ccm_lma, ccm_size)) = ccmram else {
-        return Err(
-            "missing `.ccmram` section in release ELF (20 kHz hot path regressed out of CCM-SRAM)"
-                .to_string(),
-        );
-    };
+    let (ccm_vma, ccm_lma, ccm_size) = ccmram.ok_or_else(|| {
+        "missing `.ccmram` section in release ELF (20 kHz hot path regressed out of CCM-SRAM)"
+            .to_string()
+    })?;
     let pct = |n: u64| 100.0 * n as f64 / flash as f64;
-    let ccm_pct = 100.0 * ccm_size as f64 / ccm_len as f64;
 
     println!("flash region   {:>12} B  ({})", group(flash), kib(flash));
     println!(
@@ -523,7 +468,7 @@ fn size() -> Result<(), String> {
     println!(
         "  .ccmram    {:>12} B  ({:.1} % of {} CCM-SRAM; vma=0x{ccm_vma:08x} lma=0x{ccm_lma:08x})",
         group(ccm_size),
-        ccm_pct,
+        100.0 * ccm_size as f64 / ccm_len as f64,
         kib(ccm_len)
     );
     if image > flash {
@@ -533,45 +478,27 @@ fn size() -> Result<(), String> {
             group(image - flash)
         ));
     }
-    // 20 kHz 快环 + ISR 热路径必须落入 `.ccmram`（空段或仅剩 4 B 占位即说明热路径回退到 Flash）。
-    const CCM_MIN_HOT_BYTES: u64 = 2_000;
-    if ccm_size < CCM_MIN_HOT_BYTES {
-        return Err(format!(
-            ".ccmram ({} B) is smaller than {CCM_MIN_HOT_BYTES} B floor (hot path regressed to Flash)",
-            group(ccm_size)
-        ));
-    }
-    if ccm_size > ccm_len {
-        return Err(format!(
-            ".ccmram ({} B) exceeds the {} CCM-SRAM region by {} B",
-            group(ccm_size),
-            kib(ccm_len),
-            group(ccm_size - ccm_len)
-        ));
-    }
-    if ccm_vma != ccm_origin {
-        return Err(format!(
-            ".ccmram vma 0x{ccm_vma:08x} must start at CCMRAM origin 0x{ccm_origin:08x}"
-        ));
-    }
-    if ccm_vma % 4 != 0 || ccm_lma % 4 != 0 || ccm_size % 4 != 0 {
-        return Err(format!(
-            ".ccmram vma=0x{ccm_vma:08x} lma=0x{ccm_lma:08x} size={ccm_size} must be 4-byte aligned for word copy"
-        ));
-    }
-    if ccm_vma + ccm_size > ccm_origin + ccm_len {
-        return Err(format!(
-            ".ccmram vma 0x{ccm_vma:08x}+{} B is outside CCM-SRAM 0x{ccm_origin:08x}+{} B",
-            group(ccm_size),
-            group(ccm_len)
-        ));
-    }
-    if ccm_lma < flash_origin || ccm_lma + ccm_size > flash_origin + flash {
-        return Err(format!(
-            ".ccmram lma 0x{ccm_lma:08x}+{} B is outside FLASH 0x{flash_origin:08x}+{} B",
-            group(ccm_size),
-            group(flash)
-        ));
+    let failures = [
+        (ccm_size < 2_000, format!(".ccmram ({} B) is smaller than 2000 B floor (hot path regressed to Flash)", group(ccm_size))),
+        (ccm_size > ccm_len, format!(".ccmram ({}) exceeds the {} CCM-SRAM region", group(ccm_size), kib(ccm_len))),
+        (ccm_vma != ccm_origin, format!(".ccmram vma 0x{ccm_vma:08x} must start at CCMRAM origin 0x{ccm_origin:08x}")),
+        (
+            ccm_vma % 4 != 0 || ccm_lma % 4 != 0 || ccm_size % 4 != 0,
+            format!(".ccmram vma=0x{ccm_vma:08x} lma=0x{ccm_lma:08x} size={ccm_size} must be 4-byte aligned for word copy"),
+        ),
+        (
+            ccm_vma + ccm_size > ccm_origin + ccm_len,
+            format!(".ccmram vma 0x{ccm_vma:08x}+{} B is outside CCM-SRAM 0x{ccm_origin:08x}+{} B", group(ccm_size), group(ccm_len)),
+        ),
+        (
+            ccm_lma < flash_origin || ccm_lma + ccm_size > flash_origin + flash,
+            format!(".ccmram lma 0x{ccm_lma:08x}+{} B is outside FLASH 0x{flash_origin:08x}+{} B", group(ccm_size), group(flash)),
+        ),
+    ];
+    for (bad, message) in failures {
+        if bad {
+            return Err(message);
+        }
     }
     let covered = ccm_lma - flash_origin + ccm_size;
     if image < covered {
@@ -584,7 +511,7 @@ fn size() -> Result<(), String> {
     Ok(())
 }
 
-/// 解析 `memory.x` 中某个区域的 `(ORIGIN, LENGTH)`。
+/// `(ORIGIN, LENGTH)` of a `memory.x` region.
 fn memory_region(name: &str) -> Result<(u64, u64), String> {
     let path = Path::new(FW).join("memory.x");
     let src = std::fs::read_to_string(&path)
@@ -595,22 +522,20 @@ fn memory_region(name: &str) -> Result<(u64, u64), String> {
             continue;
         }
         let rest = &trimmed[name.len()..];
-        // 防止 `FLASH` 误匹配 `FLASH_BANK2`。
+        // Avoid `FLASH` matching `FLASH_BANK2`.
         if !rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
             continue;
         }
-        let origin = memory_value(rest, "ORIGIN")?;
-        let len = memory_value(rest, "LENGTH")?;
-        return Ok((origin, len));
+        return Ok((memory_value(rest, "ORIGIN")?, memory_value(rest, "LENGTH")?));
     }
     Err(format!("no `{name}` region in {}", path.display()))
 }
 
 fn memory_value(text: &str, key: &str) -> Result<u64, String> {
-    let idx = text
+    let after = &text[text
         .find(key)
-        .ok_or_else(|| format!("memory region missing `{key}`: {text}"))?;
-    let after = &text[idx + key.len()..];
+        .ok_or_else(|| format!("memory region missing `{key}`: {text}"))?
+        + key.len()..];
     let eq = after
         .find('=')
         .ok_or_else(|| format!("memory region missing `{key} =`: {text}"))?;
@@ -630,25 +555,22 @@ fn memory_value(text: &str, key: &str) -> Result<u64, String> {
     let n = digits
         .parse::<u64>()
         .map_err(|_| format!("invalid `{key}` value `{token}`"))?;
-    let mult = if token.ends_with('K') || token.ends_with('k') {
-        1024
-    } else if token.ends_with('M') || token.ends_with('m') {
-        1024 * 1024
-    } else {
-        1
+    let mult = match token.chars().last() {
+        Some('K' | 'k') => 1024,
+        Some('M' | 'm') => 1024 * 1024,
+        _ => 1,
     };
     Ok(n * mult)
 }
 
 fn flash() -> Result<(), TaskError> {
     let _guard = BenchGuard::acquire(0)?;
-    cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
-    let chip = chip_name().map_err(TaskError::from)?;
-    let elf = elf_path().map_err(TaskError::from)?;
+    cargo(&["build", "--release", "--locked"])?;
+    let chip = chip_name()?;
+    let elf = elf_path()?;
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
-        .arg("run")
-        .arg("--no-catch-reset")
+        .args(["run", "--no-catch-reset"])
         .args(["--chip", &chip])
         .arg(&elf);
     add_configured_probe(&mut cmd);
@@ -657,13 +579,12 @@ fn flash() -> Result<(), TaskError> {
 
 fn rtt(rest: &[String]) -> Result<(), TaskError> {
     let _guard = BenchGuard::acquire(0)?;
-    cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
-    let chip = chip_name().map_err(TaskError::from)?;
-    let elf = elf_path().map_err(TaskError::from)?;
+    cargo(&["build", "--release", "--locked"])?;
+    let chip = chip_name()?;
+    let elf = elf_path()?;
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
-        .arg("attach")
-        .arg("--no-catch-reset")
+        .args(["attach", "--no-catch-reset"])
         .args(["--chip", &chip]);
     add_configured_probe(&mut cmd);
     cmd.arg(&elf).args(rest);
@@ -672,13 +593,11 @@ fn rtt(rest: &[String]) -> Result<(), TaskError> {
 
 fn configured_probe() -> Option<String> {
     let text = std::fs::read_to_string(".embeddedskills/config.json").ok()?;
-    let start = text.find("\"probe\"")?;
-    let after_key = &text[start + "\"probe\"".len()..];
-    let colon = after_key.find(':')?;
-    let value = after_key[colon + 1..].trim_start();
-    let value = value.strip_prefix('"')?;
-    let end = value.find('"')?;
-    let probe = &value[..end];
+    let after_key = &text[text.find("\"probe\"")? + "\"probe\"".len()..];
+    let value = after_key[after_key.find(':')? + 1..]
+        .trim_start()
+        .strip_prefix('"')?;
+    let probe = &value[..value.find('"')?];
     (!probe.is_empty()).then(|| probe.to_string())
 }
 
@@ -700,7 +619,6 @@ pub(crate) fn clear_reset_vector_catch(chip: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// 跑一条 `probe-rs <verb> b32 ...`，返回 stdout；失败信息带地址上下文。
 fn probe_b32(chip: &str, verb: &str, values: &[String], address: u32) -> Result<String, String> {
     let mut cmd = Command::new("probe-rs");
     cmd.args([verb, "b32"])
@@ -759,8 +677,8 @@ fn recover(args: &[String]) -> Result<(), TaskError> {
             }
         }
     }
-    let chip = chip_name().map_err(TaskError::from)?;
-    let cleared = clear_reset_vector_catch(&chip).map_err(TaskError::from)?;
+    let chip = chip_name()?;
+    let cleared = clear_reset_vector_catch(&chip)?;
     println!(
         "recover: DEMCR.VC_CORERESET {}",
         if cleared { "cleared" } else { "already clear" }
@@ -769,10 +687,10 @@ fn recover(args: &[String]) -> Result<(), TaskError> {
         let mut cmd = Command::new("probe-rs");
         cmd.args(["reset", "--chip", &chip]).stdout(Stdio::null());
         add_configured_probe(&mut cmd);
-        run(&mut cmd).map_err(TaskError::from)?;
+        run(&mut cmd)?;
         println!("recover: target reset released");
     }
-    let dhcsr = probe_read_u32(&chip, DHCSR).map_err(TaskError::from)?;
+    let dhcsr = probe_read_u32(&chip, DHCSR)?;
     println!(
         "recover: DHCSR=0x{dhcsr:08x} C_HALT={} S_RESET_ST={}",
         (dhcsr >> 1) & 1,
@@ -789,8 +707,8 @@ fn dac(args: &[String]) -> Result<(), TaskError> {
         ));
     }
     let channel = match args[0].as_str() {
-        "1" => 1usize,
-        "2" => 2usize,
+        "1" => 1u32,
+        "2" => 2u32,
         _ => return Err(TaskError::generic("DAC channel must be 1 or 2".to_string())),
     };
     let code: u16 = args[1]
@@ -799,8 +717,8 @@ fn dac(args: &[String]) -> Result<(), TaskError> {
     if code > 4095 {
         return Err(TaskError::generic("DAC code must be 0..4095".to_string()));
     }
-    let address = 0x5000_0800u32 + 8 + (channel - 1) as u32 * 12;
-    let chip = chip_name().map_err(TaskError::from)?;
+    let address = 0x5000_0800u32 + 8 + (channel - 1) * 12;
+    let chip = chip_name()?;
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
         .args(["write", "b32"])
@@ -813,9 +731,8 @@ fn dac(args: &[String]) -> Result<(), TaskError> {
 
 fn hil(args: &[String]) -> Result<(), TaskError> {
     let _guard = BenchGuard::acquire(0)?;
-    let mut enable_zero = false;
-    let mut secs = 2u64;
-    let mut i = 0usize;
+    let (mut enable_zero, mut secs) = (false, 2u64);
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--enable-zero" => enable_zero = true,
@@ -846,31 +763,22 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
     println!("  CH4 PB7      TP_SYNC_FREEZE         frozen window");
     println!("  trigger: CH2 rising, single; start 10 ms/div, then 20 us/div for PWM");
     println!(
-        "  capture: waits for the 1 s summary, then --secs more (default 2); reset stays live"
+        "  capture: waits for the 1 s summary, then --secs more (default 2); reset stays live\n"
     );
-    println!();
 
+    let mut build = vec!["build", "--release", "--locked"];
     if enable_zero {
-        cargo(&[
-            "build",
-            "--release",
-            "--locked",
-            "--features",
-            "hil-enable-zero",
-        ])
-        .map_err(TaskError::from)?;
-    } else {
-        cargo(&["build", "--release", "--locked"]).map_err(TaskError::from)?;
+        build.extend(["--features", "hil-enable-zero"]);
     }
-    let chip = chip_name().map_err(TaskError::from)?;
-    let elf = elf_path().map_err(TaskError::from)?;
-    let log_dir = scratch_hil_dir().map_err(TaskError::generic)?;
+    cargo(&build)?;
+    let chip = chip_name()?;
+    let elf = elf_path()?;
+    let log_dir = scratch_hil_dir()?;
     let log = log_dir.join("run.log");
     let _ = std::fs::remove_file(&log);
     println!("RTT log: {}", log.display());
 
-    let mut cmd = probe_run_cmd(&chip, &log, &elf);
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = probe_run_cmd(&chip, &log, &elf).spawn().map_err(|e| {
         TaskError::generic(format!("无法启动 probe-rs（检查探针连接与 PATH）: {e}"))
     })?;
     let start = Instant::now();
@@ -881,10 +789,7 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
             early = Some(status);
             break;
         }
-        if std::fs::read_to_string(&log)
-            .map(|text| text.contains("current errors="))
-            .unwrap_or(false)
-        {
+        if std::fs::read_to_string(&log).is_ok_and(|text| text.contains("current errors=")) {
             saw_summary = true;
             break;
         }
@@ -907,21 +812,24 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
         log.display()
     );
     if let Ok(text) = std::fs::read_to_string(&log) {
-        let mut shown = 0usize;
-        for line in text.lines().filter(|l| {
-            l.contains("current errors=")
-                || l.contains("adc0 ")
-                || l.contains("=ok")
-                || l.contains("pass")
-                || l.contains("fail")
-                || l.contains("calib ")
-                || l.contains("fault")
-        }) {
+        for line in text
+            .lines()
+            .filter(|l| {
+                [
+                    "current errors=",
+                    "adc0 ",
+                    "=ok",
+                    "pass",
+                    "fail",
+                    "calib ",
+                    "fault",
+                ]
+                .iter()
+                .any(|n| l.contains(n))
+            })
+            .take(20)
+        {
             println!("{line}");
-            shown += 1;
-            if shown >= 20 {
-                break;
-            }
         }
     }
     match early {
@@ -942,17 +850,12 @@ fn is_ctrl_c(status: ExitStatus) -> bool {
 
 pub(crate) fn chip_name() -> Result<String, String> {
     let (path, src) = firmware_config()?;
-    for line in src.lines() {
-        if !line.trim_start().starts_with("runner") {
-            continue;
-        }
-        if let Some(i) = line.find("--chip ") {
-            if let Some(name) = line[i + 7..].split_whitespace().next() {
-                return Ok(name.trim_matches('"').to_string());
-            }
-        }
-    }
-    Err(format!("no `--chip <name>` in {}", path.display()))
+    src.lines()
+        .filter(|line| line.trim_start().starts_with("runner"))
+        .find_map(|line| line.find("--chip ").map(|i| &line[i + 7..]))
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(|name| name.trim_matches('"').to_string())
+        .ok_or_else(|| format!("no `--chip <name>` in {}", path.display()))
 }
 
 pub(crate) fn rustc_output(args: &[&str]) -> Result<String, String> {
@@ -967,11 +870,9 @@ pub(crate) fn rustc_output(args: &[&str]) -> Result<String, String> {
 }
 
 pub(crate) fn host_triple() -> Result<String, String> {
-    let verbose = rustc_output(&["-vV"])?;
-    verbose
+    rustc_output(&["-vV"])?
         .lines()
-        .find_map(|l| l.strip_prefix("host: "))
-        .map(str::to_string)
+        .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
         .ok_or_else(|| "rustc -vV has no host line".to_string())
 }
 
@@ -990,7 +891,6 @@ pub(crate) fn tool(dir: &Path, name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// 宿主 `rustlib/<host>/bin`：一条命令取多个 `llvm-*` 工具时只解析一次 sysroot。
 pub(crate) fn llvm_bin_dir() -> Result<PathBuf, String> {
     let host = host_triple()?;
     let sysroot = rustc_output(&["--print", "sysroot"])?;
@@ -1001,12 +901,11 @@ pub(crate) fn llvm_bin_dir() -> Result<PathBuf, String> {
         .join("bin"))
 }
 
-/// 解析并定位一个 `llvm-*` 工具（单工具调用方用）。
 pub(crate) fn llvm_tool(name: &str) -> Result<PathBuf, String> {
     tool(&llvm_bin_dir()?, name)
 }
 
-/// 仓库根：`CARGO_MANIFEST_DIR` 是 `software/xtask`。
+/// Repo root: `CARGO_MANIFEST_DIR` is `software/xtask`.
 pub(crate) fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1015,12 +914,11 @@ pub(crate) fn repo_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `probe-rs run --no-catch-reset` 的唯一构型（RTT 落盘到 `log`，stdout 静音）。
+/// The one `probe-rs run --no-catch-reset` shape (RTT to `log`, stdout silent).
 pub(crate) fn probe_run_cmd(chip: &str, log: &Path, elf: &Path) -> Command {
     let mut cmd = Command::new("probe-rs");
     cmd.current_dir(FW)
-        .arg("run")
-        .arg("--no-catch-reset")
+        .args(["run", "--no-catch-reset"])
         .args(["--chip", chip]);
     add_configured_probe(&mut cmd);
     cmd.arg("--target-output-file")
@@ -1031,7 +929,7 @@ pub(crate) fn probe_run_cmd(chip: &str, log: &Path, elf: &Path) -> Command {
     cmd
 }
 
-/// `.scratch/hil` 日志目录（不存在则创建）。
+/// `.scratch/hil` log directory (created on demand).
 pub(crate) fn scratch_hil_dir() -> Result<PathBuf, String> {
     let dir = std::env::current_dir()
         .map_err(|e| format!("cannot get cwd: {e}"))?
