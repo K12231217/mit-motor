@@ -1,8 +1,4 @@
 //! Sim-to-Real residual System-ID over read-only silicon golden traces.
-//!
-//! Compares a captured 12 B trace against the production closed-loop SIL
-//! (`run_closed_loop`) and returns `MODEL_SUFFICIENT` or
-//! `UPGRADE_MODEL_REQUIRED` with the exact failing physical dimension.
 
 use std::f64::consts::TAU;
 use std::path::{Component, Path};
@@ -14,19 +10,12 @@ use contracts::motor::protocol_safety::{
 };
 
 use crate::csv_bridge::frame_from_columns;
-use crate::PWM_FREQ_HZ;
-use crate::{amps_per_lsb, run_closed_loop, ClosedLoopConfig, SpeedMode};
+use crate::{amps_per_lsb, run_closed_loop, ClosedLoopConfig, SpeedMode, PWM_FREQ_HZ};
 
-/// 12 B trace sampling rate, Hz.
 const TRACE_RATE_HZ: f64 = PWM_FREQ_HZ;
-
-/// Deterministic simulator seed for one evaluation run.
 const DEFAULT_MODEL_SEED: u64 = 0x5EED_0F1D_0000_0001;
-
-/// Relative noise floor below which a trace is treated as a clean DC signal.
 const NOISE_EPS_A: f64 = 1.0e-12;
 
-/// Residual budget from the manifest entry; all limits are SI quantities.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResidualBudget {
     pub target_signal_a: f64,
@@ -48,7 +37,6 @@ impl Default for ResidualBudget {
     }
 }
 
-/// Which physical regime a golden trace exercises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalMode {
     IdleNoise,
@@ -64,7 +52,6 @@ impl EvalMode {
     }
 }
 
-/// Per-phase statistics in ADC LSB and amperes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PhaseMetrics {
     pub mean_lsb: f64,
@@ -75,7 +62,6 @@ pub struct PhaseMetrics {
     pub harmonic6_a: f64,
 }
 
-/// Whole-trace statistics shared by the hardware and simulator sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TraceMetrics {
     pub frames: usize,
@@ -84,7 +70,6 @@ pub struct TraceMetrics {
     pub win3_ratio: f64,
 }
 
-/// One physical dimension where the simulator departs from silicon.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResidualGap {
     NoiseFloorMismatch {
@@ -187,7 +172,6 @@ impl ResidualGap {
     }
 }
 
-/// Top-level decision consumed by the middle-layer planner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimToRealVerdict {
     ModelSufficient,
@@ -210,7 +194,6 @@ impl SimToRealVerdict {
     }
 }
 
-/// Full evaluation result: both sides, the joint KCL residual and the verdict.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvalReport {
     pub mode: EvalMode,
@@ -227,7 +210,6 @@ impl EvalReport {
     }
 }
 
-/// Middle-layer model configuration driven through the production closed loop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SimToRealModel {
     pub mode: EvalMode,
@@ -240,7 +222,6 @@ pub struct SimToRealModel {
 }
 
 impl SimToRealModel {
-    /// Ideal sensor gains, nominal deadtime and the requested operating point.
     pub fn nominal(
         mode: EvalMode,
         mech_rpm: f64,
@@ -264,7 +245,6 @@ impl SimToRealModel {
         self
     }
 
-    /// Run `ticks` closed-loop SIL steps and return the recorded 12 B frames.
     pub fn simulate(&self, ticks: u32) -> Result<Vec<RawTraceFrame>, String> {
         if ticks == 0 {
             return Err("simulation ticks must be positive".to_string());
@@ -297,7 +277,6 @@ impl SimToRealModel {
     }
 }
 
-/// Compare a bare-board zero-current capture against a zero-current model.
 pub fn evaluate_idle(
     hw_frames: &[RawTraceFrame],
     sim_frames: &[RawTraceFrame],
@@ -355,7 +334,6 @@ pub fn evaluate_idle(
     ))
 }
 
-/// Compare a loaded rotating capture against a rotating model at `fundamental_hz`.
 pub fn evaluate_rotating(
     hw_frames: &[RawTraceFrame],
     sim_frames: &[RawTraceFrame],
@@ -383,7 +361,22 @@ pub fn evaluate_rotating(
                 max_err_a: budget.max_current_rms_err_a,
             });
         }
-        push_harmonic_gaps(phase, hw_phase, sim_phase, budget.max_h2_err_a, &mut gaps);
+        for (harmonic, hw_amp_a, sim_amp_a) in [
+            (1_u32, hw_phase.fundamental_a, sim_phase.fundamental_a),
+            (2, hw_phase.harmonic2_a, sim_phase.harmonic2_a),
+            (6, hw_phase.harmonic6_a, sim_phase.harmonic6_a),
+        ] {
+            let err_a = (sim_amp_a - hw_amp_a).abs();
+            if err_a > budget.max_h2_err_a {
+                gaps.push(ResidualGap::HarmonicMismatch {
+                    phase,
+                    harmonic,
+                    hw_amp_a,
+                    sim_amp_a,
+                    err_a,
+                });
+            }
+        }
     }
     let kcl_residual_a = kcl_residual_a(hw_frames, sim_frames);
     if kcl_residual_a > budget.max_current_rms_err_a {
@@ -411,7 +404,6 @@ pub fn evaluate_rotating(
     ))
 }
 
-/// Mechanical rpm to electrical Hz for the 14-pole WK4310H.
 pub fn electrical_hz(mech_rpm: f64) -> f64 {
     mech_rpm.abs() / 60.0 * f64::from(POLE_PAIRS)
 }
@@ -436,31 +428,6 @@ fn finish_report(
         sim,
         kcl_residual_a,
         verdict,
-    }
-}
-
-fn push_harmonic_gaps(
-    phase: usize,
-    hw_phase: &PhaseMetrics,
-    sim_phase: &PhaseMetrics,
-    max_err_a: f64,
-    gaps: &mut Vec<ResidualGap>,
-) {
-    for (harmonic, hw_amp_a, sim_amp_a) in [
-        (1_u32, hw_phase.fundamental_a, sim_phase.fundamental_a),
-        (2, hw_phase.harmonic2_a, sim_phase.harmonic2_a),
-        (6, hw_phase.harmonic6_a, sim_phase.harmonic6_a),
-    ] {
-        let err_a = (sim_amp_a - hw_amp_a).abs();
-        if err_a > max_err_a {
-            gaps.push(ResidualGap::HarmonicMismatch {
-                phase,
-                harmonic,
-                hw_amp_a,
-                sim_amp_a,
-                err_a,
-            });
-        }
     }
 }
 
@@ -494,18 +461,16 @@ fn trace_metrics(frames: &[RawTraceFrame], fundamental_hz: f64) -> TraceMetrics 
     let count = frames.len() as f64;
     let mut phases = [PhaseMetrics::default(); 3];
     for (phase, metrics) in phases.iter_mut().enumerate() {
-        let mut sum_lsb = 0.0;
-        for frame in frames {
-            if let Some(code) = frame.code.get(phase) {
-                sum_lsb += f64::from(*code) - midscale;
-            }
-        }
+        let sum_lsb: f64 = frames
+            .iter()
+            .filter_map(|frame| frame.code.get(phase))
+            .map(|code| f64::from(*code) - midscale)
+            .sum();
         let mean_lsb = sum_lsb / count;
-        let mut variance = 0.0;
-        for frame in frames {
-            let centered = centered_lsb(frame, phase, midscale, mean_lsb);
-            variance += centered * centered;
-        }
+        let variance: f64 = frames
+            .iter()
+            .map(|frame| centered_lsb(frame, phase, midscale, mean_lsb).powi(2))
+            .sum();
         let sigma_lsb = (variance / count).sqrt();
         *metrics = PhaseMetrics {
             mean_lsb,
@@ -566,22 +531,19 @@ fn window3_ratio(frames: &[RawTraceFrame]) -> f64 {
 
 fn kcl_residual_a(hw_frames: &[RawTraceFrame], sim_frames: &[RawTraceFrame]) -> f64 {
     let aps = amps_per_lsb();
-    let midscale = f64::from(hw::ADC_MIDSCALE_CODE);
-    let mut acc = 0.0;
-    for (hw_frame, sim_frame) in hw_frames.iter().zip(sim_frames.iter()) {
-        let hw_sum = sum_codes(hw_frame) - 3.0 * midscale;
-        let sim_sum = sum_codes(sim_frame) - 3.0 * midscale;
-        let delta = hw_sum - sim_sum;
-        acc += delta * delta;
-    }
+    let acc: f64 = hw_frames
+        .iter()
+        .zip(sim_frames.iter())
+        .map(|(hw_frame, sim_frame)| {
+            let delta = sum_codes(hw_frame) - sum_codes(sim_frame);
+            delta * delta
+        })
+        .sum();
     (acc / hw_frames.len() as f64).sqrt() * aps
 }
 
 fn sum_codes(frame: &RawTraceFrame) -> f64 {
-    frame
-        .code
-        .iter()
-        .fold(0.0, |sum, code| sum + f64::from(*code))
+    frame.code.iter().map(|code| f64::from(*code)).sum()
 }
 
 fn phase_label(index: usize) -> &'static str {
@@ -593,7 +555,6 @@ fn phase_label(index: usize) -> &'static str {
     }
 }
 
-/// Parse a capture CSV with optional header, `#` comments and trailing extra columns.
 pub fn parse_capture_csv(source: &str) -> Result<Vec<RawTraceFrame>, String> {
     let mut frames = Vec::new();
     for (index, line) in source.lines().enumerate() {
@@ -613,7 +574,6 @@ pub fn parse_capture_csv(source: &str) -> Result<Vec<RawTraceFrame>, String> {
     Ok(frames)
 }
 
-/// Golden trace `kind` domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceKind {
     IdleNoise,
@@ -635,18 +595,12 @@ impl TraceKind {
         match self {
             Self::IdleNoise => EvalMode::IdleNoise,
             Self::RotatingFoc => EvalMode::RotatingFoc,
-            Self::ScopeWindow => {
-                if mech_rpm.abs() > 0.0 {
-                    EvalMode::RotatingFoc
-                } else {
-                    EvalMode::IdleNoise
-                }
-            }
+            Self::ScopeWindow if mech_rpm.abs() > 0.0 => EvalMode::RotatingFoc,
+            Self::ScopeWindow => EvalMode::IdleNoise,
         }
     }
 }
 
-/// Golden trace `status` domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceStatus {
     SiliconVerified,
@@ -663,7 +617,6 @@ impl TraceStatus {
     }
 }
 
-/// Manifest operating point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OperatingPoint {
     pub mech_rpm: f64,
@@ -672,7 +625,6 @@ pub struct OperatingPoint {
     pub enable_tls: bool,
 }
 
-/// One validated `traces[]` entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManifestTrace {
     pub id: String,
@@ -689,7 +641,6 @@ pub struct ManifestTrace {
     pub notes: String,
 }
 
-/// Validated root manifest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
     pub version: f64,
@@ -697,7 +648,6 @@ pub struct Manifest {
     pub traces: Vec<ManifestTrace>,
 }
 
-/// Parse and validate the read-only golden manifest schema.
 pub fn parse_manifest(source: &str) -> Result<Manifest, String> {
     let root = parse_json(source)?;
     let version = required_f64(&root, "version")?;
@@ -711,10 +661,11 @@ pub fn parse_manifest(source: &str) -> Result<Manifest, String> {
     let traces_json = json_get(&root, "traces")
         .and_then(json_array)
         .ok_or_else(|| "manifest missing `traces` array".to_string())?;
-    let mut traces = Vec::with_capacity(traces_json.len());
-    for (index, entry) in traces_json.iter().enumerate() {
-        traces.push(manifest_trace(entry, index)?);
-    }
+    let traces = traces_json
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| manifest_trace(entry, index))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Manifest {
         version,
         description,
@@ -776,7 +727,6 @@ fn manifest_trace(entry: &Json, index: usize) -> Result<ManifestTrace, String> {
         .ok_or_else(|| format!("{label}: missing `residual_budget` object"))?;
     let residual_budget =
         budget_from_json(budget_json).map_err(|error| format!("{label}: {error}"))?;
-    let notes = required_string(entry, "notes")?;
     Ok(ManifestTrace {
         id,
         file,
@@ -789,7 +739,7 @@ fn manifest_trace(entry: &Json, index: usize) -> Result<ManifestTrace, String> {
         vbus_v,
         operating_point,
         residual_budget,
-        notes,
+        notes: required_string(entry, "notes")?,
     })
 }
 
@@ -855,7 +805,6 @@ fn required_bool(value: &Json, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("missing bool `{key}`"))
 }
 
-/// Zero-dependency JSON tree for the manifest schema.
 #[derive(Clone, Debug, PartialEq)]
 enum Json {
     Null,
@@ -866,7 +815,6 @@ enum Json {
     Object(Vec<(String, Json)>),
 }
 
-/// Strict recursive-descent parser for the manifest subset of JSON.
 fn parse_json(source: &str) -> Result<Json, String> {
     let mut parser = JsonParser {
         chars: source.chars().collect(),
@@ -919,18 +867,9 @@ impl JsonParser {
             Some('{') => self.object(),
             Some('[') => self.array(),
             Some('"') => self.string().map(Json::Str),
-            Some('t') => {
-                self.literal("true")?;
-                Ok(Json::Bool(true))
-            }
-            Some('f') => {
-                self.literal("false")?;
-                Ok(Json::Bool(false))
-            }
-            Some('n') => {
-                self.literal("null")?;
-                Ok(Json::Null)
-            }
+            Some('t') => self.literal("true").map(|()| Json::Bool(true)),
+            Some('f') => self.literal("false").map(|()| Json::Bool(false)),
+            Some('n') => self.literal("null").map(|()| Json::Null),
             Some(c) if c == '-' || c.is_ascii_digit() => self.number().map(Json::Number),
             Some(c) => Err(format!("unexpected `{c}` at offset {}", self.position)),
             None => Err("unexpected end of input".to_string()),
@@ -976,21 +915,18 @@ impl JsonParser {
         loop {
             match self.bump() {
                 Some('"') => return Ok(out),
-                Some('\\') => {
-                    let escaped = self.bump().ok_or("unterminated escape")?;
-                    match escaped {
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        '/' => out.push('/'),
-                        'b' => out.push('\u{0008}'),
-                        'f' => out.push('\u{000C}'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        'u' => out.push(self.unicode_escape()?),
-                        other => return Err(format!("invalid escape `\\{other}`")),
-                    }
-                }
+                Some('\\') => match self.bump().ok_or("unterminated escape")? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => out.push(self.unicode_escape()?),
+                    other => return Err(format!("invalid escape `\\{other}`")),
+                },
                 Some(c) if c.is_control() => return Err("control character in string".to_string()),
                 Some(c) => out.push(c),
                 None => return Err("unterminated string".to_string()),
@@ -1023,8 +959,7 @@ impl JsonParser {
             let key = self.string()?;
             self.skip_whitespace();
             self.expect(':')?;
-            let value = self.value()?;
-            entries.push((key, value));
+            entries.push((key, self.value()?));
             self.skip_whitespace();
             match self.bump() {
                 Some(',') => continue,

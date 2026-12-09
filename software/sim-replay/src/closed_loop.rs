@@ -1,12 +1,4 @@
 //! 一阶闭环物理被控对象 SIL：PMSM dq ODE + 非理想逆变器 + 真实生产控制链。
-//!
-//! 每个 50 µs PWM 拍：采样（增益/零位/漂移/断相 + RC + 噪声 + 12 bit 量化）→
-//! 生产 `SafetySupervisor` / `TlsGainGate` / `FastLoop` → 占空比 → 4 个 12.5 µs
-//! RK4 子步推动 dq 电流与机械转速。控制链不复制数学，全部调用生产 crate。
-//!
-//! 物理边界：星形浮中性点下 `i_a + i_b + i_c = 0`；死区电压误差按
-//! `(t_dead / T_pwm) · V_bus · sign_smooth(i_k)` 扣除；`Coast` 等价于零驱动电压。
-//! `WindowMask` 用上一拍实际施加的占空比判定，对应 STM32 `OCxPE` 预装载的一拍延迟。
 
 use std::f64::consts::{PI, TAU};
 
@@ -30,98 +22,57 @@ use crate::{
     FRONTEND_TAU_S, MOTOR_PHASE_L_H, MOTOR_PHASE_R_OHM, T_PWM_S, VBUS_V,
 };
 
-/// 每个 PWM 拍的 RK4 子步数（12.5 µs，约 `tau_e = L/R = 461 µs` 的 1/37）。
 pub const SIL_SUBSTEPS: u8 = 4;
-
-/// 闭环收敛判据：相对真值 `c ∝ 1/S` 的最大逐相误差上限，单位 ppm。
 pub const CONVERGENCE_PPM: f64 = 800.0;
-
-/// 死区电压误差的符号平滑宽度，单位 A（覆盖零交叉抖动，避免符号跳变）。
 const DEADTIME_SMOOTH_WIDTH_A: f64 = 0.015;
+const COAST_SNAP_A: f64 = 0.07;
 
-/// 机械转速 → 机械角速度，单位 rad/s。
 fn rpm_to_rad_s(rpm: f64) -> f64 {
     rpm * TAU / 60.0
 }
 
-/// 机械转速模式。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpeedMode {
-    /// 理想测功机：机械转速被钳到给定值，适合二维工况扫描。
     FixedMechRpm(f64),
-    /// 真实转子：`J·dω_m/dt = T_e − B·ω_m − T_load`。
     Dynamic {
-        /// 恒定负载转矩，单位 N·m。
         load_torque_nm: f64,
-        /// 粘滞阻尼，单位 N·m·s/rad。
         viscous_b: f64,
-        /// 初始机械转速，单位 rpm。
         initial_mech_rpm: f64,
     },
 }
 
-/// 运行中的灵敏度阶跃：`tick >= at_tick` 后每相乘以 `1 + delta`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GainStep {
-    /// 生效拍号（含）。
     pub at_tick: u32,
-    /// 逐相相对阶跃，例如 `[-0.25, 0.0, 0.0]`。
     pub delta: [f64; 3],
 }
 
-/// 闭环 SIL 配置；全部物理量都显式，不读硬件。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClosedLoopConfig {
-    /// 仿真拍数（每拍 50 µs）。
     pub ticks: u32,
-    /// 转速模式。
     pub speed: SpeedMode,
-    /// d 轴电流目标，单位 A。
     pub id_ref_a: f64,
-    /// q 轴电流目标，单位 A。
     pub iq_ref_a: f64,
-    /// 三相真实灵敏度 `S_k`（未归一化，TLS 只观测归一化后的值）。
     pub gains: [f64; 3],
-    /// C0 上电零位，单位 ADC 码。
     pub boot_offset_code: [u16; 3],
-    /// C0 之后的残余零位，单位 A。
     pub offset_amps: [f64; 3],
-    /// 高斯噪声标准差，单位 A。
     pub sigma_amps: f64,
-    /// 线性热漂移，单位 1/s（逐相相对变化率）。
     pub drift_per_s: [f64; 3],
-    /// 热漂移起始拍号；之前灵敏度保持不变。
     pub drift_start_tick: u32,
-    /// 运行中灵敏度阶跃；`None` 表示无阶跃。
     pub gain_step: Option<GainStep>,
-    /// A 相采样通道断开拍号（`None` 表示不断开）。
     pub open_phase_tick: Option<u32>,
-    /// 是否启用 TLS 标定与发布。
     pub enable_tls: bool,
-    /// 是否启用生产死区补偿（仍受 `calib_converged` 门控）。
     pub deadtime_comp: bool,
-    /// 被控对象逆变器死区时间，单位 s；0 表示理想无死区。
     pub deadtime_s: f64,
-    /// 占空比预装载延迟：0 = 当拍生效，1 = 下一拍生效。
     pub pwm_latency_ticks: u8,
-    /// 是否录制 12 B 原始帧。
     pub record_frames: bool,
-    /// PRNG 种子。
     pub seed: u64,
-    /// 每拍 RK4 子步数。
     pub substeps: u8,
-    /// 指标窗口长度，单位拍。
     pub metrics_window_ticks: u32,
-    /// 启动时先发布中性标定，仅用于"已有 C0/C6 档案"的消融基线。
     pub preloaded_calibration: bool,
 }
 
 impl ClosedLoopConfig {
-    /// 标称工况：200 rpm、`i_q = 0.9 A`、`S = [1.03, 0.975, 1.0]`。
-    ///
-    /// 该点在 8.31 V 控制圆内，但逐相峰值占空比约 0.784 > `TLS_CAL_D_MAX = 0.75`；
-    /// 真实 3 mA 噪声下 0.9 A 的冷启动 holdout 也拒绝窗口，闭环收敛验证放在
-    /// 120 rpm / 0.7 A。
     pub fn nominal() -> Self {
         Self {
             ticks: 8_000,
@@ -148,7 +99,6 @@ impl ClosedLoopConfig {
         }
     }
 
-    /// 配置合法性：非有限增益、负噪声、越界零位与非法子步数都拒绝。
     pub fn validate(&self) -> Result<(), String> {
         if crate::normalize_gains(self.gains).is_none() {
             return Err(format!("gains 必须为有限正数：{:?}", self.gains));
@@ -184,104 +134,59 @@ impl ClosedLoopConfig {
         if !self.deadtime_s.is_finite() || self.deadtime_s < 0.0 {
             return Err(format!("deadtime_s 非法：{}", self.deadtime_s));
         }
-        validate_speed(self.speed)
-    }
-}
-
-fn validate_speed(speed: SpeedMode) -> Result<(), String> {
-    match speed {
-        SpeedMode::FixedMechRpm(rpm) => {
-            if rpm.is_finite() {
+        match self.speed {
+            SpeedMode::FixedMechRpm(rpm) if rpm.is_finite() => Ok(()),
+            SpeedMode::FixedMechRpm(rpm) => Err(format!("固定转速非法：{rpm}")),
+            SpeedMode::Dynamic {
+                load_torque_nm,
+                viscous_b,
+                initial_mech_rpm,
+            } if load_torque_nm.is_finite()
+                && viscous_b.is_finite()
+                && initial_mech_rpm.is_finite()
+                && viscous_b >= 0.0 =>
+            {
                 Ok(())
-            } else {
-                Err(format!("固定转速非法：{rpm}"))
             }
-        }
-        SpeedMode::Dynamic {
-            load_torque_nm,
-            viscous_b,
-            initial_mech_rpm,
-        } => {
-            let finite =
-                load_torque_nm.is_finite() && viscous_b.is_finite() && initial_mech_rpm.is_finite();
-            if finite && viscous_b >= 0.0 {
-                Ok(())
-            } else {
-                Err("Dynamic 模式负载参数非法".to_string())
-            }
+            SpeedMode::Dynamic { .. } => Err("Dynamic 模式负载参数非法".to_string()),
         }
     }
 }
 
-/// 闭环实验的结构化结论。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClosedLoopReport {
-    /// 仿真拍数。
     pub ticks: u32,
-    /// 最终已发布的活动标定增益校正因子；从未发布时为 `None`。
     pub final_gain: Option<[f32; 3]>,
-    /// 全部 TLS 发布中相对**标称**真值的最大逐相误差，单位 ppm；无发布时为 `INFINITY`。
     pub max_gain_error_ppm: f64,
-    /// 最终活动标定对**标称**（未漂移、未阶跃）真值 `c ∝ 1/S` 的误差，单位 ppm。
-    ///
-    /// 用于故障分离：阶跃/断相后该值应保持小，证明坏增益未被吸收。
     pub final_gain_error_ppm: f64,
-    /// 最终活动标定对**当前时刻**真实 `c ∝ 1/S`（含漂移与阶跃）的误差，单位 ppm。
-    ///
-    /// 慢漂被跟踪时接近 0；漂移冻结后随真实漂移增大而增大。
     pub final_tracking_error_ppm: f64,
-    /// 首次进入 800 ppm 的拍号。
     pub convergence_tick: Option<u32>,
-    /// TLS 成功发布次数。
     pub promotions: u32,
-    /// 最后一次成功发布的拍号。
     pub last_promotion_tick: Option<u32>,
-    /// 全程平均电频率，单位 Hz（判 PE 饥饿用）。
     pub mean_electrical_hz: f64,
-    /// TLS 状态直方图（通过 [`Self::status_count`] 按状态读取）。
     pub status_counts: [u32; 7],
-    /// 三相采样窗全部有效的拍数（`TLS_CAL_D_MAX` 门限）。
     pub three_of_three_ticks: u32,
-    /// 两相采样窗有效的拍数。
     pub two_of_three_ticks: u32,
-    /// 不足两相采样窗的拍数。
     pub invalid_window_ticks: u32,
-    /// 占空比超过硬件 `D_MAX` 的拍数（生产 SVPWM 已夹紧，应恒为 0）。
     pub hw_window_violation_ticks: u32,
-    /// 电压圆限幅触发的拍数。
     pub saturated_ticks: u32,
-    /// 原始码贴轨拍数。
     pub rail_clip_ticks: u32,
-    /// 稳定窗口内真 `i_q` 均值，单位 A。
     pub iq_mean_a: f64,
-    /// 稳定窗口内真 `i_q` 相对目标 RMS 误差，单位 A。
     pub iq_rms_error_a: f64,
-    /// 收敛前窗口 `2·f_e` 幅值，单位 A。
     pub iq_h2_before_a: f64,
-    /// 末窗 `2·f_e` 幅值，单位 A。
     pub iq_h2_after_a: f64,
-    /// 末窗 `6·f_e` 幅值（死区畸变主瓣），单位 A。
     pub iq_h6_after_a: f64,
-    /// 末窗 A 相 `5·f_e` 幅值，单位 A。
     pub phase_h5_after_a: f64,
-    /// 末窗 A 相 `7·f_e` 幅值，单位 A。
     pub phase_h7_after_a: f64,
-    /// 观测到的占空比峰值。
     pub duty_peak: f64,
-    /// 跳闸次数（一次锁存后不再增加）。
     pub trip_count: u32,
-    /// 首次跳闸拍号。
     pub trip_tick: Option<u32>,
-    /// 首次跳闸原因。
     pub trip_reason: Option<TripReason>,
-    /// 末拍机械转速，单位 rpm。
     pub final_speed_mech_rpm: f64,
-    /// 录制的 12 B 帧；`record_frames == false` 时为空。
     pub frames: Vec<RawTraceFrame>,
 }
 
 impl ClosedLoopReport {
-    /// 指定 TLS 状态的计数。
     pub fn status_count(&self, status: TlsGateStatus) -> u32 {
         self.status_counts
             .get(status_index(status))
@@ -302,23 +207,16 @@ fn status_index(status: TlsGateStatus) -> usize {
     }
 }
 
-/// 五段工况包线的分类结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperatingRegime {
-    /// TLS 收敛且误差在 800 ppm 内。
     R1Converged,
-    /// 激励/二阶主子空间不足，零发布。
     R2WeakPe,
-    /// 电压圆饱和或标定采样窗不足。
     R3WindowOrSat,
-    /// 跳闸、贴轨或故障分离。
     R4FaultOrClip,
-    /// 有发布但未在窗口内收敛。
     R5SlowOrUnconverged,
 }
 
 impl OperatingRegime {
-    /// 报告与 CSV 使用的稳定标签。
     pub const fn label(self) -> &'static str {
         match self {
             Self::R1Converged => "R1_Converged",
@@ -330,7 +228,6 @@ impl OperatingRegime {
     }
 }
 
-/// 从报告指标分类五段包线；阈值与测试/扫描共用同一份判据。
 pub fn classify_operating_regime(report: &ClosedLoopReport) -> OperatingRegime {
     let ticks = report.ticks.max(1);
     let fault_ticks = report.status_count(TlsGateStatus::FaultSeparated);
@@ -350,49 +247,32 @@ pub fn classify_operating_regime(report: &ClosedLoopReport) -> OperatingRegime {
     }
 }
 
-/// 由 TLS 窗口物理边界判断激励是否可能不足：转速过低或电流幅值过小。
 fn pe_starved(report: &ClosedLoopReport) -> bool {
-    let ratio = f64::from(policy::TLS_PE_RATIO_MIN);
-    let half_arc = (15.0 * ratio).sqrt();
+    let half_arc = (15.0 * f64::from(policy::TLS_PE_RATIO_MIN)).sqrt();
     let window_seconds = f64::from(policy::TLS_WINDOW_SAMPLES) * T_PWM_S;
     let min_hz = half_arc / (PI * window_seconds);
     let min_amps = (f64::from(policy::TLS_PE_LAM1_MIN_A2) / 0.75).sqrt();
     report.mean_electrical_hz < min_hz || report.iq_mean_a.abs() < min_amps
 }
 
-/// 被控对象状态：dq 电流、机械角速度与电角度。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlantState {
-    /// d 轴电流，单位 A。
     pub i_d: f64,
-    /// q 轴电流，单位 A。
     pub i_q: f64,
-    /// 机械角速度，单位 rad/s。
     pub omega_m: f64,
-    /// 电角度，单位 rad。
     pub theta_e: f64,
 }
 
-/// 被控对象导数，字段含义与 [`PlantState`] 一一对应。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlantDeriv {
-    /// d 轴电流导数，单位 A/s。
     pub i_d: f64,
-    /// q 轴电流导数，单位 A/s。
     pub i_q: f64,
-    /// 机械角加速度，单位 rad/s²。
     pub omega_m: f64,
-    /// 电角速度，单位 rad/s。
     pub theta_e: f64,
 }
 
-/// `Coast` 时电流幅值低于它即认为体二极管已截止，保持 0 A。
-const COAST_SNAP_A: f64 = 0.07;
-
-/// 高阻续流末端的体二极管截止：幅值低于阈值时把电流钉到 0。
 pub fn snap_coast(mut state: PlantState) -> PlantState {
-    let magnitude = (state.i_d * state.i_d + state.i_q * state.i_q).sqrt();
-    if magnitude <= COAST_SNAP_A {
+    if (state.i_d * state.i_d + state.i_q * state.i_q).sqrt() <= COAST_SNAP_A {
         state.i_d = 0.0;
         state.i_q = 0.0;
     }
@@ -408,18 +288,15 @@ fn advance(state: PlantState, deriv: PlantDeriv, scale: f64) -> PlantState {
     }
 }
 
-/// 把 dq 电流投影到三相，星形浮中性点下三者和为零。
 pub fn phase_currents(state: PlantState) -> [Amps; 3] {
     let (sin, cos) = state.theta_e.sin_cos();
     let alpha = state.i_d * cos - state.i_q * sin;
     let beta = state.i_d * sin + state.i_q * cos;
-    let current_a = alpha;
     let current_b = 0.5 * (-alpha + 3.0_f64.sqrt() * beta);
-    let current_c = -current_a - current_b;
     [
-        Amps::new(current_a),
+        Amps::new(alpha),
         Amps::new(current_b),
-        Amps::new(current_c),
+        Amps::new(-alpha - current_b),
     ]
 }
 
@@ -427,11 +304,9 @@ fn smooth_sign(current_amps: f64) -> f64 {
     (current_amps / DEADTIME_SMOOTH_WIDTH_A).clamp(-1.0, 1.0)
 }
 
-/// 死区造成的逐相电压降，符号随电流方向平滑翻转。
 pub fn deadtime_phase_volts(state: PlantState, deadtime: Seconds) -> [Volts; 3] {
     let [current_a, current_b, current_c] = phase_currents(state);
-    let duty_loss = deadtime / Seconds::new(T_PWM_S);
-    let amplitude = Volts::new(duty_loss * VBUS_V);
+    let amplitude = Volts::new(deadtime / Seconds::new(T_PWM_S) * VBUS_V);
     [
         amplitude * smooth_sign(current_a.raw()),
         amplitude * smooth_sign(current_b.raw()),
@@ -439,7 +314,6 @@ pub fn deadtime_phase_volts(state: PlantState, deadtime: Seconds) -> [Volts; 3] 
     ]
 }
 
-/// 桥臂输出在 dq 轴的端子电压；高阻与主动短路都给出 0 V 端子。
 pub fn inverter_voltage_dq(
     bridge: &BridgeState,
     state: PlantState,
@@ -474,12 +348,10 @@ fn coast_current_derivative(state: PlantState) -> (f64, f64) {
     (-decay * state.i_d, -decay * state.i_q)
 }
 
-/// 电磁转矩，单位 N·m。
 pub fn electromagnetic_torque_nm(i_q: Amps) -> f64 {
     1.5 * f64::from(POLE_PAIRS) * f64::from(FLUX_WB) * i_q.raw()
 }
 
-/// PMSM dq 状态导数；`BridgeState` 决定端子电压，高阻走独立续流模型。
 pub fn plant_derivative(
     state: PlantState,
     bridge: BridgeState,
@@ -489,14 +361,12 @@ pub fn plant_derivative(
     let pole_pairs = f64::from(POLE_PAIRS);
     let flux = f64::from(FLUX_WB);
     let omega_e = pole_pairs * state.omega_m;
-    let i_d = state.i_d;
-    let i_q = state.i_q;
+    let (i_d, i_q) = (state.i_d, state.i_q);
     let (di_d, di_q) = match bridge {
         BridgeState::HiZCoast => coast_current_derivative(state),
         BridgeState::Drive(_) | BridgeState::ActiveBrake => {
             let (v_d, v_q) = inverter_voltage_dq(&bridge, state, deadtime);
-            let v_d = v_d.raw();
-            let v_q = v_q.raw();
+            let (v_d, v_q) = (v_d.raw(), v_q.raw());
             (
                 (v_d - MOTOR_PHASE_R_OHM * i_d + omega_e * MOTOR_PHASE_L_H * i_q) / MOTOR_PHASE_L_H,
                 (v_q - MOTOR_PHASE_R_OHM * i_q - omega_e * (MOTOR_PHASE_L_H * i_d + flux))
@@ -527,7 +397,6 @@ pub fn plant_derivative(
     }
 }
 
-/// 单步经典 RK4；`dt` 是电学子步，单位 s。
 pub fn rk4_step(
     state: PlantState,
     bridge: BridgeState,
@@ -555,8 +424,7 @@ fn duty_of(modulation: contracts::motor::protocol_types::ClampedModulation) -> f
 }
 
 fn sensitivity_at(config: &ClosedLoopConfig, tick: u32) -> [f64; 3] {
-    let elapsed_ticks = tick.saturating_sub(config.drift_start_tick);
-    let seconds = f64::from(elapsed_ticks) * T_PWM_S;
+    let seconds = f64::from(tick.saturating_sub(config.drift_start_tick)) * T_PWM_S;
     let [gain_a, gain_b, gain_c] = config.gains;
     let [drift_a, drift_b, drift_c] = config.drift_per_s;
     let mut values = [
@@ -566,25 +434,19 @@ fn sensitivity_at(config: &ClosedLoopConfig, tick: u32) -> [f64; 3] {
     ];
     if let Some(step) = config.gain_step {
         if tick >= step.at_tick {
-            let [gain_now_a, gain_now_b, gain_now_c] = values;
-            let [delta_a, delta_b, delta_c] = step.delta;
-            values = [
-                gain_now_a * (1.0 + delta_a),
-                gain_now_b * (1.0 + delta_b),
-                gain_now_c * (1.0 + delta_c),
-            ];
+            for (value, delta) in values.iter_mut().zip(step.delta.iter()) {
+                *value *= 1.0 + delta;
+            }
         }
     }
     values
 }
 
-/// 12 bit ADC 量化：按 `SOX_CURRENT_SIGN` 极性把模拟电流加噪声换算为码，返回码与贴轨标记。
 pub fn quantize(analog: Amps, noise: Amps, base_code: u16) -> (u16, bool) {
     let scale = AmpsPerLsb::new(crate::amps_per_lsb());
     let offset: Lsb = (analog + noise) / scale;
     let value = f64::from(base_code) + f64::from(hw::SOX_CURRENT_SIGN) * offset.raw();
-    let rounded = value.round().clamp(0.0, ADC_MAX_CODE);
-    let code = rounded as u16;
+    let code = value.round().clamp(0.0, ADC_MAX_CODE) as u16;
     let rail = !(policy::TLS_RAIL_LOW_CODE..=policy::TLS_RAIL_HIGH_CODE).contains(&code);
     (code, rail)
 }
@@ -595,7 +457,6 @@ fn rc_update_ratio(y_prev: Amps, x_prev: Amps, x_next: Amps, ratio: f64) -> Amps
     x_next - (x_next - x_prev) * ramp + (y_prev - x_prev) * decay
 }
 
-/// 一阶 RC 对线性斜坡输入的精确单步响应；`dt >> tau` 时仍保留 `tau·slope` 滞后。
 pub fn rc_update(y_prev: Amps, x_prev: Amps, x_next: Amps, dt: Seconds, tau: Seconds) -> Amps {
     let ratio = dt / tau;
     if !ratio.is_finite() || ratio <= 0.0 {
@@ -604,7 +465,6 @@ pub fn rc_update(y_prev: Amps, x_prev: Amps, x_next: Amps, dt: Seconds, tau: Sec
     rc_update_ratio(y_prev, x_prev, x_next, ratio)
 }
 
-/// 同 [`rc_update`]，但先拒绝退化的零阶保持步长比。
 pub fn rc_update_checked(
     y_prev: Amps,
     x_prev: Amps,
@@ -618,13 +478,10 @@ pub fn rc_update_checked(
 
 fn truth_correction(gains: [f64; 3]) -> Option<[f64; 3]> {
     let [gain_a, gain_b, gain_c] = gains;
-    let finite = gain_a.is_finite()
-        && gain_b.is_finite()
-        && gain_c.is_finite()
-        && gain_a > 0.0
-        && gain_b > 0.0
-        && gain_c > 0.0;
-    if !finite {
+    if [gain_a, gain_b, gain_c]
+        .iter()
+        .any(|gain| !gain.is_finite() || *gain <= 0.0)
+    {
         return None;
     }
     let [inverse_a, inverse_b, inverse_c] = [1.0 / gain_a, 1.0 / gain_b, 1.0 / gain_c];
@@ -637,30 +494,30 @@ fn truth_correction(gains: [f64; 3]) -> Option<[f64; 3]> {
 }
 
 fn gain_error_ppm(actual: [f32; 3], truth: [f64; 3]) -> f64 {
-    let [actual_a, actual_b, actual_c] = actual;
-    let [truth_a, truth_b, truth_c] = truth;
-    let error_a = (f64::from(actual_a) - truth_a).abs() / truth_a;
-    let error_b = (f64::from(actual_b) - truth_b).abs() / truth_b;
-    let error_c = (f64::from(actual_c) - truth_c).abs() / truth_c;
-    1.0e6 * error_a.max(error_b).max(error_c)
+    let mut error = 0.0_f64;
+    for (actual, truth) in actual.iter().zip(truth.iter()) {
+        error = error.max((f64::from(*actual) - truth).abs() / truth);
+    }
+    1.0e6 * error
 }
 
 fn mean_of(samples: &[f64], start: usize, end: usize) -> f64 {
-    let available = samples.len().saturating_sub(start);
-    let count = end.saturating_sub(start).min(available);
+    let count = end
+        .saturating_sub(start)
+        .min(samples.len().saturating_sub(start));
     if count == 0 {
         return 0.0;
     }
-    let sum: f64 = samples.iter().skip(start).take(count).sum();
-    sum / count as f64
+    samples.iter().skip(start).take(count).sum::<f64>() / count as f64
 }
 
 fn harmonic_amplitude(samples: &[f64], start: usize, end: usize, freq_hz: f64) -> f64 {
-    let available = samples.len().saturating_sub(start);
-    let count = end.saturating_sub(start).min(available);
     if !freq_hz.is_finite() || freq_hz <= 0.0 {
         return 0.0;
     }
+    let count = end
+        .saturating_sub(start)
+        .min(samples.len().saturating_sub(start));
     let mean = mean_of(samples, start, end);
     let step = TAU * freq_hz * T_PWM_S;
     hann_amplitude(count, |index| {
@@ -692,25 +549,23 @@ fn steady_metrics(
         return SteadyMetrics::default();
     }
     let window = (config.metrics_window_ticks as usize).min(total);
-    let after_start = total - window;
-    let after_end = total;
+    let (after_start, after_end) = (total - window, total);
     let f_after = mean_of(omega_e, after_start, after_end) / TAU;
     let centre = convergence_tick
         .map(|tick| tick as usize)
         .unwrap_or(total / 2)
         .min(total);
-    let before_len = window.min(centre);
-    let before_start = centre - before_len;
+    let before_start = centre - window.min(centre);
     let f_before = mean_of(omega_e, before_start, centre) / TAU;
-    let mut squared_error = 0.0;
-    for value in iq.iter().skip(after_start).take(window) {
-        let error = value - config.iq_ref_a;
-        squared_error += error * error;
-    }
-    let rms = (squared_error / window as f64).sqrt();
+    let squared_error: f64 = iq
+        .iter()
+        .skip(after_start)
+        .take(window)
+        .map(|value| (value - config.iq_ref_a).powi(2))
+        .sum();
     SteadyMetrics {
         iq_mean_a: mean_of(iq, after_start, after_end),
-        iq_rms_error_a: rms,
+        iq_rms_error_a: (squared_error / window as f64).sqrt(),
         h2_before: harmonic_amplitude(iq, before_start, centre, 2.0 * f_before),
         h2_after: harmonic_amplitude(iq, after_start, after_end, 2.0 * f_after),
         h6_after: harmonic_amplitude(iq, after_start, after_end, 6.0 * f_after),
@@ -782,7 +637,6 @@ impl PromotionBook {
     }
 }
 
-/// 运行一次闭环物理 SIL。
 pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, String> {
     config.validate()?;
     let truth = truth_correction(config.gains);
@@ -802,9 +656,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
     };
     let mut book = PromotionBook::new();
     let mut tls = TlsGainGate::new_with_offset(boot_f32);
-    let mut trip_count = 0_u32;
-    let mut trip_tick = None;
-    let mut trip_reason = None;
+    let (mut trip_count, mut trip_tick, mut trip_reason) = (0_u32, None, None);
 
     if config.preloaded_calibration {
         let seeded = ActiveCalibration::new(1, [1.0; 3], boot_f32);
@@ -842,12 +694,8 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
     let mut frames = Vec::with_capacity(if config.record_frames { capacity } else { 0 });
 
     let mut status_counts = [0_u32; 7];
-    let mut three_of_three = 0_u32;
-    let mut two_of_three = 0_u32;
-    let mut invalid_window = 0_u32;
-    let mut hw_violations = 0_u32;
-    let mut saturated_ticks = 0_u32;
-    let mut rail_clip_ticks = 0_u32;
+    let (mut three_of_three, mut two_of_three, mut invalid_window) = (0_u32, 0_u32, 0_u32);
+    let (mut hw_violations, mut saturated_ticks, mut rail_clip_ticks) = (0_u32, 0_u32, 0_u32);
     let mut duty_peak = 0.0_f64;
     let max_volts = (2.0 * f64::from(hw::D_MAX) - 1.0) / 3.0_f64.sqrt() * VBUS_V;
     let sub_dt = T_PWM_S / f64::from(config.substeps);
@@ -869,12 +717,21 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
         } + offset_a;
         let analog_b = sense_b * filtered_b.raw() + offset_b;
         let analog_c = sense_c * filtered_c.raw() + offset_c;
-        let noise_a = prng.gaussian() * config.sigma_amps;
-        let noise_b = prng.gaussian() * config.sigma_amps;
-        let noise_c = prng.gaussian() * config.sigma_amps;
-        let (code_a, rail_a) = quantize(Amps::new(analog_a), Amps::new(noise_a), boot_a);
-        let (code_b, rail_b) = quantize(Amps::new(analog_b), Amps::new(noise_b), boot_b);
-        let (code_c, rail_c) = quantize(Amps::new(analog_c), Amps::new(noise_c), boot_c);
+        let (code_a, rail_a) = quantize(
+            Amps::new(analog_a),
+            Amps::new(prng.gaussian() * config.sigma_amps),
+            boot_a,
+        );
+        let (code_b, rail_b) = quantize(
+            Amps::new(analog_b),
+            Amps::new(prng.gaussian() * config.sigma_amps),
+            boot_b,
+        );
+        let (code_c, rail_c) = quantize(
+            Amps::new(analog_c),
+            Amps::new(prng.gaussian() * config.sigma_amps),
+            boot_c,
+        );
         let code = [code_a, code_b, code_c];
         let rail_clip = rail_a || rail_b || rail_c;
         if rail_clip {
@@ -925,7 +782,9 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
                 reconstructed: false,
                 rail_clip,
             });
-            record_status(&mut status_counts, status);
+            if let Some(slot) = status_counts.get_mut(status_index(status)) {
+                *slot = slot.saturating_add(1);
+            }
             if status == TlsGateStatus::Ready {
                 book.promote(&mut chain, &mut tls, truth, tick);
             }
@@ -948,10 +807,9 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
                 chain.fast.step(input)
             };
             if let Some(result) = output {
-                let magnitude_squared = f64::from(result.v_dq.d_v) * f64::from(result.v_dq.d_v)
-                    + f64::from(result.v_dq.q_v) * f64::from(result.v_dq.q_v);
+                let (d_v, q_v) = (f64::from(result.v_dq.d_v), f64::from(result.v_dq.q_v));
                 let saturation_margin = (max_volts - 1.0e-3).max(0.0);
-                if magnitude_squared >= saturation_margin * saturation_margin {
+                if d_v * d_v + q_v * q_v >= saturation_margin * saturation_margin {
                     saturated_ticks = saturated_ticks.saturating_add(1);
                 }
                 let [mod_a, mod_b, mod_c] = result.duty;
@@ -1004,8 +862,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
             }
             let [after_a, after_b, after_c] = phase_currents(plant);
             let [front_a, front_b, front_c] = frontend;
-            let step = Seconds::new(sub_dt);
-            let tau = Seconds::new(FRONTEND_TAU_S);
+            let (step, tau) = (Seconds::new(sub_dt), Seconds::new(FRONTEND_TAU_S));
             frontend = [
                 rc_update(front_a, before_a, after_a, step, tau),
                 rc_update(front_b, before_b, after_b, step, tau),
@@ -1022,15 +879,13 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
         &omega_samples,
         book.convergence_tick,
     );
-    let final_calibration = chain.bank.snapshot();
-    let final_gain = final_calibration.map(|calibration| calibration.gain);
+    let final_gain = chain.bank.snapshot().map(|calibration| calibration.gain);
     let final_gain_error_ppm = match truth {
         Some(expected) => gain_error_ppm(chain.active.gain, expected),
         None => f64::INFINITY,
     };
     let final_tick = config.ticks.saturating_sub(1);
-    let tracking_truth = truth_correction(sensitivity_at(config, final_tick));
-    let final_tracking_error_ppm = match tracking_truth {
+    let final_tracking_error_ppm = match truth_correction(sensitivity_at(config, final_tick)) {
         Some(expected) => gain_error_ppm(chain.active.gain, expected),
         None => f64::INFINITY,
     };
@@ -1067,13 +922,6 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
     })
 }
 
-fn record_status(counts: &mut [u32; 7], status: TlsGateStatus) {
-    let index = status_index(status);
-    if let Some(slot) = counts.get_mut(index) {
-        *slot = slot.saturating_add(1);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1085,8 +933,7 @@ mod tests {
     #[test]
     fn rc_ramp_preserves_tau_slope_lag() {
         let step_s = super::T_PWM_S / 4.0;
-        let dt = Seconds::new(step_s);
-        let tau = Seconds::new(super::FRONTEND_TAU_S);
+        let (dt, tau) = (Seconds::new(step_s), Seconds::new(super::FRONTEND_TAU_S));
         let slope = 1_000.0;
         let mut filtered = Amps::new(0.0);
         let mut previous = Amps::new(0.0);
@@ -1096,17 +943,13 @@ mod tests {
             previous = next;
         }
         let expected = previous.raw() - slope * tau.raw();
-        assert!(
-            (filtered.raw() - expected).abs() < 1.0e-8,
-            "{filtered:?} vs {expected}"
-        );
+        assert!((filtered.raw() - expected).abs() < 1.0e-8);
         assert!(filtered < previous);
     }
 
     #[test]
     fn nominal_truth_is_normalized_inverse_sensitivity() {
-        let truth = truth_correction([1.03, 0.975, 1.0]);
-        let Some([a, b, c]) = truth else {
+        let Some([a, b, c]) = truth_correction([1.03, 0.975, 1.0]) else {
             panic!("finite gains must produce truth");
         };
         assert!((a + b + c - 3.0).abs() < 1.0e-12);
@@ -1117,12 +960,11 @@ mod tests {
     #[test]
     fn unbalanced_dq_currents_sum_to_zero() {
         for degrees in [0.0_f64, 37.0, 123.0, 359.0] {
-            let radians = degrees * std::f64::consts::PI / 180.0;
             let state = super::PlantState {
                 i_d: 0.3,
                 i_q: -1.2,
                 omega_m: 0.0,
-                theta_e: radians,
+                theta_e: degrees * std::f64::consts::PI / 180.0,
             };
             let [a, b, c] = phase_currents(state);
             assert!((a.raw() + b.raw() + c.raw()).abs() < 1.0e-12);
@@ -1148,16 +990,15 @@ mod tests {
 
     #[test]
     fn harmonic_amplitude_recovers_synthetic_tone() {
-        let dt = super::T_PWM_S;
         let freq = 93.0;
         let samples: Vec<f64> = (0..2_000)
             .map(|index| {
-                let time = index as f64 * dt;
+                let time = index as f64 * super::T_PWM_S;
                 0.7 + 0.02 * (2.0 * std::f64::consts::PI * freq * time).sin()
             })
             .collect();
         let amplitude = harmonic_amplitude(&samples, 0, samples.len(), freq);
-        assert!((amplitude - 0.02).abs() < 2.0e-4, "amplitude={amplitude}");
+        assert!((amplitude - 0.02).abs() < 2.0e-4);
         assert!((mean_of(&samples, 0, samples.len()) - 0.7).abs() < 1.0e-3);
     }
 }

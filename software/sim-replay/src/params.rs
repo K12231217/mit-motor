@@ -1,7 +1,4 @@
-//! 物理参数导出：把编译期常量摊平成零依赖 JSON，并做机械自校验。
-//!
-//! 键名与量纲固定，MATLAB 侧按同名键读取；`verify_sim_params_json` 用同一张
-//! 常量表反查，任何一侧改了数值都会立刻失败，而不是等到台架才发现模型对不上。
+//! 物理参数导出：零依赖扁平 JSON 与机械自校验。
 
 use algorithms::motor::config_motor as motor;
 use algorithms::motor::config_policy as policy;
@@ -10,17 +7,12 @@ use contracts::motor::config_hw as hw;
 
 use crate::FRONTEND_TAU_S;
 
-/// 电机到关节的减速比（铭牌 8:1）。
 pub const GEAR_RATIO: f64 = 8.0;
 
-/// 参数表中的单个值：整数按十进制原样写出，浮点保留最短往返表示。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Param {
-    /// 整数，比较时要求逐位相等。
     Int(i64),
-    /// `f32` 常量，按 `f32` 最短表示写 JSON。
     F32(f32),
-    /// `f64` 派生量（例如电压圆半径）。
     F64(f64),
 }
 
@@ -34,7 +26,6 @@ impl Param {
     }
 }
 
-/// 参数表唯一来源：顺序即 JSON 输出顺序。
 fn expected_params() -> Vec<(&'static str, Param)> {
     let max_volts_per_vbus = (2.0 * f64::from(hw::D_MAX) - 1.0) / 3.0_f64.sqrt();
     vec![
@@ -135,28 +126,23 @@ fn expected_params() -> Vec<(&'static str, Param)> {
     ]
 }
 
-/// 渲染扁平 JSON 对象；数字直接取自编译期常量，不做别名或换算。
 pub fn render_sim_params_json() -> String {
     let entries = expected_params();
-    let mut out = String::from("{");
-    for (index, (key, value)) in entries.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        out.push_str(key);
-        out.push_str("\":");
-        match value {
-            Param::Int(number) => out.push_str(&number.to_string()),
-            Param::F32(number) => out.push_str(&number.to_string()),
-            Param::F64(number) => out.push_str(&number.to_string()),
-        }
-    }
-    out.push('}');
-    out
+    let body = entries
+        .iter()
+        .map(|(key, value)| {
+            let text = match value {
+                Param::Int(number) => number.to_string(),
+                Param::F32(number) => number.to_string(),
+                Param::F64(number) => number.to_string(),
+            };
+            format!("\"{key}\":{text}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{{body}}}")
 }
 
-/// 校验扁平 JSON 与编译期常量一致：浮点相对误差 ≤ 1e-6，整数逐位相等。
 pub fn verify_sim_params_json(json: &str) -> Result<(), String> {
     let entries = expected_params();
     let body = json
@@ -165,27 +151,27 @@ pub fn verify_sim_params_json(json: &str) -> Result<(), String> {
         .and_then(|rest| rest.strip_suffix('}'))
         .ok_or_else(|| "参数 JSON 不是单个扁平对象".to_string())?;
     let mut seen = vec![false; entries.len()];
-    if !body.trim().is_empty() {
-        for pair in body.split(',') {
-            let (key_raw, value_raw) = pair
-                .split_once(':')
-                .ok_or_else(|| format!("字段 `{}` 缺少冒号", pair.trim()))?;
-            let key = key_raw.trim().trim_matches('"');
-            let value = value_raw.trim();
-            let Some(position) = entries.iter().position(|(name, _)| *name == key) else {
-                return Err(format!("未知键 `{key}`"));
-            };
-            if seen.get(position).copied().unwrap_or(false) {
-                return Err(format!("重复键 `{key}`"));
-            }
-            if let Some(slot) = seen.get_mut(position) {
-                *slot = true;
-            }
-            let Some((_, expected)) = entries.get(position) else {
-                return Err(format!("键 `{key}` 越界"));
-            };
-            check_value(key, value, *expected)?;
+    for pair in body.split(',').filter(|pair| !pair.trim().is_empty()) {
+        let (key_raw, value_raw) = pair
+            .split_once(':')
+            .ok_or_else(|| format!("字段 `{}` 缺少冒号", pair.trim()))?;
+        let key = key_raw.trim().trim_matches('"');
+        let value = value_raw.trim();
+        let position = entries
+            .iter()
+            .position(|(name, _)| *name == key)
+            .ok_or_else(|| format!("未知键 `{key}`"))?;
+        let Some(slot) = seen.get_mut(position) else {
+            return Err(format!("键 `{key}` 越界"));
+        };
+        if *slot {
+            return Err(format!("重复键 `{key}`"));
         }
+        *slot = true;
+        let Some((_, expected)) = entries.get(position) else {
+            return Err(format!("键 `{key}` 越界"));
+        };
+        check_value(key, value, *expected)?;
     }
     for (position, (key, _)) in entries.iter().enumerate() {
         if !seen.get(position).copied().unwrap_or(false) {
@@ -196,32 +182,28 @@ pub fn verify_sim_params_json(json: &str) -> Result<(), String> {
 }
 
 fn check_value(key: &str, text: &str, expected: Param) -> Result<(), String> {
-    match expected {
-        Param::Int(want) => {
-            let got: i64 = text
-                .parse()
-                .map_err(|_| format!("键 `{key}` 不是整数：`{text}`"))?;
-            if got == want {
-                Ok(())
-            } else {
-                Err(format!("键 `{key}`：{got} != {want}"))
-            }
-        }
-        Param::F32(_) | Param::F64(_) => {
-            let got: f64 = text
-                .parse()
-                .map_err(|_| format!("键 `{key}` 不是浮点数：`{text}`"))?;
-            let want = expected.as_f64();
-            if !got.is_finite() || !want.is_finite() {
-                return Err(format!("键 `{key}` 不是有限数：`{text}`"));
-            }
-            let scale = want.abs().max(1.0e-12);
-            if (got - want).abs() <= 1.0e-6 * scale {
-                Ok(())
-            } else {
-                Err(format!("键 `{key}`：{got} 与 {want} 超出 1e-6 相对误差"))
-            }
-        }
+    if let Param::Int(want) = expected {
+        let got: i64 = text
+            .parse()
+            .map_err(|_| format!("键 `{key}` 不是整数：`{text}`"))?;
+        return if got == want {
+            Ok(())
+        } else {
+            Err(format!("键 `{key}`：{got} != {want}"))
+        };
+    }
+    let got: f64 = text
+        .parse()
+        .map_err(|_| format!("键 `{key}` 不是浮点数：`{text}`"))?;
+    let want = expected.as_f64();
+    if !got.is_finite() || !want.is_finite() {
+        return Err(format!("键 `{key}` 不是有限数：`{text}`"));
+    }
+    let scale = want.abs().max(1.0e-12);
+    if (got - want).abs() <= 1.0e-6 * scale {
+        Ok(())
+    } else {
+        Err(format!("键 `{key}`：{got} 与 {want} 超出 1e-6 相对误差"))
     }
 }
 
