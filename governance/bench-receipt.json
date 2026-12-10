@@ -1,22 +1,22 @@
 {
-  "git_head": "87b0bea1cb08744aec8dbf057f3d82d04a7fc76a",
+  "git_head": "46c46cf590380b20a9ce569e57e15c4bf60bdb5a",
   "mode": "safe-off",
-  "elf_sha256": "e8158a46f23c93f7",
+  "elf_sha256": "4c89d54acb236853",
   "pass": true,
-  "timestamp_utc": 1796730913,
+  "timestamp_utc": 1796885517,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-    "isr_last": 1130,
-    "isr_max": 1448,
-    "isr_overruns": 0,
-    "isr_budget": 4250,
-    "isr_count": 20016,
-    "adc_errors": 0,
-    "ovp": 0,
-    "calib_steps": 19996,
-    "calib_dropped": 0
-  },
-  "log": "D:/AI/ocra/mit-motor/wave2-prften-ccm-adc/.scratch/hil/bench.log"
+  "isr_last": 1156,
+  "isr_max": 1442,
+  "isr_overruns": 0,
+  "isr_budget": 4250,
+  "isr_count": 20016,
+  "adc_errors": 0,
+  "ovp": 0,
+  "calib_steps": 19996,
+  "calib_dropped": 0
+},
+  "log": "D:/STM32_LQY/Rust/mit-motor/.scratch/hil/bench.log"
 }
