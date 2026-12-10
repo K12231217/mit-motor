@@ -1,46 +1,25 @@
 //! 控制面采样窗分类与 `G_ctl` 3-of-3 / 2-of-3 加权投影。
-//!
-//! 与标定面 `G_cal` 物理分离：任何 2-of-3 重构样本必须显式标记，禁止进入标定器。
 
 use contracts::motor::protocol_types::PhaseCurrent;
 
 /// 三相低边采样窗有效性位图，顺序 A/B/C。
-///
-/// `valid[k] == true` 表示第 k 相占空比不高于门限，低边导通窗口足以完成 ADC 采样。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowMask {
-    /// 逐相窗口是否有效。
     pub valid: [bool; 3],
 }
 
 impl WindowMask {
-    /// 按 `duty[k] <= d_gate` 判定每一相的低边窗口。
-    ///
-    /// `NaN` 与门限比较恒为假，因此脏占空比落入无效窗口，不会被误判为可采样。
+    /// `duty[k] <= d_gate`；`NaN` 比较恒假，脏占空比落入无效窗口。
     pub fn from_duty(duty: [f32; 3], d_gate: f32) -> Self {
         let [a, b, c] = duty;
         Self {
             valid: [a <= d_gate, b <= d_gate, c <= d_gate],
         }
     }
-
-    /// 有效窗口数量，范围 0..=3。
     pub fn count(self) -> u8 {
         let [a, b, c] = self.valid;
-        let mut n = 0_u8;
-        if a {
-            n += 1;
-        }
-        if b {
-            n += 1;
-        }
-        if c {
-            n += 1;
-        }
-        n
+        u8::from(a) + u8::from(b) + u8::from(c)
     }
-
-    /// 由逐相有效性给出本拍采样类别。
     pub fn classify(self) -> SampleClass {
         let [a, b, c] = self.valid;
         match (a, b, c) {
@@ -53,47 +32,31 @@ impl WindowMask {
     }
 }
 
-/// 本拍采样窗类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleClass {
-    /// 三相窗口全部有效，样本可直接用于控制与标定。
     ThreeOfThree,
-    /// 仅两相窗口有效；`missing_phase` 是缺失相索引（0=A，1=B，2=C）。
-    TwoOfThree {
-        /// 缺失相索引，0=A，1=B，2=C。
-        missing_phase: u8,
-    },
-    /// 有效窗口不足两相，本拍不可用于控制。
+    TwoOfThree { missing_phase: u8 },
     Invalid,
 }
 
-/// 已分类的本拍相电流。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampledCurrent {
-    /// 数值化的三相电流，单位 A。
     pub current: PhaseCurrent,
-    /// 数值来源类别。
     pub class: SampleClass,
 }
 
 impl SampledCurrent {
-    /// 只有三相全采样本才允许进入标定器。
-    ///
-    /// 2-of-3 是由 KCL 补齐的派生值，结构上永远返回 `false`，给 `G_cal` 一道类型级屏障。
+    /// 2-of-3 是 KCL 派生的补齐值，结构上永远不可标定。
     pub fn is_calibratable(&self) -> bool {
         matches!(self.class, SampleClass::ThreeOfThree)
     }
 }
 
-/// 按 `duty[k] <= d_gate` 分类三相低边采样窗。
 pub fn classify_windows(duty: [f32; 3], d_gate: f32) -> SampleClass {
     WindowMask::from_duty(duty, d_gate).classify()
 }
 
-/// 控制面 `G_ctl` 重构。
-///
-/// `ThreeOfThree` 做零和 KCL 最小 L2 投影 `i_k' = i_k - (i_a + i_b + i_c) / 3`；
-/// `TwoOfThree` 用 `i_m = -(i_other1 + i_other2)` 补齐缺失相；`Invalid` 返回 `None`。
+/// 3-of-3 做零和最小 L2 投影 `i_k' = i_k − Σi/3`；2-of-3 用 KCL 补齐缺失相；`Invalid` 返回 `None`。
 pub fn reconstruct_ctl(measured: PhaseCurrent, class: SampleClass) -> Option<SampledCurrent> {
     let [ia, ib, ic] = [measured.a_amps, measured.b_amps, measured.c_amps];
     match class {
@@ -137,9 +100,7 @@ pub fn reconstruct_ctl(measured: PhaseCurrent, class: SampleClass) -> Option<Sam
 mod tests {
     use super::{classify_windows, reconstruct_ctl, SampleClass, SampledCurrent, WindowMask};
     use contracts::motor::protocol_types::PhaseCurrent;
-
     const D_GATE: f32 = 0.80;
-
     fn phase(a: f32, b: f32, c: f32) -> PhaseCurrent {
         PhaseCurrent {
             a_amps: a,
@@ -147,40 +108,30 @@ mod tests {
             c_amps: c,
         }
     }
-
     #[test]
     fn window_classification_counts_and_boundaries() {
-        assert_eq!(
-            classify_windows([0.1, 0.2, 0.3], D_GATE),
-            SampleClass::ThreeOfThree
-        );
-        // 恰好等于门限仍算有效。
-        assert_eq!(
-            classify_windows([D_GATE, D_GATE, D_GATE], D_GATE),
-            SampleClass::ThreeOfThree
-        );
-        assert_eq!(
-            classify_windows([0.1, 0.2, 0.9], D_GATE),
-            SampleClass::TwoOfThree { missing_phase: 2 }
-        );
-        assert_eq!(
-            classify_windows([0.1, 0.9, 0.2], D_GATE),
-            SampleClass::TwoOfThree { missing_phase: 1 }
-        );
-        assert_eq!(
-            classify_windows([0.9, 0.1, 0.2], D_GATE),
-            SampleClass::TwoOfThree { missing_phase: 0 }
-        );
-        assert_eq!(
-            classify_windows([0.1, 0.9, 0.9], D_GATE),
-            SampleClass::Invalid
-        );
-        assert_eq!(
-            classify_windows([0.9, 0.9, 0.9], D_GATE),
-            SampleClass::Invalid
-        );
+        let cases = [
+            ([0.1, 0.2, 0.3], SampleClass::ThreeOfThree),
+            ([D_GATE, D_GATE, D_GATE], SampleClass::ThreeOfThree),
+            (
+                [0.1, 0.2, 0.9],
+                SampleClass::TwoOfThree { missing_phase: 2 },
+            ),
+            (
+                [0.1, 0.9, 0.2],
+                SampleClass::TwoOfThree { missing_phase: 1 },
+            ),
+            (
+                [0.9, 0.1, 0.2],
+                SampleClass::TwoOfThree { missing_phase: 0 },
+            ),
+            ([0.1, 0.9, 0.9], SampleClass::Invalid),
+            ([0.9, 0.9, 0.9], SampleClass::Invalid),
+        ];
+        for (duty, expected) in cases {
+            assert_eq!(classify_windows(duty, D_GATE), expected);
+        }
     }
-
     #[test]
     fn nan_duty_is_never_a_valid_window() {
         assert_eq!(
@@ -189,7 +140,6 @@ mod tests {
         );
         assert_eq!(WindowMask::from_duty([f32::NAN; 3], D_GATE).count(), 0);
     }
-
     #[test]
     fn three_of_three_projects_onto_zero_sum_hyperplane_vs_f64() {
         let cases = [
@@ -224,7 +174,6 @@ mod tests {
             assert!(sum.abs() < 1e-5, "case ({a},{b},{c}) residual sum={sum}");
         }
     }
-
     #[test]
     fn two_of_three_reconstruction_matches_kcl_vs_f64() {
         let measured = phase(3.0, -1.0, 0.5);
@@ -254,7 +203,6 @@ mod tests {
             assert!(total.abs() < 1e-5, "missing {missing}: sum={total}");
         }
     }
-
     #[test]
     fn invalid_window_and_out_of_range_phase_are_rejected() {
         assert!(reconstruct_ctl(phase(1.0, 2.0, 3.0), SampleClass::Invalid).is_none());
@@ -264,24 +212,17 @@ mod tests {
         )
         .is_none());
     }
-
     #[test]
     fn only_three_of_three_is_calibratable() {
         let sample =
             |class| reconstruct_ctl(phase(1.0, -0.5, -0.5), class).map(|s| s.is_calibratable());
         assert_eq!(sample(SampleClass::ThreeOfThree), Some(true));
-        assert_eq!(
-            sample(SampleClass::TwoOfThree { missing_phase: 0 }),
-            Some(false)
-        );
-        assert_eq!(
-            sample(SampleClass::TwoOfThree { missing_phase: 1 }),
-            Some(false)
-        );
-        assert_eq!(
-            sample(SampleClass::TwoOfThree { missing_phase: 2 }),
-            Some(false)
-        );
+        for missing_phase in 0..3 {
+            assert_eq!(
+                sample(SampleClass::TwoOfThree { missing_phase }),
+                Some(false)
+            );
+        }
         assert_eq!(sample(SampleClass::Invalid), None);
         let direct = SampledCurrent {
             current: phase(0.0, 0.0, 0.0),

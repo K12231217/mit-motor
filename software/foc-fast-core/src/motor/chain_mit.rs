@@ -1,57 +1,36 @@
-//! SI 单位 MIT 阻抗控制律：`tau = kp * (theta_d - theta) + kd * (omega_d - omega) + tau_ff`。
-//!
-//! 全程使用国际单位制（rad、rad/s、N·m、A），不使用标幺（pu）。
+//! SI 单位 MIT 阻抗律：`tau = kp·(θd − θ) + kd·(ωd − ω) + tau_ff`。
 
 use crate::motor::service_math::clamp_symmetric;
 
-/// MIT 阻抗命令，全部为 SI 单位。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MitCommand {
-    /// 目标关节角，单位 rad。
     pub theta_des_rad: f32,
-    /// 目标关节角速度，单位 rad/s。
     pub omega_des_rad_s: f32,
-    /// 位置刚度，单位 N·m/rad。
     pub kp_nm_per_rad: f32,
-    /// 速度阻尼，单位 N·m·s/rad。
     pub kd_nm_s_per_rad: f32,
-    /// 前馈力矩，单位 N·m。
     pub tau_ff_nm: f32,
 }
 
-/// MIT 阻抗反馈量，全部为 SI 单位。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MitFeedback {
-    /// 当前关节角，单位 rad。
     pub theta_rad: f32,
-    /// 当前关节角速度，单位 rad/s。
     pub omega_rad_s: f32,
 }
 
-/// MIT 阻抗输出限幅与力矩—电流换算常数。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MitLimits {
-    /// 力矩绝对值上限，单位 N·m。
     pub max_torque_nm: f32,
-    /// 力矩常数，单位 N·m/A，必须为正。
     pub kt_nm_per_a: f32,
-    /// q 轴电流绝对值上限，单位 A。
     pub max_iq_amps: f32,
 }
 
-/// MIT 阻抗律输出。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MitOutput {
-    /// 限幅后的关节力矩，单位 N·m。
     pub tau_nm: f32,
-    /// 换算并限幅后的 q 轴电流参考，单位 A。
     pub iq_ref_amps: f32,
 }
 
-/// 纯 MIT 阻抗律：非有限输入、非法限幅或负刚度/阻尼返回 `None`。
-///
-/// 力矩先夹到 `[-max_torque_nm, +max_torque_nm]`，再按 `kt_nm_per_a` 换成 q 轴电流，
-/// 最后夹到 `[-max_iq_amps, +max_iq_amps]`。两步都只做显式比较，不调用 `f32::clamp`。
+/// 力矩先夹到 `±max_torque_nm`，再除 `kt` 换成 q 电流并夹到 `±max_iq_amps`。
 pub fn mit_impedance(cmd: MitCommand, fb: MitFeedback, lim: MitLimits) -> Option<MitOutput> {
     if !cmd.theta_des_rad.is_finite()
         || !cmd.omega_des_rad_s.is_finite()
@@ -74,7 +53,6 @@ pub fn mit_impedance(cmd: MitCommand, fb: MitFeedback, lim: MitLimits) -> Option
     {
         return None;
     }
-
     let tau_raw = cmd.kp_nm_per_rad * (cmd.theta_des_rad - fb.theta_rad)
         + cmd.kd_nm_s_per_rad * (cmd.omega_des_rad_s - fb.omega_rad_s)
         + cmd.tau_ff_nm;
@@ -89,7 +67,6 @@ pub fn mit_impedance(cmd: MitCommand, fb: MitFeedback, lim: MitLimits) -> Option
 #[cfg(test)]
 mod tests {
     use super::{mit_impedance, MitCommand, MitFeedback, MitLimits};
-
     fn command(theta: f32, omega: f32, kp: f32, kd: f32, tau_ff: f32) -> MitCommand {
         MitCommand {
             theta_des_rad: theta,
@@ -99,14 +76,12 @@ mod tests {
             tau_ff_nm: tau_ff,
         }
     }
-
     fn feedback(theta: f32, omega: f32) -> MitFeedback {
         MitFeedback {
             theta_rad: theta,
             omega_rad_s: omega,
         }
     }
-
     fn limits(max_tau: f32, kt: f32, max_iq: f32) -> MitLimits {
         MitLimits {
             max_torque_nm: max_tau,
@@ -114,13 +89,11 @@ mod tests {
             max_iq_amps: max_iq,
         }
     }
-
     const STD: MitLimits = MitLimits {
         max_torque_nm: 20.0,
         kt_nm_per_a: 0.5,
         max_iq_amps: 40.0,
     };
-
     #[test]
     fn unclamped_law_matches_f64_reference() {
         let cases = [
@@ -153,12 +126,11 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn torque_and_current_limits_saturate_symmetrically() {
+        let fb = feedback(0.0, 0.0);
         let positive = command(10.0, 0.0, 100.0, 0.0, 0.0);
         let negative = command(-10.0, 0.0, 100.0, 0.0, 0.0);
-        let fb = feedback(0.0, 0.0);
         assert_eq!(
             mit_impedance(positive, fb, STD),
             Some(super::MitOutput {
@@ -173,27 +145,28 @@ mod tests {
                 iq_ref_amps: -40.0
             })
         );
-
-        // 力矩未触顶但电流限幅更紧：先换算再夹电流。
-        let tight_iq = limits(100.0, 0.5, 5.0);
-        let Some(out) = mit_impedance(command(1.0, 0.0, 10.0, 0.0, 0.0), fb, tight_iq) else {
+        let Some(out) = mit_impedance(
+            command(1.0, 0.0, 10.0, 0.0, 0.0),
+            fb,
+            limits(100.0, 0.5, 5.0),
+        ) else {
             panic!("valid case rejected");
         };
         assert_eq!(out.tau_nm, 10.0);
         assert_eq!(out.iq_ref_amps, 5.0);
     }
-
     #[test]
     fn zero_torque_limit_collapses_output_to_zero() {
-        let zero = limits(0.0, 0.5, 10.0);
-        let Some(out) = mit_impedance(command(3.0, 0.0, 5.0, 0.0, 1.0), feedback(0.0, 0.0), zero)
-        else {
+        let Some(out) = mit_impedance(
+            command(3.0, 0.0, 5.0, 0.0, 1.0),
+            feedback(0.0, 0.0),
+            limits(0.0, 0.5, 10.0),
+        ) else {
             panic!("zero limit must still be valid");
         };
         assert_eq!(out.tau_nm, 0.0);
         assert_eq!(out.iq_ref_amps, 0.0);
     }
-
     #[test]
     fn illegal_limits_and_negative_gains_are_rejected() {
         let fb = feedback(0.0, 0.0);
@@ -205,7 +178,6 @@ mod tests {
         assert!(mit_impedance(command(0.0, 0.0, -1.0, 0.1, 0.0), fb, STD).is_none());
         assert!(mit_impedance(command(0.0, 0.0, 1.0, -0.1, 0.0), fb, STD).is_none());
     }
-
     #[test]
     fn non_finite_inputs_are_rejected() {
         let fb = feedback(0.0, 0.0);

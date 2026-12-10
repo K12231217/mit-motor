@@ -1,12 +1,9 @@
-//! 状态 × 事件迁移矩阵的全表穷举测试。
-
 use super::*;
 use contracts::joint::protocol_faults::FaultCode;
 use contracts::{CalibPayload, Cmd, DqTarget};
 
 use crate::motor::config_policy as policy;
 
-/// 覆盖全部 6 个变体；`Calibrating` 另按步骤单独遍历。
 const ALL_STATES: [MotorState; 7] = [
     MotorState::BootCheck,
     MotorState::Idle,
@@ -46,7 +43,6 @@ fn payload() -> CalibPayload {
     }
 }
 
-/// 事件的代表样本：每个变体至少一次，`SetMode` 覆盖全部 6 个模式。
 fn events() -> std::vec::Vec<SysEvent> {
     let mut out = std::vec![
         SysEvent::SelfTestPassed,
@@ -109,7 +105,6 @@ fn action_always_matches_the_resulting_state() {
                     MotorState::Calibrating(step) => calib_step_action(step),
                     MotorState::Bench => LoopAction::OpenLoop,
                     MotorState::ClosedLoop => LoopAction::Current,
-                    // `BootCheck` 只能由复位进入，迁移不许回到它。
                     MotorState::BootCheck => panic!("{state:?} + {evt:?} 回到了 BootCheck"),
                 };
                 assert_eq!(action, want, "{state:?} + {evt:?} → {next:?}");
@@ -127,7 +122,6 @@ fn closed_loop_requires_a_calibration_record() {
         step(idle, run, true),
         Ok((MotorState::ClosedLoop, LoopAction::Current))
     );
-    // 台架同样受档案约束：注入也要能进闭环才有意义。
     let bench = MotorState::Bench;
     assert_eq!(step(bench, run, false), Err(Reject::NotCalibrated));
     assert_eq!(
@@ -150,7 +144,6 @@ fn running_never_switches_to_calibration_or_bench() {
             "{cmd:?}"
         );
     }
-    // 中止后回到空闲，档案不动，因此可以直接再进闭环。
     assert_eq!(
         step(busy, SysEvent::Cmd(Cmd::SetMode(Mode::Standby)), true),
         Ok((MotorState::Idle, LoopAction::Coast))
@@ -193,7 +186,6 @@ fn calib_steps_advance_once_and_stop_at_c6() {
     }
 }
 
-/// 进入标定即为 C0：不得开波；C5→C6 的推进同样回到 Coast。C1–C5 才允许开环。
 #[test]
 fn calibration_never_opens_the_bridge_at_c0_or_c6() {
     assert_eq!(
@@ -235,8 +227,6 @@ fn calibration_never_opens_the_bridge_at_c0_or_c6() {
             "{now:?} → {next:?}"
         );
     }
-
-    // 重复下发 Calibrate 只保持当前步：C0/C6 仍必须 Coast。
     for now in [CalibStep::C0Zero, CalibStep::C6Freeze] {
         assert_eq!(
             step(
@@ -288,12 +278,10 @@ fn clearing_a_fault_needs_the_full_quiet_window() {
         ),
         Ok((MotorState::Idle, LoopAction::Coast))
     );
-    // 裸命令没有窗口证据，一律拒绝：清故障只认监管者投递的事件。
     assert_eq!(
         step(faulted, SysEvent::Cmd(Cmd::ClearFault), true),
         Err(Reject::UnroutedClearFault)
     );
-    // 清故障不改档案：窗口满足后仍可直接进闭环。
     assert_eq!(
         step(
             MotorState::Idle,
@@ -341,7 +329,6 @@ fn self_test_result_is_accepted_only_at_boot() {
 
 #[test]
 fn every_state_and_reject_is_reachable_and_boot_is_not() {
-    // 状态可达性走闭包：Calibrating(C6) 只能由 C5 推进一步得到，单步扫描看不到它。
     let mut frontier = std::vec::Vec::new();
     let mut reached = std::vec::Vec::new();
     frontier.push(MotorState::BootCheck);
@@ -368,8 +355,6 @@ fn every_state_and_reject_is_reachable_and_boot_is_not() {
         }
         assert!(reached.contains(&want), "{want:?} 从 BootCheck 不可达");
     }
-
-    // 每个拒绝原因都必须有一条真实路径产生它，否则就是死变体。
     let mut rejects = std::vec::Vec::new();
     for state in ALL_STATES {
         for evt in events() {

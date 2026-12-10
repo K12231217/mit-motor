@@ -1,4 +1,4 @@
-//! 20 kHz 电机快环纯算子与确定性无 libm 数学原语。
+//! 20 kHz 电机快环纯算子。
 
 pub mod chain_current;
 pub mod chain_fast;
