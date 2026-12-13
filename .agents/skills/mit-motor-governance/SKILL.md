@@ -57,6 +57,7 @@ description: >
 2. **最小公开面**：无跨 crate 调用用 `pub(crate)`；不加 `#[allow(...)]`（I8 拦截）、不加 `static mut`/`dyn`（I9 拦截）、不在热路径引入 `f32::clamp` 等隐式 `do_panic` 分支（`audit` 拦截）。
 3. **单一所有权与量纲**：每份可变状态单一写者；物理量保留量纲后缀（`_us/_rad/_amps/_v/_raw/_lsb`）；数值常量与引脚绝不复制到文档。
 4. **独立自包含**：四个 workspace（`firmware` / 根 / `xtask` / `bsp`）均能独立 `--locked` 通过 `check`/`clippy`/`doc`。
+5. **认知复杂度治理**：普通生产函数目标 `≤10`，`>15` 进入人工审查，`>20` 由 CI 原生 `clippy::cognitive_complexity` 硬阻断（阈值真源 `governance/clippy.toml`）。严禁为降指标修改 Tier-1 冻结路径、FOC 热路径或安全保护逻辑，严禁引入无意义的 helper/wrapper/抽象层。
 
 ## 4. 一键编排（`cargo xtask orchestrate`）
 
