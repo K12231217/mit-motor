@@ -1,0 +1,14 @@
+software/bsp/src/motor/bus_comp.rs
+  h_e11b342b44f5f6 33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9df9d401834ebecc49a3029ebc480f0ee53d7b8b",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
