@@ -10,7 +10,7 @@
 
 | # | 不变量 | 检查 |
 |---|---|---|
-| I1 | 依赖单向：`{contracts} ← {bsp, system, algorithms} ← app` | `cargo xtask arch`：直接依赖白名单 + 传递黑名单覆盖 `contracts` / `algorithms` / `bsp` |
+| I1 | 固件装配依赖 BSP 与纯计算层；算法可依赖 `foc-fast-core`，纯计算层不得依赖 BSP | `cargo xtask arch` 依赖白名单与传递黑名单见 §9 |
 | I2 | `unsafe` 只出现在 `software/bsp/src/**` 与 `software/app/src/{fault,sections}.rs` | `cargo xtask arch`：扫 `contracts`/`algorithms`；其余 crate 根写 `#![forbid(unsafe_code)]` |
 | I3 | 无堆：链接产物无 `__rust_alloc` | `cargo xtask arch`：`llvm-nm` 扫 release ELF |
 | I4 | 20 kHz 路径只由硬件事件驱动，**不含 `await`/`defmt`/锁/解包** | `cargo xtask arch`：扫 `firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体 |
@@ -42,6 +42,30 @@
 - **推导顺序**：先答 layer → domain → role → owner，再拼 ID；ID 已存在就是同一个模块，
   不允许再起第二个名字。新模块的目录名必须用 ID 的 `<role>_<qualifier>` 形式；存量按注册表迁移。
 
+#### 新增代码一眼落点速查表
+
+Rust 路径相对 `software/`。先按职责选行，再查 §1.2 的 owner 与 contract。单元格中的任务是运行时写者，路径锁决定谁能改源码。
+
+| 新增职责 | 唯一首选落点 | 写者或维护者 | 路径锁与验收 |
+|---|---|---|---|
+| 协议、跨层值类型 | `contracts/src/<domain>/protocol_*`，帧布局归 `protocol_icd`，换算归 `protocol_wire` | Adjudicator 定契约，值无状态 | Tier-2，`arch`、`test` |
+| 硬件事实、系统预算 | `contracts/src/motor/config_hw.rs`、`contracts/src/joint/config_budget.rs` 各管一类 | Adjudicator | Tier-2，物理不变量变更交 Owner |
+| 电机铭牌、策略阈值 | `algorithms/src/motor/config_motor.rs`、`config_policy.rs` 分管 | 模块沙盒，编译期只读 | 业务，`tier` |
+| 快环算子 | `foc-fast-core/src/motor/chain_*` | `current` 持有环状态 | 业务，`audit`、`stack` |
+| 算法状态机 | `algorithms/src/joint/service_fsm`；编码器与增益估计分属 `motor/service_encoder`、`service_gate` | FSM 与增益归 `calib`，编码器归 `ctrl` | 业务，`arch`、`test` |
+| 安全锁存与授权 | `motor-safety/src/motor/service_safety.rs` | `current` 判原始故障，`calib` 持许可发布 | 业务，`audit`、`stack` |
+| 外设与寄存器 | `bsp/src/<domain>/bus_*` | §4 的外设 owner | Tier-1 冻结，交 Owner |
+| RTIC 任务与资源装配 | `firmware/src/bin/main.rs` | `init` 分配，§6 各任务单写 | 业务，`arch`、`tier` |
+| Rust 主机仿真 | `sim-replay/src/` | 仿真实例持有状态 | 注册表外，`test` |
+| Oracle 测试 | 模块内 `tests.rs`，跨库回放归 `sim-replay/tests/tests.rs` | Adjudicator | Tier-2，`test`；`physics_anchors.rs` 为 Tier-1 |
+| MATLAB 开关模型 | 仓库根 `simulation/scripts/build_switch_drive.m`，工况归 `run_switch_cases.m` | 模型维护者 | 注册表外，黄金 CSV 用主机回放复核 |
+| 门禁与检查器自测 | `xtask/src/` 对应检查器 | Owner 裁决门禁变更 | Tier-2，`test`、`verify`，注册表外 |
+
+`contracts`、`foc-fast-core`、`algorithms`、`motor-safety`、`bsp`、`firmware` 受 H4/H6 检查。沿用现有模块时复用其路径覆盖，新模块在 §1.2 登记一次，运行 `cargo xtask hygiene`。`sim-replay` 不入表，仍受 Oracle 文件锁约束。
+业务实现限获准的生产沙盒，运行 `cargo xtask sandbox-check`。集成跑 `cargo xtask verify`，Tier B 指纹变化须复核 H3 台架回执。路径锁以 [policy.json](../governance/policy.json) 为准。
+
+`simulation/params/wk4310h.json` 保留历史 500 ns 死区工况。硬件对齐以 `config_hw::PWM_DEADTIME_NS` 和 ADR-20 为准，主机测试仅在内存修正该字段再核对其余参数。
+
 ### 1.2 模块注册表（机器校验）
 
 `software/xtask` 是 host 工具，不在注册表内：四轴 layer 闭集没有 `tool`，它不是发货固件的一部分。
@@ -59,7 +83,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.joint.protocol_wire` | `software/contracts/src/joint/protocol_wire.rs` | `lib` | impl | 线协议与内部类型换算的唯一入口；无策略 |
 | `lib.joint.protocol_events` | `software/contracts/src/joint/protocol_events.rs` | `lib` | impl | 队列事件与命令；单写者 |
 | `lib.joint.protocol_faults` | `software/contracts/src/joint/protocol_faults.rs` | `lib` | impl | 状态字位域；纯函数 |
-| `lib.joint.protocol_snapshot` | `software/contracts/src/joint/protocol_snapshot.rs` | `lib` | impl | seqlock；每个方向单写者 |
+| `lib.joint.protocol_snapshot` | `software/contracts/src/joint/protocol_snapshot.rs` | `lib` | impl | seqlock；每槽单写者；`GainSnapshot` 当前未接线 |
 | `lib.joint.protocol_fsm` | `software/contracts/src/joint/protocol_fsm.rs` | `lib` | impl | 状态机类型；不含迁移规则 |
 | `lib.motor.protocol_trust` | `software/contracts/src/motor/protocol_trust.rs` | `lib` | impl | Trust 枚举；Unknown=0 |
 | `lib.motor.protocol_types` | `software/contracts/src/motor/protocol_types.rs` | `lib` | impl | 物理量与定点类型；无策略 |
@@ -69,15 +93,15 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.joint.config_budget` | `software/contracts/src/joint/config_budget.rs` | `lib` | impl | 系统预算；只读 |
 | `lib.joint.service_contracts` | `software/contracts/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `bsp.motor.service_clock` | `software/bsp/src/motor/service_clock.rs` | `init` | impl | HSE 16M/PLL 170M 配置与读回；不匹配进 fault |
-| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 20 kHz/500 ns；emergency_moe_off；enable 检查 nFAULT 与 BIF |
+| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 死区见 `config_hw::PWM_DEADTIME_NS` / ADR-20；emergency_moe_off；enable 检查 nFAULT 与 BIF |
 | `bsp.motor.bus_comp` | `software/bsp/src/motor/bus_comp.rs` | `init` | impl | COMP6(PB11)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE=1+SYSCFG_CFGR2 与 BIF 清除门 |
 | `bsp.motor.bus_adc` | `software/bsp/src/motor/bus_adc.rs` | `current @8` | impl | ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫；超时返 Err |
 | `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `ctrl @4` | impl | SPI1 总线唯一所有者；1 kHz 软件片选读 3 字节，只搬字节，不判帧 |
-| `bsp.motor.bus_can` | `software/bsp/src/motor/bus_can.rs` | `can @5` | impl | FDCAN1→SIT3051TK：Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；精确 ID 过滤 |
+| `bsp.motor.bus_can` | `software/bsp/src/motor/bus_can.rs` | `can @5` | impl | 当前未接线；FDCAN1→SIT3051TK：Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；精确 ID 过滤 |
 | `bsp.motor.service_dwt` | `software/bsp/src/motor/service_dwt.rs` | `current @8` | impl | DWT CYCCNT；先开 DCB.TRCENA，再使能计数器 |
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
 | `bsp.motor.service_trace` | `software/bsp/src/motor/service_trace.rs` | `current @8` | impl | PB6/PB7 TP_SYNC、DAC1 残差/冻结；无锁无日志 |
-| `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `init` | impl | bank 2 标定槽读/擦/写与 UID（`BKER=1` + bank 内页号，`CALIB_WRITE_ENABLED=true`） |
+| `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `init` | impl | 当前未接线；bank 2 标定槽读/擦/写与 UID（`BKER=1` + bank 内页号，`CALIB_WRITE_ENABLED=true`） |
 | `bsp.motor.service_ccm` | `software/bsp/src/motor/service_ccm.rs` | `init` | impl | `.ccmram` LMA→VMA 搬运；启动期一次性、字对齐、dsb+isb |
 | `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | scaffold | Board 单实例；构造后 move 移交 |
 | `lib.motor.service_gate` | `software/algorithms/src/motor/service_gate` | `calib @2` | impl | GainGate 唯一写者；组窗不写主窗 |
@@ -97,14 +121,14 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.motor.service_math` | `software/foc-fast-core/src/motor/service_math.rs` | `lib` | impl | 无 libm 数值；纯函数 |
 | `lib.motor.service_safety` | `software/motor-safety/src/motor/service_safety.rs` | `safety @8` | impl | S-Plane 私有令牌/锁存/双缓冲标定库；只依赖 contracts |
 | `lib.joint.service_user` | `software/algorithms/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
-| `app.motor.task_bringup` | `software/firmware/src/bin/main.rs` | `bringup` | impl | S0 探针；单 Board owner；无电机输出 |
-| `app.motor.service_trace` | `software/firmware/src/bin/trace/mod.rs` | `current @8` | impl | 20 kHz 预/后触发录波环；原子槽单写者，锁存后只读 |
+| `app.motor.task_bringup` | `software/firmware/src/bin/main.rs` | `bringup` | impl | RTIC 装配与任务入口；默认关断，HIL 边界见 §6 |
+| `app.motor.service_trace` | `software/firmware/src/bin/trace/mod.rs` | `current @8` | impl | `RawTraceFrame` 黑匣子；`current` 写槽，冻结与封存分工见 §3.4 |
 <!-- module-registry:end -->
 
 ## 2. 工作区与文件树
 
 **目录与 crate 同名，不再使用数字前缀**。Rust 标识符不能以数字开头，数字前缀本来就是历史包袱；
-现行 crate 根：`software/contracts/`、`software/algorithms/`、`software/bsp/`、`software/firmware/`。
+现行 crate 根见下方 workspace 清单。
 `software/system/` 与 `software/app/` 是目标位，落地后按同一规则命名。
 
 ```toml
@@ -112,7 +136,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 [workspace]
 resolver = "2"
 members = [
-    "software/contracts", "software/foc-fast-core", "software/algorithms", "software/motor-safety",
+    "software/contracts", "software/foc-fast-core", "software/algorithms", "software/motor-safety", "software/sim-replay",
 ]                                                                                        # system/app 落地后再加入
 exclude = ["software/firmware", "software/xtask", "software/bsp"]         # 独立 thumb / host 工具 workspace
 ```
@@ -146,7 +170,7 @@ software/bsp/                  # 唯一 unsafe 层（包名 bsp）[clock/pwm/adc
   src/motor/service_dwt.rs     #   CYCCNT 计时与剖面（先 DCB.TRCENA）
   src/motor/service_timebase.rs#   TIM5 @1 MHz；defmt 时间戳
   src/motor/service_trace.rs  #   PB6/PB7 TP_SYNC + DAC1_OUT1/2 遥测
-  src/motor/service_calib.rs  #   bank 2 标定槽读取/UID；写路径暂关（页号映射待确认）
+  src/motor/service_calib.rs  #   标定槽读写与 UID，当前未接线
   src/motor/service_ccm.rs    #   .ccmram LMA→VMA 搬运（启动期一次性；dsb+isb）
   src/motor/bus_dma.rs         #   [计划] 3 通道搬运与完成序
   src/motor/bus_can.rs         #   FDCAN1→SIT3051TK：PA11/PA12 AF9、Classic CAN 1 Mbit/s、8 B
@@ -160,7 +184,7 @@ software/system/               # 服务层（包名 system）[未建]，forbid(u
   src/log.rs            #   try_log：无锁环，满则丢；flush 只在最低优先级
   src/time.rs           #   TIM5 @1 MHz + 64 位溢出扩展（TIM2 归 embassy 时基）
   src/queue.rs          #   事件/指令/日志队列封装（容量来自 contracts）
-  src/trace.rs          #   [计划] Snapshot → TraceFrame 打包（含 flags 位；当前实现见 firmware/src/bin/trace/mod.rs）
+  src/trace.rs          #   [计划] Snapshot → RawTraceFrame 打包（含 flags 位；当前实现见 firmware/src/bin/trace/mod.rs）
   src/watchdog.rs       #   通信中断 > 20 ms 停机
 
 > T-014 先把 TIM5/DWT/trace 放在 `bsp.motor.*` 与 `firmware/src/bin/trace`；`system` 建后迁移，不复制两份。
@@ -224,23 +248,21 @@ software/app/                  # 装配（包名 app，bin）[未建]
 
 software/firmware/               # 现有固件（独立 workspace，单 bin main；app 层未建前的宿位）
   src/bin/main.rs       #   20 kHz current task + 初始化装配 + RTT 监视（HIL 已过）
-  src/bin/trace/mod.rs  #   TraceFrame 16 B + 512/1536 预/后触发环 + stride + DATA 行
+  src/bin/trace/mod.rs  #   RawTraceFrame 黑匣子，布局见 §7
 ```
 
-> **一处修正**：async 任务的**外壳**放 `software/app/src/joint/task_io.rs`，业务函数放 `algorithms`。
-> 若把 `#[embassy_executor::task]` 写进 `algorithms`，`algorithms` 就依赖了执行器，I1 与 I2 同时破。
+> RTIC 任务外壳放在 `software/firmware/src/bin/main.rs`，纯算法不依赖执行器。
 
 ## 3. `contracts`：三个模块的分工
 
 ### 3.1 `snapshot.rs` —— 快环↔慢环的唯一通道
 
-三个视图共用一份 `Snapshot<V, N>` 槽（下行 N=16，上行拆成 Cmd N=6 与 Gain N=8 以保住单写者），
-**只有一个写者**，方向由优先级决定：
+各视图复用私有 `Snapshot<V, N>` 实现，各有独立槽与单一写者。
 
 | 方向 | 写者 | 读者 | 读者代价 |
 |---|---|---|---|
-| 下行（电流环 → 慢环）| `current_loop` @8 | can/calib/io @1–5 | 被写者抢占 → seq 重试，最多 4 次 |
-| 上行（慢环 → 电流环）| `calib`/`can` @2–5 | `current_loop` @8 | 写者被抢占 → 读失败，用上一拍设定值 |
+| `FastSnapshot` | `current @8` | `monitor @1` | `read_retry`，重试预算见 `config_budget` |
+| `CmdSnapshot` | `ctrl @4` | `current @8` | `read_once`，失败沿用上一拍并检查新鲜度 |
 
 协议（`V` 按 `[AtomicU32; N]` 存储，**全程安全代码**，因此 `contracts` 能保持 `forbid(unsafe_code)`）：
 
@@ -325,25 +347,8 @@ pub const TRC_Q: usize = 8;
 
 ### 3.3 跨层接口 —— 具体类型 + enum，不做运行时分发
 
-设备族在本板是封闭的：一种桥（MP6540HA）、一种编码器（MT6701）。整机三类电机
-（RM/DM/UT）同样按 enum 分派，不写成通用库。驱动对象只有一个主人：`bsp::init()`
-构造，move 进 `app`；`algorithms` 只收定长数据与具体算法类型（AGENTS §1.1 MECH-01/02）。
-
-```rust
-/// 构造点产出确定已初始化的具体类型；热路径不查 Option。
-pub struct Board { pub pwm: Pwm, pub adc: Adc, pub can: Can }
-
-/// 多实现只在编译期封闭的枚举里切换。
-pub enum Motor { Rm(RmMotor), Dm(DmMotor), Ut(UtMotor) }
-
-impl Board {
-    pub fn start(&mut self) { /* -> () */ }
-    pub fn set_duty(&mut self, d: Duty) { /* d 已在构造点夹限 */ }
-}
-```
-
-`algorithms` 只依赖 `contracts`；需要硬件时由 `app` 把 `&mut Board` 传进去，单板单实例，
-最多一个泛型参数，禁 trait object。`Snapshot<T>` 是跨任务唯一的最新值通道（PRE-04）。
+`firmware/src/bin/main.rs` 的 `init` 装配 BSP 资源并按 RTIC 任务移交。`Board` 仍为 scaffold。
+固件调用 BSP 搬运原始数据，向 `algorithms` 传定长值和算法状态。后者仅依赖 `contracts` 与 `foc-fast-core`，不持有板级资源。
 
 ### 3.4 诊断通道（ADR-16）
 
@@ -354,16 +359,17 @@ impl Board {
 3. 在模块注册表登记 owner 与 contract；
 4. 丢失是可接受语义：计数用原子自增，环形用覆盖最旧，不假装无损。
 
-现行实例：`app.motor.service_trace`（`software/firmware/src/bin/trace/mod.rs`，2048×16 B 环）
-与 `ISR_COUNT`/`ISR_CYCLES`/`ADC_ERRORS` 三个 `AtomicU32`（`software/firmware/src/bin/main.rs`）。
-它们不参与控制决策；一旦有读者拿它做控制，就必须迁回 `Snapshot`。
+`firmware/src/bin/trace/mod.rs` 的黑匣子布局见 §7。`init` 调用 `init_or_recover` 恢复或初始化；
+运行期仅 `current @8` 用 `push` 写帧，遇冻结原因转入 `FREEZE_PENDING` 并停止追加。
+`calib @2` 与 `monitor @1` 可调用 `seal_if_pending` 完成 CRC 封存。异常路径由 panic 或 HardFault
+调用 `freeze_from_fault` 直接封存并标记可能撕裂的在途帧。诊断数据不回灌控制。
 
 ## 4. `bsp`：所有权表与 unsafe 白名单
 
 | 外设 | 归属 | 理由 |
 |---|---|---|
 | TIM1 / ADC1-3 / PWM GPIO | **只有 bsp 碰**，走裸寄存器 | 20 kHz 热路径，不许经过 HAL 的动态检查 |
-| SPI1（双 MT6701 片选） | 只有 bsp 碰，内部用 embassy-stm32 | `calib @2` 1 kHz 读取；帧判据在 `algorithms` |
+| SPI1（双 MT6701 片选） | 只有 bsp 碰，内部用 embassy-stm32 | `ctrl @4` 1 kHz 读取；帧判据在 `algorithms` |
 | FDCAN1（PA11/PA12，SIT3051TK） | 只有 `bsp::motor::bus_can` 碰，走裸 PAC | Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；类型不外泄 |
 | USART3 / USB | 未启用（USART3 本季不用、本板无 USB 连接器） | — |
 | RCC / PWR | embassy 配，bsp **读回校验** | 时钟树只能一个主人 |
@@ -399,12 +405,10 @@ impl Board {
 | prio | 任务 | 绑定 | 周期 | 预算 |
 |---|---|---|---|---|
 | 8 | `current` | TIM1_UP（现）/ ADC 完成（DMA 为规划） | 50 µs | ≤25 µs（含快照发布 <0.5 µs）|
-| 7 | `nfault` | EXTI（nFAULT PC8；**本板无 TIM1_BRK**） | 异步 | ≤2 µs（只锁存）|
-| 5 | `can` | FDCAN1_IT0 | 帧驱动 | ≤10 µs |
+| 5 | `can`（计划） | FDCAN1_IT0 | 当前未接线 | — |
 | 4 | `ctrl` | 软件 dispatcher | 1 ms | SPI1 读帧 + 帧判据 + 速度 + MIT；单写 `ENC`/`CMD` 快照 |
 | 2 | `calib` | 软件 dispatcher | 1 ms 轮询 | TLS SVD/状态机/监督器；剩余预算 |
-| 1 | `io` | executor，常驻 | 事件驱动 | 仅冷路径 |
-| idle | **不可达** | — | — | WFE 在 executor 内部完成 |
+| 1 | `monitor` | 软件 dispatcher | 慢速 | 诊断读取与待封存检查 |
 
 当前固件把 `Supervisor::poll` 放在 `calib @2` 的 1 ms 节拍里：`TaskId::Current`
 心跳取自 `current @8` 发布的 TIM5 时间戳，`TaskId::Can` 心跳取自 `ctrl @4` 的
@@ -419,14 +423,15 @@ impl Board {
 20 kHz ISR 只 `read_once` 并做 ≤5 ms 的线性外推，不做 SPI、速度或 MIT；`FastSnapshot`
 按 1 kHz 抽帧发布，发布成本计入最终的 DWT `elapsed`。
 
-上电顺序（`init.rs`，失败一律进 fault dump 而不是"继续跑"）：
-`RCC 读回校验 → DWT → UART（能喷字）→ 保留段 magic/CRC → 自检 S0–S5 → TIM1/ADC/DMA → 使能`
+默认 Release 未启用 HIL feature，`init` 不调用 `pwm.enable()`，桥保持关断。
+仅台架构型可选 `hil-enable-zero`（零调制）或 `hil-open-loop`（开环），两者编译期互斥。
+使能仍须满足唤醒、母线与故障检查，具体条件见 `firmware/src/bin/main.rs` 的 `init`。
 
 ## 7. 段与保留区
 
 | 区 | 位置 | 内容 | 大小 |
 |---|---|---|---|
-| 录波环 | `.bss`（现） | `TraceFrame[2048]`（16 B/帧）；`.uninit` 预置方案已裁决取消 | 32 KiB |
+| 黑匣子 | `.uninit.blackbox` | `RawTraceFrame` 环与头，见 `Blackbox` 布局断言 | `BLACKBOX_FRAMES`（1024 × 12 B）+ 32 B 头 |
 | `.uninit.log` | SRAM2 +16K | [计划] `LogEntry[512]`（12 B/条）| 6 KB |
 | `.uninit.magic` | SRAM2 +22K | [计划] magic + 版本 + CRC | 256 B |
 | BKPR0..15 | RTC 备份寄存器 | [计划] 标定摘要（定点零位/增益、板 UID、OVP 实测点）| 64 B |
@@ -435,15 +440,10 @@ impl Board {
   要掉电保存只能写 flash（20 ms，不能进 fault handler，只能重启后回写）。
 - 写 BKPR 前必须 `PWR->CR1 |= DBP`；冷启动时 magic/CRC 不匹配即视为无效并清零。
 
-## 8. 三个数字契约（编译期锁死）
+## 8. 布局契约（编译期锁死）
 
-```rust
-const _: () = assert!(size_of::<FastView>() == 64);
-const _: () = assert!(size_of::<TraceFrame>() == 16);
-const _: () = assert!(size_of::<Event>() <= 32);
-```
-
-任何字段改动都会**编译失败**——这是"给 AI 填空"最有效的一道锁。
+快照布局见 `contracts/src/joint/protocol_snapshot.rs`，事件见 `protocol_events.rs`，
+`RawTraceFrame` 和 `Blackbox` 大小见 `firmware/src/bin/trace/mod.rs` 的 `size_of` 断言。
 
 ## 9. 检查手段（唯一实现：`software/xtask/src/checks.rs`）
 
@@ -452,7 +452,7 @@ const _: () = assert!(size_of::<Event>() <= 32);
 
 | # | 实现 | 扫描范围 |
 |---|---|---|
-| I1 | `check_deps` | `contracts` / `foc-fast-core` / `algorithms` / `motor-safety` / `bsp` 的直接依赖白名单与传递黑名单；三个纯 crate 互不依赖 |
+| I1 | `check_deps` | `contracts` / `foc-fast-core` / `algorithms` / `motor-safety` / `bsp` 的直接依赖白名单与传递黑名单；`algorithms` 可依赖 `foc-fast-core` |
 | I2 | `check_unsafe` | `software/{contracts,foc-fast-core,algorithms,motor-safety}/src`（豁免 lint 名 `unsafe_code`） |
 | I3 | `check_no_heap` | `cargo xtask rel` 的新鲜 release ELF（校验 mtime + `llvm-nm` 无 `__rust_alloc`） |
 | I4 | `check_isr_purity` | `software/firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体（另由 `audit` 扫传递机器码调用图） |

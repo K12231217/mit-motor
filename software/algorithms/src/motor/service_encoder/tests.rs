@@ -439,3 +439,30 @@ fn prop_encoder_monitor_smooth_and_adversarial_trajectories() {
     assert_eq!(smooth_steps, 64 * 200);
     assert!(latched_runs > 40, "latch coverage: {latched_runs}");
 }
+
+#[test]
+fn cadence_counterexample() {
+    let default = EncoderParams::default();
+    let slow = EncoderParams::new(1028.0, 1000);
+    assert_eq!((default.jump_limit_lsb, slow.jump_limit_lsb), (19, 285));
+    let mut fast_monitor = EncoderMonitor::new(default);
+    let mut slow_monitor = EncoderMonitor::new(slow);
+    for (raw, expected) in [
+        (1000, Health::Ok),
+        (1055, Health::Rejected(Fault::Jump)),
+        (1110, Health::Latched(Fault::Jump)),
+    ] {
+        let bytes = encode(raw, 0);
+        let fast = fast_monitor.update(bytes);
+        assert_eq!(fast.health, expected);
+        assert_eq!(fast.theta_rad, angle_rad(1000));
+        let slow = slow_monitor.update(bytes);
+        assert_eq!(slow.health, Health::Ok);
+        assert_eq!(slow.theta_rad, angle_rad(raw));
+    }
+    for (delta, expected) in [(19, Health::Ok), (20, Health::Rejected(Fault::Jump))] {
+        let mut monitor = new_monitor();
+        assert_eq!(monitor.update(encode(1000, 0)).health, Health::Ok);
+        assert_eq!(monitor.update(encode(1000 + delta, 0)).health, expected);
+    }
+}
