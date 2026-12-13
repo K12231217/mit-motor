@@ -166,8 +166,10 @@ fn bit_exact_raw_trace_roundtrip_12_bytes() {
     let bytes: Vec<u8> = trace.iter().flat_map(encode_raw_trace_frame).collect();
     assert_eq!(bytes.len(), trace.len() * 12);
     let decoded: Vec<_> = bytes
-        .chunks_exact(12)
-        .map(|chunk| decode_raw_trace_frame(&chunk.try_into().expect("12 B chunk")))
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(decode_raw_trace_frame)
         .collect();
     assert_eq!(decoded, trace);
     assert_eq!(replay_trace(&trace), replay_trace(&decoded));
