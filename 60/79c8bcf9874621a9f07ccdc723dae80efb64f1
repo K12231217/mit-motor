@@ -1,0 +1,16 @@
+software/xtask/src/main.rs
+  h_e11b342b44f5f6 1143-1146
+software/xtask/src/tier.rs
+  h_e11b342b44f5f6 107-115
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6079c8bcf9874621a9f07ccdc723dae80efb64f1",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
