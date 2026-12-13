@@ -1,0 +1,14 @@
+governance/bench-receipt.json
+  h_e11b342b44f5f6 1-20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3c21c09549d9a9ff5bd695cbdfaa5705f34baf70",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
