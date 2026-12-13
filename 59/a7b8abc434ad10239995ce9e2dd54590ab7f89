@@ -1,0 +1,18 @@
+software/xtask/src/elf_audit.rs
+  h_e11b342b44f5f6 757
+software/xtask/src/hil_bench.rs
+  h_e11b342b44f5f6 1-294
+software/xtask/src/main.rs
+  h_e11b342b44f5f6 6-7,12,100-101,187-189,212,482,620
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "59a7b8abc434ad10239995ce9e2dd54590ab7f89",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
