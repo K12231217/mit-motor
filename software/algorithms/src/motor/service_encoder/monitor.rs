@@ -1,6 +1,5 @@
 use super::frame::{angle_rad, parse, Frame, FrameError, COUNTS_PER_REV};
 use crate::motor::config_policy as policy;
-use contracts::joint::config_budget as budget;
 use contracts::motor::config_hw as hw;
 
 const HALF_TURN: i32 = COUNTS_PER_REV as i32 / 2;
@@ -78,7 +77,7 @@ impl EncoderParams {
 
 impl Default for EncoderParams {
     fn default() -> Self {
-        Self::new(policy::ENC_MECH_RPM_MAX, budget::ISR_PERIOD_US)
+        Self::new(policy::ENC_MECH_RPM_MAX, policy::ENC_CTRL_PERIOD_US)
     }
 }
 
@@ -165,6 +164,12 @@ impl EncoderMonitor {
         }
     }
     pub fn transport_miss(&mut self) -> AngleOutcome {
+        if let Some(reason) = self.latched {
+            return AngleOutcome {
+                theta_rad: self.hold_theta_rad(),
+                health: Health::Latched(reason),
+            };
+        }
         self.miss(Fault::Crc)
     }
     pub fn is_latched(&self) -> bool {

@@ -40,14 +40,18 @@ pub const INVALID_SAMPLE_LIMIT: u16 = 8;
 pub const CALIB_TICK_MS: u32 = 10;
 /// 170 MHz / 32 = 5.3125 MHz；10.625 MHz 实测有偶发 CRC 错。
 pub const ENC_SPI_HZ: u32 = 5_312_500;
-pub const ENC_MECH_RPM_MAX: f32 = 1_028.0;
+/// 编码器任务的绝对节拍；与 20 kHz ISR 解耦，帧判据按此周期标定。
+pub const ENC_CTRL_PERIOD_US: u32 = 500;
+pub const ENC_MECH_RPM_MAX: f32 = 320.0;
 pub const POLE_PAIRS: u32 = crate::motor::config_motor::POLE_PAIRS;
 pub const THETA_E_MAX_DEG: u32 = 30;
-/// 只盲推一拍（50 µs）；第二帧连续丢失即锁存。
-pub const MAX_BLIND_US: u32 = 50;
-pub const ENC_MAX_MISS: u8 = (MAX_BLIND_US / budget::ISR_PERIOD_US) as u8;
-/// 单周期最大真实转角预算 `B = jump_limit_lsb(ENC_MECH_RPM_MAX, ISR_PERIOD_US)`。
-pub const B_MAX_LSB: u16 = 19;
+/// 只盲推一拍（500 µs）；第二帧连续丢失即锁存。
+pub const MAX_BLIND_US: u32 = ENC_CTRL_PERIOD_US;
+pub const ENC_MAX_MISS: u8 = (MAX_BLIND_US / ENC_CTRL_PERIOD_US) as u8;
+/// 单周期最大真实转角预算 `B = jump_limit_lsb(ENC_MECH_RPM_MAX, ENC_CTRL_PERIOD_US)`。
+pub const B_MAX_LSB: u16 = 48;
+/// ISR 外推上限与盲推拍数同源：`(ENC_MAX_MISS + 1)` 个控制周期。
+pub const ENC_EXTRAP_MAX_US: u32 = (ENC_MAX_MISS as u32 + 1) * ENC_CTRL_PERIOD_US;
 pub const ENC_ZERO_FRAME_LIMIT: u8 = 8;
 pub const ENC_MAG_WARN_LIMIT: u8 = 20;
 pub const ENC_FAIL_LATCH_FRAMES: u8 = 2;
@@ -126,7 +130,18 @@ const _: () = assert!(THETA_E_MAX_DEG > 0 && THETA_E_MAX_DEG <= 90);
 const _: () = assert!(ENC_SPI_HZ > 0 && ENC_SPI_HZ <= hw::ENC_SPI_MAX_HZ);
 const _: () = assert!(ENC_ZERO_FRAME_LIMIT > ENC_FAIL_LATCH_FRAMES);
 const _: () = assert!(ENC_MAG_WARN_LIMIT > ENC_FAIL_LATCH_FRAMES);
+const _: () = assert!(ENC_CTRL_PERIOD_US > 0);
+const _: () = assert!(MAX_BLIND_US == ENC_MAX_MISS as u32 * ENC_CTRL_PERIOD_US);
 const _: () = assert!(ENC_MAX_MISS > 0);
+const _: () = assert!(ENC_EXTRAP_MAX_US == (ENC_MAX_MISS as u32 + 1) * ENC_CTRL_PERIOD_US);
+// 跳变界不得小于一个控制周期内真实可能走过的机械计数（否则真转速被误判）。
+const _: () = assert!(
+    (B_MAX_LSB as f32 - ENC_JUMP_MARGIN_LSB as f32)
+        >= ENC_MECH_RPM_MAX / 60.0
+            * hw::ENC_COUNTS_PER_REV as f32
+            * ENC_CTRL_PERIOD_US as f32
+            * 1e-6
+);
 const _: () = assert!(DO_LSB_HALF_WIDTH > 0.0);
 const _: () = assert!(FAULT_CLEAR_HOLD_US > budget::CAN_TIMEOUT_MS as u32 * 1_000);
 

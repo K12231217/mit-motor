@@ -1,7 +1,6 @@
 use super::frame::crc6;
 use super::*;
 use crate::motor::config_policy as policy;
-use contracts::joint::config_budget as budget;
 use contracts::motor::config_hw as hw;
 
 fn bytes_of(word: u32) -> [u8; 3] {
@@ -180,8 +179,11 @@ fn clean_frame_resets_magnetic_warning_streak() {
 
 #[test]
 fn jump_limit_matches_policy_mirror() {
+    assert_eq!(policy::ENC_MECH_RPM_MAX, 320.0);
+    assert_eq!(policy::ENC_CTRL_PERIOD_US, 500);
+    assert_eq!(policy::B_MAX_LSB, 48);
     assert_eq!(
-        jump_limit_lsb(policy::ENC_MECH_RPM_MAX, budget::ISR_PERIOD_US),
+        jump_limit_lsb(policy::ENC_MECH_RPM_MAX, policy::ENC_CTRL_PERIOD_US),
         policy::B_MAX_LSB
     );
     assert_eq!(EncoderParams::default().jump_limit_lsb, policy::B_MAX_LSB);
@@ -442,10 +444,10 @@ fn prop_encoder_monitor_smooth_and_adversarial_trajectories() {
 
 #[test]
 fn cadence_counterexample() {
-    let default = EncoderParams::default();
+    let fast = EncoderParams::new(1028.0, 50);
     let slow = EncoderParams::new(1028.0, 1000);
-    assert_eq!((default.jump_limit_lsb, slow.jump_limit_lsb), (19, 285));
-    let mut fast_monitor = EncoderMonitor::new(default);
+    assert_eq!((fast.jump_limit_lsb, slow.jump_limit_lsb), (19, 285));
+    let mut fast_monitor = EncoderMonitor::new(fast);
     let mut slow_monitor = EncoderMonitor::new(slow);
     for (raw, expected) in [
         (1000, Health::Ok),
@@ -461,8 +463,95 @@ fn cadence_counterexample() {
         assert_eq!(slow.theta_rad, angle_rad(raw));
     }
     for (delta, expected) in [(19, Health::Ok), (20, Health::Rejected(Fault::Jump))] {
-        let mut monitor = new_monitor();
+        let mut monitor = EncoderMonitor::new(fast);
         assert_eq!(monitor.update(encode(1000, 0)).health, Health::Ok);
         assert_eq!(monitor.update(encode(1000 + delta, 0)).health, expected);
+    }
+    for (rpm, expected) in [(320, Health::Ok), (400, Health::Rejected(Fault::Jump))] {
+        let mut monitor = new_monitor();
+        assert_eq!(monitor.update(encode(1000, 0)).health, Health::Ok);
+        let raw = phase_lsb(1000, rpm, 500);
+        assert_eq!(monitor.update(encode(raw, 0)).health, expected);
+    }
+}
+
+fn phase_lsb(init: i64, rpm: i64, t_us: i64) -> u16 {
+    let delta = (rpm * 16_384 * t_us).div_euclid(60_000_000);
+    (init + delta).rem_euclid(16_384) as u16
+}
+
+#[test]
+fn rated_speed_wraps_in_both_directions_for_40_frames() {
+    for (init, rpm) in [(16_383, 320), (0, -320)] {
+        let mut monitor = new_monitor();
+        assert_eq!(monitor.update(encode(init as u16, 0)).health, Health::Ok);
+        for frame in 1..=40 {
+            let raw = phase_lsb(init, rpm, frame * 500);
+            let out = monitor.update(encode(raw, 0));
+            assert_eq!(out.health, Health::Ok, "rpm={rpm} frame={frame}");
+            let theta = f64::from(raw) * core::f64::consts::TAU / 16_384.0;
+            assert!((f64::from(out.theta_rad) - theta).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn jump_boundaries_across_wrap_with_and_without_one_miss() {
+    for (miss, delta, expected) in [
+        (false, 48, Health::Ok),
+        (false, 49, Health::Rejected(Fault::Jump)),
+        (true, 96, Health::Ok),
+        (true, 97, Health::Latched(Fault::Jump)),
+    ] {
+        for (start, end) in [(16_383, delta - 1), (0, 16_384 - delta)] {
+            let mut monitor = new_monitor();
+            assert_eq!(monitor.update(encode(start, 0)).health, Health::Ok);
+            if miss {
+                assert_eq!(
+                    monitor.transport_miss().health,
+                    Health::Rejected(Fault::Crc)
+                );
+            }
+            assert_eq!(monitor.update(encode(end, 0)).health, expected);
+            assert_eq!(monitor.is_latched(), expected.is_latched());
+            if expected == Health::Ok {
+                assert_eq!(monitor.missed_frames(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn transport_miss_preserves_latched_jump() {
+    let mut monitor = new_monitor();
+    assert_eq!(monitor.update(encode(1000, 0)).health, Health::Ok);
+    let rejected = monitor.update(encode(1049, 0));
+    assert_eq!(rejected.health, Health::Rejected(Fault::Jump));
+    let frozen = monitor.update(encode(1097, 0));
+    assert_eq!(frozen.health, Health::Latched(Fault::Jump));
+    for _ in 0..3 {
+        assert_eq!(monitor.transport_miss(), frozen);
+        assert_eq!(monitor.latched_fault(), Some(Fault::Jump));
+        assert_eq!(monitor.missed_frames(), 2);
+    }
+}
+
+#[test]
+fn electrical_travel_at_rated_speed_and_recovery_limit() {
+    assert_eq!(policy::POLE_PAIRS, 14);
+    assert_eq!(hw::ENC_COUNTS_PER_REV, 16_384);
+    assert_eq!(policy::ENC_MAX_MISS, 1);
+    assert_eq!(policy::ENC_EXTRAP_MAX_US, 1_000);
+    assert_eq!(policy::THETA_E_MAX_DEG, 30);
+    let degrees_per_rev = 360.0 * f64::from(policy::POLE_PAIRS);
+    let seconds = f64::from(policy::ENC_EXTRAP_MAX_US) / 1_000_000.0;
+    let rated_deg = f64::from(policy::ENC_MECH_RPM_MAX) / 60.0 * seconds * degrees_per_rev;
+    let counts = (f64::from(policy::ENC_MAX_MISS) + 1.0) * f64::from(policy::B_MAX_LSB);
+    let limit_deg = counts * degrees_per_rev / 16_384.0;
+    assert!((rated_deg - 26.88).abs() < 1e-12);
+    assert_eq!(limit_deg, 29.53125);
+    for degrees in [rated_deg, limit_deg] {
+        assert!(degrees <= 30.0);
+        assert!(degrees < 180.0);
     }
 }
