@@ -25,6 +25,15 @@ jobs:
       - run: cargo xtask fmt-check
       - run: cargo xtask check
       - run: cargo xtask clippy
+      # Native Clippy cognitive-complexity gate: threshold lives in governance/clippy.toml.
+      # Scope is the six embedded production crates only (tests / sim-replay / xtask excluded).
+      - name: Clippy cognitive complexity (embedded crates, threshold 20)
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/governance
+        run: |
+          cargo clippy -p contracts -p foc-fast-core -p algorithms -p motor-safety --lib -- -D clippy::cognitive_complexity
+          cargo clippy --manifest-path software/bsp/Cargo.toml --target thumbv7em-none-eabihf --lib -- -D clippy::cognitive_complexity
+          (cd software/firmware && cargo clippy --bins -- -D clippy::cognitive_complexity)
       - run: cargo xtask rel
       - run: cargo xtask size
       # Host workspace + xtask checker self-tests, four-workspace rustdoc, arch & ELF/crate audits.
