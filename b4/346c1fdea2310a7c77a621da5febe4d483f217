@@ -1,0 +1,22 @@
+.agents/hooks.json
+  h_e11b342b44f5f6 1-27
+.agents/hooks/guardrails_hook.py
+  h_e11b342b44f5f6 1-166
+.agents/skills/mit-motor-governance/SKILL.md
+  h_e11b342b44f5f6 1-118
+.gitignore
+  h_e11b342b44f5f6 1-40
+software/bsp/Cargo.lock
+  h_e11b342b44f5f6 1-587
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b4346c1fdea2310a7c77a621da5febe4d483f217",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
