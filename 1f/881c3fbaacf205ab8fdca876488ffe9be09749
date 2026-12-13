@@ -1,0 +1,44 @@
+Cargo.lock
+  h_e11b342b44f5f6 10,16-22
+Cargo.toml
+  h_e11b342b44f5f6 17
+docs/software-architecture.md
+  h_e11b342b44f5f6 84-89,91,107,157-173
+software/algorithms/Cargo.toml
+  h_e11b342b44f5f6 17
+software/algorithms/src/motor/mod.rs
+  h_e11b342b44f5f6 1-5
+software/firmware/Cargo.lock
+  h_e11b342b44f5f6 19,450-456
+software/foc-fast-core/Cargo.toml
+  h_e11b342b44f5f6 1-9
+software/foc-fast-core/src/lib.rs
+  h_e11b342b44f5f6 1-29
+software/foc-fast-core/src/motor/chain_current.rs
+  h_e11b342b44f5f6 7,17,55-56
+software/foc-fast-core/src/motor/chain_current/tests.rs
+  h_e11b342b44f5f6 4,7,25,32,200
+software/foc-fast-core/src/motor/chain_fast.rs
+  h_e11b342b44f5f6 1-91
+software/foc-fast-core/src/motor/chain_fast/tests.rs
+  h_e11b342b44f5f6 1-290
+software/foc-fast-core/src/motor/mod.rs
+  h_e11b342b44f5f6 1-9
+software/foc-fast-core/src/motor/service_math.rs
+  h_e11b342b44f5f6 7,10,19
+software/xtask/src/checks.rs
+  h_e11b342b44f5f6 13-17,27-31,40,42-57,73,165,574-581,591-597
+software/xtask/src/hygiene.rs
+  h_e11b342b44f5f6 12,14,479
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1f881c3fbaacf205ab8fdca876488ffe9be09749",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
