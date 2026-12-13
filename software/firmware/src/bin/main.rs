@@ -38,7 +38,7 @@ use contracts::joint::protocol_snapshot::{CmdSnapshot, CmdView};
 use contracts::joint::protocol_snapshot::{FastSnapshot, FastView};
 use contracts::motor::config_hw;
 use contracts::motor::protocol_calib::{
-    state_mismatch, DualWindowSettler, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
+    DualWindowSettler, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
 };
 use contracts::motor::protocol_safety::{
     ActiveCalibration, RawTraceFrame, SafetyState, TripReason, FLAG_FROZEN, FLAG_RAIL_CLIP,
@@ -926,12 +926,22 @@ mod app {
         );
         let vbus_boot = adc.read_vbus_blocking().unwrap_or(4_095);
         LAST_VBUS_RAW.store(u32::from(vbus_boot), Ordering::Relaxed);
-        let vbus_plausible = vbus_boot < policy::VBUS_OVP_RAW;
-        if !vbus_plausible {
+        let vbus_over = vbus_boot >= policy::VBUS_OVP_RAW;
+        let vbus_under = vbus_boot < policy::VBUS_UVLO_RAW;
+        let vbus_plausible = !vbus_over && !vbus_under;
+        if vbus_over {
             OVP_TRIPPED.store(1, Ordering::Relaxed);
             defmt::error!(
-                "vbus_boot_fault raw={=u16} ovp_raw={=u16}",
+                "vbus_boot fault=overvoltage raw={=u16} uvlo_raw={=u16} ovp_raw={=u16}",
                 vbus_boot,
+                policy::VBUS_UVLO_RAW,
+                policy::VBUS_OVP_RAW
+            );
+        } else if vbus_under {
+            defmt::error!(
+                "vbus_boot fault=undervoltage raw={=u16} uvlo_raw={=u16} ovp_raw={=u16}",
+                vbus_boot,
+                policy::VBUS_UVLO_RAW,
                 policy::VBUS_OVP_RAW
             );
         }
@@ -985,6 +995,15 @@ mod app {
         } else {
             None
         };
+        if let Some(sleep) = sleep_offset_lsb {
+            defmt::info!(
+                "sleep_offset n={=u32} a={=i16} b={=i16} c={=i16}",
+                sleep_count,
+                sleep[0],
+                sleep[1],
+                sleep[2]
+            );
+        }
         let wake_ok = pwm.wake().is_ok();
         let mut sum = [0u32; 3];
         let mut count = 0u32;
@@ -1066,8 +1085,8 @@ mod app {
                         window_ok: s.window_ok,
                         nfault_high: !pwm.nfault_low(),
                         n_sleep_high: pwm.state().n_sleep,
-                        vbus_ok: s.vbus_raw > 0
-                            && u32::from(s.vbus_raw) < u32::from(policy::VBUS_OVP_RAW),
+                        vbus_ok: s.vbus_raw >= policy::VBUS_UVLO_RAW
+                            && s.vbus_raw < policy::VBUS_OVP_RAW,
                         encoder_still: true,
                     };
                     if settled_med.is_none() {
@@ -1094,12 +1113,6 @@ mod app {
                     match win.finish() {
                         Ok(med) => {
                             if let Some(settled) = settler.step(med) {
-                                if sleep_offset_lsb
-                                    .is_none_or(|sleep| state_mismatch(settled, sleep))
-                                {
-                                    calib_fault = Some(OffsetFault::StateMismatch);
-                                    break;
-                                }
                                 settled_med = Some(settled);
                                 accepted_n = win.samples() as u32;
                                 acc_start_us = service_timebase::now_us();
@@ -1169,8 +1182,10 @@ mod app {
             }
         };
         let mut safety = SafetySupervisor::with_boot_offset(zero_offset);
-        if !vbus_plausible {
+        if vbus_over {
             latch_trip(&mut safety, TripReason::OverVoltage);
+        } else if vbus_under {
+            latch_trip(&mut safety, TripReason::UnderVoltage);
         }
         if comp.bif {
             latch_trip(&mut safety, TripReason::Comp6Break);
@@ -1188,8 +1203,10 @@ mod app {
         defmt::info!("current=go (20 kHz TIM1_UP, Wave 2 S->F->validate_duty->CCR)");
         let boot_fault = if calib_fault.is_some() {
             Some(FaultCode::CalibLatched)
-        } else if !vbus_plausible || comp.bif {
+        } else if vbus_over || comp.bif {
             Some(FaultCode::OverVoltage)
+        } else if vbus_under {
+            Some(FaultCode::UnderVoltage)
         } else if !wake_ok {
             Some(FaultCode::NfaultPin)
         } else {

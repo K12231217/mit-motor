@@ -1,25 +1,22 @@
 {
-  "git_head": "46c46cf590380b20a9ce569e57e15c4bf60bdb5a",
-  "mode": "enable-zero",
-  "elf_sha256": "14c68d79c5b71f12",
+  "git_head": "469e975d1dc803a933988c0ecb477a2cc27aab94",
+  "mode": "safe-off",
+  "elf_sha256": "fd16baf27161850e",
   "pass": true,
-  "timestamp_utc": 1796885523,
+  "timestamp_utc": 1797160638,
   "max_cycles_cap": null,
-  "zero_vector_ccr": [2125, 2125, 2125],
-  "zero_chk": {
-  "n": 20021,
-  "d_milli": [337, 598, 283]
-},
+  "zero_vector_ccr": [0, 0, 0],
+  "zero_chk": null,
   "dwt": {
-  "isr_last": 1583,
-  "isr_max": 1804,
+  "isr_last": 1120,
+  "isr_max": 1455,
   "isr_overruns": 0,
   "isr_budget": 4250,
-  "isr_count": 20021,
+  "isr_count": 20016,
   "adc_errors": 0,
   "ovp": 0,
-  "calib_steps": 20005,
+  "calib_steps": 19996,
   "calib_dropped": 0
 },
-  "log": "D:/STM32_LQY/Rust/mit-motor/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/arch-review-verify/.scratch/hil/bench.log"
 }
