@@ -1,0 +1,44 @@
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/BJTU-thesis.cls"
+  h_e11b342b44f5f6 1-548
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/GBT7714-2005NLang.bst"
+  h_e11b342b44f5f6 1-2535
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/LICENSE"
+  h_e11b342b44f5f6 1-201
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/Thesis.tex"
+  h_e11b342b44f5f6 1-70
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/build.bat"
+  h_e11b342b44f5f6 1-8
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/build.sh"
+  h_e11b342b44f5f6 1
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/abstract.tex"
+  h_e11b342b44f5f6 1-13
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/appendix.tex"
+  h_e11b342b44f5f6 1-20
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/chapter01.tex"
+  h_e11b342b44f5f6 1-6
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/chapter02.tex"
+  h_e11b342b44f5f6 1-136
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/chapter03.tex"
+  h_e11b342b44f5f6 1-7
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/chapter04.tex"
+  h_e11b342b44f5f6 1-7
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/chapter05.tex"
+  h_e11b342b44f5f6 1-6
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/englishabstract.tex"
+  h_e11b342b44f5f6 1-12
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/chapters/thanks.tex"
+  h_e11b342b44f5f6 1-5
+"docs/paper/tex code/附件6-北京交通大学本科毕设LaTex模版/reference/ref.bib"
+  h_e11b342b44f5f6 1-648
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fabdc4089372901dbc075b158e646b168094c9f5",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
