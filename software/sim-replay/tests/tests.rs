@@ -787,3 +787,250 @@ mod bank2 {
         assert!(!bank.snapshot_if_newer_into(2, &mut snapshot));
     }
 }
+
+mod can_replay {
+    use super::*;
+    use algorithms::joint::service_supervisor::{Supervisor, SupervisorEvent, TaskId};
+    use algorithms::motor::config_policy;
+    use algorithms::{decode_command, CanCommand, WK4310H};
+    use contracts::joint::protocol_icd::cmd_id;
+    use contracts::motor::protocol_types::Duty;
+    use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
+    use foc_fast_core::motor::chain_sense::SenseParams;
+
+    const RUN: [u8; 8] = [0x23, 0, 0xfe, 0, 0, 0, 0, 0];
+    const POS: [u8; 8] = [0x23, 1, 0xff, 1, 0, 0, 0xfa, 0];
+    const NEG: [u8; 8] = [0x23, 1, 0, 0, 0, 0, 6, 0xff];
+    const STANDBY: [u8; 8] = [0x21, 0, 1, 0, 0, 0, 0, 0];
+    const CLEAR: [u8; 8] = [0x21, 2, 2, 0, 0, 0, 0, 0];
+
+    fn poll(s: &mut Supervisor, fsm: FsmRuntime, now: u32) -> SupervisorEvent {
+        for id in TaskId::ALL {
+            s.beat(id, now);
+        }
+        s.poll(now, fsm.mode() == Mode::Run)
+    }
+
+    // Host reference for the queue consumer. The RTIC task is target-only.
+    fn deliver(
+        fsm: &mut FsmRuntime,
+        s: &mut Supervisor,
+        epoch: u32,
+        frame: CanCommand,
+    ) -> Option<LoopAction> {
+        if frame.session_gen != epoch {
+            return None;
+        }
+        let action = fsm.apply(SysEvent::Cmd(frame.cmd)).ok()?;
+        s.can_frame(frame.rx_us);
+        Some(action)
+    }
+
+    #[test]
+    fn node_one_signed_targets_reach_fast_loop_then_standby() {
+        assert_eq!(cmd_id(config_policy::CAN_NODE_ADDR), 0x081);
+        let mut fsm = FsmRuntime::new(false);
+        fsm.apply(SysEvent::SelfTestPassed).unwrap();
+        fsm.set_record_valid(true);
+        let mut s = Supervisor::new(0);
+        let mut safety = SafetySupervisor::with_boot_offset([2048.0; 3]);
+        let mut fast = FastLoop::new(
+            SenseParams::nominal(),
+            WK4310H,
+            config_policy::CURRENT_BW_RAD_S,
+        )
+        .unwrap();
+        let run = decode_command(&RUN, 8, 0, 1).unwrap();
+        assert_eq!((run.cmd, run.seq), (Cmd::SetMode(Mode::Run), 254));
+        assert_eq!(deliver(&mut fsm, &mut s, 1, run), Some(LoopAction::Current));
+        for (raw, tick, seq, ttl, q) in [(POS, 1, 255, 10, 0.25), (NEG, 2, 0, 20, -0.25)] {
+            let frame = decode_command(&raw, 8, tick * 1000, 1).unwrap();
+            assert_eq!((frame.seq, frame.ttl_ms), (seq, ttl));
+            assert_eq!(
+                deliver(&mut fsm, &mut s, 1, frame),
+                Some(LoopAction::Current)
+            );
+            let Cmd::SetTarget(target) = frame.cmd else {
+                panic!("target required")
+            };
+            assert_eq!((target.d_amps, target.q_amps), (0.0, q));
+            let input = sample([2048; 3], tick);
+            assert_eq!(safety.evaluate_raw(input), SafetyVerdict::clear());
+            let out = fast
+                .step(FastInput {
+                    code: input.code,
+                    theta_e_rad: 0.0,
+                    omega_e_rad_s: 0.0,
+                    target,
+                    vbus_v: 24.0,
+                    inv_vbus: 1.0 / 24.0,
+                    dt_s: 0.00005,
+                })
+                .unwrap();
+            assert!(out.v_dq.q_v * q > 0.0);
+            let [a, b, c] = out.duty;
+            assert!(safety.validate_duty(Duty::Pwm { a, b, c }).is_ok());
+        }
+        let standby = decode_command(&STANDBY, 8, 3000, 1).unwrap();
+        assert_eq!(
+            deliver(&mut fsm, &mut s, 1, standby),
+            Some(LoopAction::Coast)
+        );
+        assert_eq!(fsm.state(), MotorState::Idle);
+        assert_eq!(poll(&mut s, fsm, 23_001), SupervisorEvent::Healthy);
+    }
+
+    #[test]
+    fn only_accepted_current_session_commands_feed_run_watchdog() {
+        let mut fsm = FsmRuntime::new(true);
+        fsm.apply(SysEvent::SelfTestPassed).unwrap();
+        let mut s = Supervisor::new(0);
+        for (raw, us, action) in [
+            (RUN, 0, LoopAction::Current),
+            (POS, 1000, LoopAction::Current),
+            (STANDBY, 2000, LoopAction::Coast),
+            (RUN, 3000, LoopAction::Current),
+        ] {
+            assert_eq!(
+                deliver(&mut fsm, &mut s, 2, decode_command(&raw, 8, us, 2).unwrap()),
+                Some(action)
+            );
+        }
+        assert!(decode_command(&POS, 7, 20_000, 2).is_err());
+        let old = decode_command(&NEG, 8, 21_000, 1).unwrap();
+        assert_eq!(deliver(&mut fsm, &mut s, 2, old), None);
+        let busy = decode_command(&[0x22, 0, 0, 0, 0, 0, 0, 0], 8, 22_000, 2).unwrap();
+        assert_eq!(deliver(&mut fsm, &mut s, 2, busy), None);
+        assert_eq!(poll(&mut s, fsm, 23_000), SupervisorEvent::Healthy);
+        assert_eq!(poll(&mut s, fsm, 23_001), SupervisorEvent::CommTimeout);
+        let code = s.latched_fault().unwrap().fault_code();
+        assert_eq!(code, FaultCode::CommTimeout);
+        assert_eq!(fsm.apply(SysEvent::HwFault(code)), Ok(LoopAction::Coast));
+        assert_eq!(fsm.mode(), Mode::Fault);
+        assert_eq!(
+            deliver(
+                &mut fsm,
+                &mut s,
+                3,
+                decode_command(&RUN, 8, 24_000, 3).unwrap()
+            ),
+            None
+        );
+        let clear = decode_command(&CLEAR, 8, 523_001, 3).unwrap();
+        assert_eq!(clear.cmd, Cmd::ClearFault);
+        let quiet = clear.rx_us - 23_001;
+        assert!(algorithms::clear_fault_gate(code, quiet, true, true));
+        assert_eq!(
+            fsm.apply(SysEvent::ClearFault {
+                fault_free_us: quiet
+            }),
+            Ok(LoopAction::Coast)
+        );
+        s.clear(clear.rx_us);
+        assert_eq!(fsm.state(), MotorState::Idle);
+        assert_eq!(
+            deliver(
+                &mut fsm,
+                &mut s,
+                4,
+                decode_command(&RUN, 8, 523_002, 3).unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            deliver(
+                &mut fsm,
+                &mut s,
+                4,
+                decode_command(&NEG, 8, 523_003, 4).unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            deliver(
+                &mut fsm,
+                &mut s,
+                4,
+                decode_command(&RUN, 8, 523_004, 4).unwrap()
+            ),
+            Some(LoopAction::Current)
+        );
+    }
+
+    fn sample(code: [u16; 3], tick: u32) -> RawSafetyInput {
+        RawSafetyInput {
+            code,
+            adc_ok: true,
+            window_ok: true,
+            tick,
+        }
+    }
+
+    #[test]
+    fn latched_health_uses_live_adc_current_rails_and_kcl() {
+        let mut safety = SafetySupervisor::with_boot_offset([2048.0; 3]);
+        safety.trip(TripReason::AdcTimeout);
+        safety.latch();
+        let limit = config_policy::FAULT_CLEAR_MAX_AMPS;
+        let balanced = |amps: f32| {
+            let delta = (amps / hw::SOX_AMPS_PER_LSB).round() as u16;
+            sample([2048 + delta, 2048 - delta, 2048], 1)
+        };
+        let ok = balanced(0.95);
+        assert!(safety.raw_health_ok(ok, limit));
+        for bad in [
+            balanced(1.05),
+            RawSafetyInput {
+                adc_ok: false,
+                ..ok
+            },
+            RawSafetyInput {
+                window_ok: false,
+                ..ok
+            },
+            sample([2248, 2048, 2048], 2),
+            sample([2148, 1998, 2048], 3),
+        ] {
+            assert!(!safety.raw_health_ok(bad, limit), "{bad:?}");
+        }
+        for (a, b, healthy) in [
+            (63, 4033, false),
+            (64, 4032, true),
+            (4032, 64, true),
+            (4033, 63, false),
+        ] {
+            assert_eq!(safety.raw_health_ok(sample([a, b, 2048], 4), 5.0), healthy);
+        }
+        assert!(safety.raw_health_ok(ok, limit));
+        assert_eq!(safety.state(), SafetyState::Latched);
+        assert_eq!(safety.reason(), Some(TripReason::AdcTimeout));
+    }
+
+    #[test]
+    fn rearm_checks_first_cause_and_both_interlocks() {
+        for reason in [
+            TripReason::Comp6Break,
+            TripReason::HardFault,
+            TripReason::CalInvalid,
+            TripReason::AdcTimeout,
+        ] {
+            let mut safety = SafetySupervisor::with_boot_offset([2048.0; 3]);
+            assert!(!safety.rearm_checked(true, true));
+            safety.trip(reason);
+            assert!(!safety.rearm_checked(true, true));
+            safety.latch();
+            assert!(!safety.rearm_checked(false, true));
+            assert!(!safety.rearm_checked(true, false));
+            assert_eq!(safety.reason(), Some(reason));
+            let recoverable = reason == TripReason::AdcTimeout;
+            assert_eq!(safety.rearm_checked(true, true), recoverable);
+            if recoverable {
+                assert_eq!(safety.state(), SafetyState::Armed);
+                assert_eq!(safety.reason(), None);
+            } else {
+                assert_eq!(safety.state(), SafetyState::Latched);
+                assert_eq!(safety.reason(), Some(reason));
+            }
+        }
+    }
+}

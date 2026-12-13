@@ -126,3 +126,105 @@ fn fault_code_mapping_does_not_invent_wire_codes() {
         FaultCode::AdcTimeout
     );
 }
+
+#[test]
+fn classic_command_validation_priority_and_ttl() {
+    use super::{decode_command, CanDecodeError as Error};
+    use contracts::{Cmd, Mode};
+
+    let run = [0x23, 0, 0xfe, 0, 0, 0, 0, 0];
+    for dlc in (0..=7).chain(9..=15) {
+        assert_eq!(decode_command(&run, dlc, 0, 0), Err(Error::WrongLength));
+    }
+    for (mode, flags) in [
+        (0x13, 0),
+        (0x2f, 0),
+        (0x23, 0x20),
+        (0x23, 0x40),
+        (0x23, 0x80),
+    ] {
+        assert_eq!(
+            decode_command(&[mode, flags, 0, 0, 0, 0, 0, 0], 8, 0, 0),
+            Err(Error::Rejected)
+        );
+    }
+    let route = |flags, aux| {
+        decode_command(&[0x23, flags, 0xfe, aux, 0, 0, 0xfa, 0], 8, 123, 7).map(|c| c.cmd)
+    };
+    assert_eq!(route(0x17, 2), Ok(Cmd::ClearFault));
+    assert_eq!(route(0x15, 2), Err(Error::MissingCalibPayload));
+    assert_eq!(
+        route(0x11, 2),
+        Ok(Cmd::Bench {
+            phase_sel: 2,
+            amps: 0.25
+        })
+    );
+    assert_eq!(route(0x11, 3), Err(Error::Rejected));
+    assert_eq!(
+        route(1, 1),
+        Ok(Cmd::SetTarget(contracts::DqTarget {
+            d_amps: 0.0,
+            q_amps: 0.25
+        }))
+    );
+    assert_eq!(
+        decode_command(&run, 8, 123, 7).map(|c| (c.cmd, c.seq, c.rx_us, c.session_gen, c.ttl_ms)),
+        Ok((Cmd::SetMode(Mode::Run), 0xfe, 123, 7, 20))
+    );
+    assert_eq!(
+        decode_command(&[0x23, 1, 0, 0xff, 0, 0, 0, 0], 8, 0, 0).map(|c| c.ttl_ms),
+        Ok(0xffff)
+    );
+}
+
+#[test]
+fn feedback_matches_little_endian_wire_bytes() {
+    use super::{pack_feedback, FeedbackSnapshot};
+    let (fb, diag) = pack_feedback(&FeedbackSnapshot {
+        theta_e_rad: core::f32::consts::FRAC_PI_2,
+        omega_e_rad_s: -12.5,
+        i_q_amps: -0.25,
+        mode: contracts::Mode::Fault,
+        fault: FaultCode::CommTimeout,
+        sample_valid: true,
+        window_ok: true,
+        vbus_v: 24.0,
+        isr_cycles: 0x1234,
+    });
+    assert_eq!(fb, [0, 0x40, 0x1e, 0xfb, 0x06, 0xff, 0x85, 0x0a]);
+    assert_eq!(diag, [0x85, 1, 0x0a, 0, 0x60, 0x09, 0x34, 0x12]);
+}
+
+#[test]
+fn task_and_command_deadlines_across_timer_wrap() {
+    let start = u32::MAX - 499;
+    for (late, fresh) in [
+        (TaskId::Can, TaskId::Current),
+        (TaskId::Current, TaskId::Can),
+    ] {
+        let mut s = Supervisor::new(start);
+        assert_eq!(s.poll(500, false), SupervisorEvent::Healthy);
+        s.beat(fresh, 501);
+        assert_eq!(s.poll(501, false), SupervisorEvent::TaskStalled(late));
+        beat_all(&mut s, 502);
+        s.can_frame(502);
+        assert_eq!(
+            s.poll(502, true),
+            SupervisorEvent::Latched(SupervisorFault::TaskStalled(late))
+        );
+    }
+    let mut idle = Supervisor::new(start);
+    beat_all(&mut idle, 19_501);
+    assert_eq!(idle.poll(19_501, false), SupervisorEvent::Healthy);
+    let mut s = armed_at(start);
+    beat_all(&mut s, 19_500);
+    assert_eq!(s.poll(19_500, true), SupervisorEvent::Healthy);
+    beat_all(&mut s, 19_501);
+    assert_eq!(s.poll(19_501, true), SupervisorEvent::CommTimeout);
+    s.can_frame(19_502);
+    assert_eq!(
+        s.poll(19_502, true),
+        SupervisorEvent::Latched(SupervisorFault::CommTimeout)
+    );
+}

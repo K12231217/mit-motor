@@ -14,7 +14,7 @@
 | I2 | `unsafe` 只出现在 `software/bsp/src/**` 与 `software/app/src/{fault,sections}.rs` | `cargo xtask arch`：扫 `contracts`/`algorithms`；其余 crate 根写 `#![forbid(unsafe_code)]` |
 | I3 | 无堆：链接产物无 `__rust_alloc` | `cargo xtask arch`：`llvm-nm` 扫 release ELF |
 | I4 | 20 kHz 路径只由硬件事件驱动，**不含 `await`/`defmt`/锁/解包** | `cargo xtask arch`：扫 `firmware/src/bin/main.rs` 的 TIM1 更新 ISR 体 |
-| I5 | 跨优先级数据只用无锁快照/有界队列，满即丢并计数 | 已落地：`FastSnapshot` 由 `current @8` 单写、`monitor @1` `read_retry`；`CmdSnapshot`/`EncSnapshot` 由 `ctrl @4` 单写、`current @8` `read_once`；`CALIB_QUEUE` 满即丢，计数进 `FastView::dropped` |
+| I5 | 跨优先级数据只用无锁快照/有界队列，满即丢并计数 | `FastSnapshot`、`EncSnapshot` 见 §3.1，`CMD_QUEUE` 与 `CALIB_QUEUE` 满即丢并计数。当前 D/Q 与截止时间分字段原子发布，尚无整帧一致性保证 |
 | I6 | 每个 ISR 有周期上界，实测值进遥测 | **未落地**：DWT 打点与 `isr_cycles` 已有，无自动预算检查 |
 | I7 | 状态迁移只有一处：`MotorState` 只在 `protocol_fsm.rs`、`service_fsm*` 与 crate 根 | `cargo xtask arch`：命名扫描，命中未登记文件即失败 |
 
@@ -93,11 +93,11 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.joint.config_budget` | `software/contracts/src/joint/config_budget.rs` | `lib` | impl | 系统预算；只读 |
 | `lib.joint.service_contracts` | `software/contracts/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `bsp.motor.service_clock` | `software/bsp/src/motor/service_clock.rs` | `init` | impl | HSE 16M/PLL 170M 配置与读回；不匹配进 fault |
-| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 死区见 `config_hw::PWM_DEADTIME_NS` / ADR-20；emergency_moe_off；enable 检查 nFAULT 与 BIF |
+| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 死区见 `config_hw::PWM_DEADTIME_NS` / ADR-20；`wake` 初始化唤醒，`coast` 保持驱动唤醒，`sleep` 关桥并休眠，`enable_outputs` 无忙等，见 §6 |
 | `bsp.motor.bus_comp` | `software/bsp/src/motor/bus_comp.rs` | `init` | impl | COMP6(PB11)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE=1+SYSCFG_CFGR2 与 BIF 清除门 |
 | `bsp.motor.bus_adc` | `software/bsp/src/motor/bus_adc.rs` | `current @8` | impl | ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫；超时返 Err |
 | `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `ctrl @4` | impl | SPI1 总线唯一所有者；2 kHz 软件片选读 3 字节，只搬字节，不判帧 |
-| `bsp.motor.bus_can` | `software/bsp/src/motor/bus_can.rs` | `can @5` | impl | 当前未接线；FDCAN1→SIT3051TK：Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；精确 ID 过滤 |
+| `bsp.motor.bus_can` | `software/bsp/src/motor/bus_can.rs` | `can @5` | impl | 默认构型由软件任务轮询原始帧；FDCAN1→SIT3051TK：Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；精确 ID 过滤 |
 | `bsp.motor.service_dwt` | `software/bsp/src/motor/service_dwt.rs` | `current @8` | impl | DWT CYCCNT；先开 DCB.TRCENA，再使能计数器 |
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
 | `bsp.motor.service_trace` | `software/bsp/src/motor/service_trace.rs` | `current @8` | impl | PB6/PB7 TP_SYNC、DAC1 残差/冻结；无锁无日志 |
@@ -117,7 +117,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.motor.chain_fast` | `software/foc-fast-core/src/motor/chain_fast` | `current @8` | impl | 20 kHz 快环纯状态转移入口（零 HAL/标定依赖） |
 | `lib.motor.chain_sampling` | `software/foc-fast-core/src/motor/chain_sampling.rs` | `current @8` | impl | 控制面 `G_ctl` 窗口分类与 3-of-3/2-of-3 投影；与标定面 `G_cal` 物理分离 |
 | `lib.motor.chain_mit` | `software/foc-fast-core/src/motor/chain_mit.rs` | `ctrl @4` | impl | SI 单位 MIT 阻抗控制律；零 pu、显式力矩限幅 |
-| `lib.joint.service_supervisor` | `software/algorithms/src/joint/service_supervisor` | `calib @2` | impl | 心跳与超时锁存；clear 显式 |
+| `lib.joint.service_supervisor` | `software/algorithms/src/joint/service_supervisor` | `calib @2` | impl | 心跳与超时锁存，显式 clear；无状态 CAN 解码与反馈打包由任务调用 |
 | `lib.motor.service_math` | `software/foc-fast-core/src/motor/service_math.rs` | `lib` | impl | 无 libm 数值；纯函数 |
 | `lib.motor.service_safety` | `software/motor-safety/src/motor/service_safety.rs` | `safety @8` | impl | S-Plane 私有令牌/锁存/双缓冲标定库；只依赖 contracts |
 | `lib.joint.service_user` | `software/algorithms/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
@@ -257,12 +257,12 @@ software/firmware/               # 现有固件（独立 workspace，单 bin mai
 
 ### 3.1 `snapshot.rs` —— 快环↔慢环的唯一通道
 
-各视图复用私有 `Snapshot<V, N>` 实现，各有独立槽与单一写者。
+contracts 内的视图复用私有 `Snapshot<V, N>`，固件另有编码器快照。每个槽只有一个写者。
 
 | 方向 | 写者 | 读者 | 读者代价 |
 |---|---|---|---|
-| `FastSnapshot` | `current @8` | `monitor @1` | `read_retry`，重试预算见 `config_budget` |
-| `CmdSnapshot` | `ctrl @4` | `current @8` | `read_once`，失败沿用上一拍并检查新鲜度 |
+| `FastSnapshot` | `current @8` | `can @5`、`monitor @1` | `read_retry`，重试预算见 `config_budget` |
+| `EncSnapshot` | `ctrl @4` | `current @8`、`can @5`、`calib @2` | `read_once`，快环沿用上一拍并检查新鲜度 |
 
 协议（`V` 按 `[AtomicU32; N]` 存储，**全程安全代码**，因此 `contracts` 能保持 `forbid(unsafe_code)`）：
 
@@ -311,9 +311,8 @@ None
 
 三个快照各自定长、各自一个具体类型（`FastSnapshot` = 16 word / `CmdSnapshot` = 6 word /
 `GainSnapshot` = 8 word），发布与读取协议收在私有的 `Snapshot<V, N>` 里（ADR-17）。
-`const N` 会把 `write/read_once` 按 16/6/8 单态化三次；当前固件已接入 `FastSnapshot`
-（16 word）与 `CmdSnapshot`（6 word）的读写调用方，`GainSnapshot` 仍无运行期消费者，
-其单态化产物为零。以 `cargo xtask size` 复核；若三次单态化挤占预算，再退回
+`const N` 会把 `write/read_once` 按 16/6/8 单态化三次；固件接入 `FastSnapshot`，
+`CmdSnapshot` 与 `GainSnapshot` 当前无运行期消费者。以 `cargo xtask size` 复核；若三次单态化挤占预算，再退回
 "非泛型超集 + 定长切片"，不拆回三份手写协议。
 
 ### 3.2 `events.rs` —— 慢速任务之间的事件与指令
@@ -405,29 +404,48 @@ pub const TRC_Q: usize = 8;
 | prio | 任务 | 绑定 | 周期 | 预算 |
 |---|---|---|---|---|
 | 8 | `current` | TIM1_UP（现）/ ADC 完成（DMA 为规划） | 50 µs | ≤25 µs（含快照发布 <0.5 µs）|
-| 5 | `can`（计划） | FDCAN1_IT0 | 当前未接线 | — |
-| 4 | `ctrl` | 软件 dispatcher | 500 µs（2 kHz） | SPI1 读帧 + 帧判据 + 速度 + MIT；单写 `ENC`/`CMD` 快照 |
-| 2 | `calib` | 软件 dispatcher | 1 ms 轮询 | TLS SVD/状态机/监督器；剩余预算 |
+| 5 | `can` | 软件 dispatcher | 1 ms 绝对定时 | 每拍最多读三帧，活动会话尝试发送 FB 和 FB_DIAG |
+| 4 | `ctrl` | 软件 dispatcher | 500 µs（2 kHz） | SPI1 读帧 + 帧判据 + 速度 + MIT；单写编码器快照，MIT 结果未接入目标 |
+| 2 | `calib` | 软件 dispatcher | 1 ms 绝对定时 | TLS SVD/状态机/监督器；剩余预算 |
 | 1 | `monitor` | 软件 dispatcher | 慢速 | 诊断读取与待封存检查 |
 
+RTIC 软件 dispatcher 列表为 `SPI2, SPI3, SPI4, I2C1_EV`。默认构型由 `can @5` 独占
+`bus_can`，轮询包含 bus-off 恢复。无活动桥会话时静默，发送忙只计数。
+通过解码的帧连同接收时间和会话代号进入容量为 `CMD_Q` 的 FIFO。
+`calib @2` 检测到丢帧计数变化时撤销 Run 授权并请求换代。
+
 当前固件把 `Supervisor::poll` 放在 `calib @2` 的 1 ms 节拍里：`TaskId::Current`
-心跳取自 `current @8` 发布的 TIM5 时间戳，`TaskId::Can` 心跳取自 `ctrl @4` 的
-`CTRL_BEAT_US`（命令发布节拍；FDCAN 任务尚未实现）。停摆窗口
-`SUPERVISOR_TASK_STALL_US = 20 × 50 µs`，覆盖两个 `ctrl` 标称周期。
+心跳取自 `current @8` 发布的 TIM5 时间戳，`TaskId::Can` 心跳取自 `can @5` 的
+`CAN_BEAT_US`。停摆窗口 `SUPERVISOR_TASK_STALL_US = 20 × 50 µs`。
 单拍相位沿由 `calib` 侧新鲜度判据重播种，不当作任务死亡。
 
-`ctrl @4` 按 500 µs 绝对截止时间调度，读取 E1、运行 `EncoderMonitor`、按有效帧间隔
-差分测速并执行 MIT 外环，把 `(t_us, theta_e, omega_e, health_flags)` 经 4 word seqlock 发布给
-`current @8`，并发布 `CmdSnapshot`。模式由 `calib @2` 经 `MODE_ATOMIC` 广播，
-`FsmRuntime`/`MotorState` 仍是 `calib @2` 单写。
+`calib @2` 单写 FSM 与 Supervisor，只有 Run 要求命令持续到达。普通命令须通过 TTL、
+会话下限和 FSM 检查才更新通信时间。Run 选择模式并绑定接受会话，后续 SetTarget
+发布 D/Q 和有效期；旧会话的 Run/Target 由 `MIN_SESSION` 与 `RUN_SESSION` 复核撤销。
+`current @8` 检查授权、目标新鲜度、编码器和安全状态，读取 `ctrl @4` 发布的电角度与
+速度进行外推。
+
+`ctrl @4` 按 500 µs 绝对截止时间调度，逾期重锚到 `now + 500 µs`，读取 E1、运行
+`EncoderMonitor`、按 `250..=1000 µs` 内的有效帧间隔差分测速，经 `clamp_omega_mech`
+限制到 ±320 rpm，锁存瞬间清零电角速度。`(t_us, theta_e, omega_e, health_flags)` 经
+4 word seqlock 发布给 `current @8`；MIT 结果当前不接入目标。模式由 `calib @2` 经
+`MODE_ATOMIC` 广播，`FsmRuntime`/`MotorState` 仍是 `calib @2` 单写。
 20 kHz ISR 只 `read_once`，从最近有效帧起线性外推至多 `ENC_EXTRAP_MAX_US = 1000 µs`。
 按 `config_policy` 的 320 rpm、14 极对计算，窗口内电角位移为 26.88°，低于 30° 预算。
 ISR 不做 SPI、测速或 MIT；`FastSnapshot`
 按 1 kHz 抽帧发布，发布成本计入最终的 DWT `elapsed`。
 
-默认 Release 未启用 HIL feature，`init` 不调用 `pwm.enable()`，桥保持关断。
-仅台架构型可选 `hil-enable-zero`（零调制）或 `hil-open-loop`（开环），两者编译期互斥。
-使能仍须满足唤醒、母线与故障检查，具体条件见 `firmware/src/bin/main.rs` 的 `init`。
+`ClearFault` 单独路由。白名单仅含 `CommTimeout`、`AdcTimeout`、`UnderVoltage` 和
+`NfaultPin`。`calib` 根据关桥标志、原始健康窗口和编码器状态发起请求。
+只有 `current` 在锁存恢复路径调用 `rearm_checked` 和 `SAFETY_INTERLOCK.rearm()`。
+`calib` 收到同代 ACK 且联锁已解除后才清监督器并回到 Idle，继续运行须重新发送 Run。
+纯通信超时只使 FSM 进入 Fault；安全层仍为 Armed 时由原始健康窗口与关桥状态回写同代
+ACK，锁存路径才需要 `rearm_checked` 与 `SAFETY_INTERLOCK.rearm()`。
+
+默认构型在初始化时 `wake`，保持桥关断。运行期 `coast` 清 MOE、通道使能和 CCR，
+保留 nSLEEP 电平。`sleep` 再拉低 nSLEEP。`enable_outputs` 检查驱动已唤醒、nFAULT 高、
+BIF 和 AOE 均清零，不等待唤醒。互斥的 `hil-enable-zero` 与 `hil-open-loop` 仅在初始化
+检查后尝试 `enable`，不启动 CAN 任务，也不编入 CAN 闭环与恢复路径。
 
 ### 6.1 启动标定与 bank 2 持久化
 

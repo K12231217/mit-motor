@@ -369,3 +369,64 @@ fn every_state_and_reject_is_reachable_and_boot_is_not() {
         assert!(rejects.contains(&want), "{want:?} 从未产生");
     }
 }
+
+#[test]
+fn clear_whitelist_and_quiet_window() {
+    use FaultCode as F;
+
+    for raw in 0..=u8::MAX {
+        let Some(code) = F::from_u8(raw) else {
+            continue;
+        };
+        let allowed = match code {
+            F::CommTimeout | F::AdcTimeout | F::UnderVoltage | F::NfaultPin => true,
+            F::None
+            | F::OverVoltage
+            | F::OverCurrent
+            | F::OverTemp
+            | F::EncoderCrc
+            | F::ClockMismatch
+            | F::CalibLatched
+            | F::HardFault => false,
+        };
+        assert_eq!(clear_fault_eligible(code), allowed, "{code:?}");
+        for us in [499_999, 500_000, 500_001] {
+            assert_eq!(
+                clear_fault_gate(code, us, true, true),
+                allowed && us >= 500_000,
+                "{code:?} {us}"
+            );
+            assert!(!clear_fault_gate(code, us, false, true));
+            assert!(!clear_fault_gate(code, us, true, false));
+        }
+    }
+}
+
+#[test]
+fn record_change_controls_entry_and_clear_requires_new_run() {
+    let mut fsm = FsmRuntime::new(true);
+    let run = SysEvent::Cmd(Cmd::SetMode(Mode::Run));
+    assert_eq!(fsm.apply(SysEvent::SelfTestPassed), Ok(LoopAction::Coast));
+    fsm.set_record_valid(false);
+    assert_eq!(fsm.apply(run), Err(Reject::NotCalibrated));
+    fsm.set_record_valid(true);
+    assert_eq!(fsm.apply(run), Ok(LoopAction::Current));
+    assert_eq!(fsm.state(), MotorState::ClosedLoop);
+    let code = FaultCode::CommTimeout;
+    assert_eq!(fsm.apply(SysEvent::HwFault(code)), Ok(LoopAction::Coast));
+    assert_eq!(fsm.fault_code(), Some(code));
+    assert_eq!(fsm.apply(run), Err(Reject::FaultLatched));
+    assert_eq!(
+        fsm.apply(SysEvent::ClearFault {
+            fault_free_us: 500_000
+        }),
+        Ok(LoopAction::Coast)
+    );
+    assert_eq!(fsm.state(), MotorState::Idle);
+    assert_eq!(fsm.fault_code(), None);
+    assert_eq!(
+        fsm.apply(SysEvent::Cmd(target_cmd())),
+        Err(Reject::NotRunning)
+    );
+    assert_eq!(fsm.apply(run), Ok(LoopAction::Current));
+}

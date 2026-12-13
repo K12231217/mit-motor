@@ -3,8 +3,9 @@
 //! 输出只接受 [`Duty`]：调制量在构造点已按 `D_MAX` 夹紧（PRE-08）。六路全低是
 //! `Duty::Coast`，不能用零调制量冒充。
 //!
-//! 安全顺序：`init` 结束时 `nSLEEP` 低、`MOE = 0`、`AOE = 0`、六路输出关闭；`enable`
-//! 先检查 `AOE` 与 `nFAULT`，再置零调制量、拉高 `nSLEEP`、等 1 ms、开通道、置 `MOE`。
+//! 安全顺序：`init` 结束时 `nSLEEP` 低、`MOE = 0`、`AOE = 0`、六路输出关闭。驱动睡眠与
+//! PWM 关断解耦：`wake` 只在初始化时拉高 `nSLEEP` 并等 `tPUD`；运行期 `coast` 只清
+//! `MOE/CCR` 且保持 `nSLEEP = 1`，`enable_outputs` 零忙等开桥。
 //! 2026-11-27 网表**没有 TIM1_BKIN 网络**：`BKE = 0`，硬件过压 break 不存在（HR-401 缺口）；
 //! `AOE = 0` 仍保留，防止未来接回 BKIN 后自动恢复。
 
@@ -49,6 +50,8 @@ pub enum PwmFault {
     NfaultLow,
     /// `TIM1_SR.BIF` 硬件 Break 仍处于锁存态。
     BreakLatched,
+    /// `wake` 尚未成功：`nSLEEP` 未稳定拉高。
+    NotAwake,
 }
 
 /// 故障/异常无锁硬关桥：立刻清 `MOE`、关六路 `CCER`、拉低 `PC7 (nSLEEP)`。
@@ -97,6 +100,8 @@ pub struct PwmState {
     pub ccer: u32,
     /// 六路全关：`MOE=0` 且三对 `CCxE/CCxNE` 全 0。
     pub outputs_off: bool,
+    /// `nSLEEP` 已拉高且 `wake` 成功。
+    pub driver_awake: bool,
 }
 
 /// TIM1 与六路栅极输入的所有者。
@@ -110,6 +115,7 @@ pub struct Pwm {
     _ch3n: ComplementaryPwmPin<'static, TIM1, Ch3>,
     n_sleep: Output<'static, PC7>,
     n_fault: Input<'static, PC8>,
+    driver_awake: bool,
 }
 
 impl Pwm {
@@ -203,6 +209,7 @@ impl Pwm {
             _ch3n: ch3n,
             n_sleep,
             n_fault,
+            driver_awake: false,
         }
     }
 
@@ -229,12 +236,24 @@ impl Pwm {
         }
     }
 
-    /// 只唤醒驱动（nSLEEP 高），保持 MOE=0、六路关闭；用于电流零位/采样链自检。
+    /// 唤醒驱动（`nSLEEP` 高），保持 `MOE=0`、`CCR=0`、六路通道关闭；用于初始化与电流
+    /// 零位/采样链自检。
     ///
     /// # Errors
     ///
     /// 唤醒后 `nFAULT` 仍为低：立刻把 `nSLEEP` 拉回低并返回错误，不继续采样。
     pub fn wake(&mut self) -> Result<(), PwmFault> {
+        let r = TIM1_REGS;
+        r.bdtr().modify(|w| w.set_moe(false));
+        r.ccer().modify(|w| {
+            for n in 0..3 {
+                w.set_cce(n, false);
+                w.set_ccne(n, false);
+            }
+        });
+        for n in 0..3 {
+            r.ccr(n).write(|w| w.set_ccr(0));
+        }
         self.n_sleep.set_high();
         // nSLEEP 的 1 ms 是 DS 的最小值，实测 nFAULT 会晚于 1 ms 才释放；
         // 手动复位时 5V/驱动状态可能更慢，最多等 100 ms。仍低才判故障，
@@ -243,39 +262,82 @@ impl Pwm {
             // ~10 ms per iteration at the observed 3-cycle delay loop.
             cortex_m::asm::delay(SYS_CLK_HZ / 300);
             if !self.n_fault.is_low() {
+                self.driver_awake = true;
                 return Ok(());
             }
         }
         self.n_sleep.set_low();
+        self.driver_awake = false;
         Err(PwmFault::NfaultLow)
     }
 
-    /// 六路全低，三相高阻。
+    /// 运行期零阻塞关桥：清 `MOE`、`CCR` 与通道，保持 `nSLEEP = 1` 与 `driver_awake`。
     pub fn coast(&mut self) {
-        self.disable();
+        let r = TIM1_REGS;
+        r.bdtr().modify(|w| w.set_moe(false));
+        r.ccer().modify(|w| {
+            for n in 0..3 {
+                w.set_cce(n, false);
+                w.set_ccne(n, false);
+            }
+        });
+        for n in 0..3 {
+            r.ccr(n).write(|w| w.set_ccr(0));
+        }
     }
 
-    /// 置 MOE；只允许在自检通过或故障清除后调用。
+    /// 完全睡眠驱动：关桥后拉低 `nSLEEP`。
+    pub fn sleep(&mut self) {
+        self.coast();
+        self.n_sleep.set_low();
+        self.driver_awake = false;
+    }
+
+    /// [`Self::sleep`] 的旧名。
+    pub fn disable(&mut self) {
+        self.sleep();
+    }
+
+    /// 兼容旧调用方：未唤醒先唤醒，再零忙等开桥。
     ///
     /// # Errors
     ///
-    /// `AOE` 读回为真，或 `nFAULT` 为低时返回错误并保持输出关闭。
+    /// 唤醒失败或 [`Self::enable_outputs`] 的前置检查失败。
     pub fn enable(&mut self) -> Result<(), PwmFault> {
+        if !self.driver_awake {
+            self.wake()?;
+        }
+        cortex_m::asm::delay(SYS_CLK_HZ / 500);
+        self.enable_outputs()
+    }
+
+    /// 运行期零忙等开桥：`driver_awake && !nFAULT && !BIF && !AOE` 时先写中性占空比再置
+    /// `MOE = 1`；不满足则返回错误并保持输出关闭。
+    ///
+    /// # Errors
+    ///
+    /// 未唤醒、`nFAULT` 为低、硬件 Break 锁存或 `AOE` 置位。
+    pub fn enable_outputs(&mut self) -> Result<(), PwmFault> {
         let r = TIM1_REGS;
+        if !self.driver_awake {
+            self.coast();
+            return Err(PwmFault::NotAwake);
+        }
         if r.bdtr().read().aoe() {
+            self.coast();
             return Err(PwmFault::AoeSet);
         }
         if self.n_fault.is_low() {
+            self.coast();
             return Err(PwmFault::NfaultLow);
         }
         if r.sr().read().bif() {
+            self.coast();
             return Err(PwmFault::BreakLatched);
         }
 
         // 先在输出关闭时写入 50 % 零矢量，再开通道与 MOE。
         self.set_duty(Duty::zero_modulation());
-        self.n_sleep.set_high();
-        cortex_m::asm::delay(SYS_CLK_HZ / 500);
         r.ccer().modify(|w| {
             for n in 0..3 {
                 w.set_cce(n, true);
@@ -285,23 +347,15 @@ impl Pwm {
         r.bdtr().modify(|w| w.set_moe(true));
 
         if r.bdtr().read().aoe() {
-            self.disable();
+            self.coast();
             return Err(PwmFault::AoeSet);
         }
         Ok(())
     }
 
-    /// 清 MOE、关通道、拉低 `nSLEEP`；`AOE = 0` 保证不会自动恢复。
-    pub fn disable(&mut self) {
-        let r = TIM1_REGS;
-        r.bdtr().modify(|w| w.set_moe(false));
-        r.ccer().modify(|w| {
-            for n in 0..3 {
-                w.set_cce(n, false);
-                w.set_ccne(n, false);
-            }
-        });
-        self.n_sleep.set_low();
+    /// 驱动是否已唤醒且 `nSLEEP` 保持高。
+    pub const fn driver_awake(&self) -> bool {
+        self.driver_awake
     }
 
     /// 运行期检测 `nFAULT` 是否拉低（供 20 kHz ISR 零延迟监控）。
@@ -330,6 +384,7 @@ impl Pwm {
             n_sleep: self.n_sleep.is_set_high(),
             ccer: r.ccer().read().0,
             outputs_off: !bdtr.moe() && r.ccer().read().0 & 0x3F == 0,
+            driver_awake: self.driver_awake,
         }
     }
 }
