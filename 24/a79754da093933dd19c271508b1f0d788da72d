@@ -1,0 +1,16 @@
+AGENTS.md
+  h_e11b342b44f5f6 40
+docs/FOC_CONTRACT.md
+  h_e11b342b44f5f6 1,3-4,6,8-11,13,15-21,23-31,33-36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "24a79754da093933dd19c271508b1f0d788da72d",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
