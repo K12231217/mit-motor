@@ -101,7 +101,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `bsp.motor.service_dwt` | `software/bsp/src/motor/service_dwt.rs` | `current @8` | impl | DWT CYCCNT；先开 DCB.TRCENA，再使能计数器 |
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
 | `bsp.motor.service_trace` | `software/bsp/src/motor/service_trace.rs` | `current @8` | impl | PB6/PB7 TP_SYNC、DAC1 残差/冻结；无锁无日志 |
-| `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `init` | impl | 当前未接线；bank 2 标定槽读/擦/写与 UID（`BKER=1` + bank 内页号，`CALIB_WRITE_ENABLED=true`） |
+| `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `monitor @1` | impl | 启动期只读 UID 与 A/B 槽，运行期单写 bank 2；单 bank 拒绝槽访问，同值跳过，写后回读 |
 | `bsp.motor.service_ccm` | `software/bsp/src/motor/service_ccm.rs` | `init` | impl | `.ccmram` LMA→VMA 搬运；启动期一次性、字对齐、dsb+isb |
 | `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | scaffold | Board 单实例；构造后 move 移交 |
 | `lib.motor.service_gate` | `software/algorithms/src/motor/service_gate` | `calib @2` | impl | GainGate 唯一写者；组窗不写主窗 |
@@ -170,7 +170,7 @@ software/bsp/                  # 唯一 unsafe 层（包名 bsp）[clock/pwm/adc
   src/motor/service_dwt.rs     #   CYCCNT 计时与剖面（先 DCB.TRCENA）
   src/motor/service_timebase.rs#   TIM5 @1 MHz；defmt 时间戳
   src/motor/service_trace.rs  #   PB6/PB7 TP_SYNC + DAC1_OUT1/2 遥测
-  src/motor/service_calib.rs  #   标定槽读写与 UID，当前未接线
+  src/motor/service_calib.rs  #   UID、bank 2 双槽读取与擦写校验（见 §6）
   src/motor/service_ccm.rs    #   .ccmram LMA→VMA 搬运（启动期一次性；dsb+isb）
   src/motor/bus_dma.rs         #   [计划] 3 通道搬运与完成序
   src/motor/bus_can.rs         #   FDCAN1→SIT3051TK：PA11/PA12 AF9、Classic CAN 1 Mbit/s、8 B
@@ -428,6 +428,12 @@ ISR 不做 SPI、测速或 MIT；`FastSnapshot`
 默认 Release 未启用 HIL feature，`init` 不调用 `pwm.enable()`，桥保持关断。
 仅台架构型可选 `hil-enable-zero`（零调制）或 `hil-open-loop`（开环），两者编译期互斥。
 使能仍须满足唤醒、母线与故障检查，具体条件见 `firmware/src/bin/main.rs` 的 `init`。
+
+### 6.1 启动标定与 bank 2 持久化
+
+`init` 通过 `service_calib` 读取双槽。`service_gate` 逐槽校验 v2 格式、CRC、板 UID、两态零偏和重建后的三相增益，在合格槽中取最大 `seq`，同序取 A。没有合格槽时沿用启动零位。选中槽的使能零偏与启动零位偏差超限时，关桥并锁存 `CalInvalid`。通过时用同一份标定初始化 `FastLoop`，经安全许可发布到 `CALIB_BANK`。`active_gen` 与 `promo_gen` 从 1 起步，首次 TLS 晋升用 2，与 Flash 序号独立。
+
+目前仅 `hil-calib-rww` 向 `monitor @1` 发出一次持久化请求，与两种开桥构型编译期互斥。任务清除并读回 MOE，确认断桥后由 `CalibStore` 规划非活动槽，同载荷跳过。BSP 擦写并校验后，任务再次读回，逐字节匹配计划才确认切槽。失败保留内存中的原活动槽，重启按实际槽内容重新选取。
 
 ## 7. 段与保留区
 

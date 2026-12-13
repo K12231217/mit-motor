@@ -2,11 +2,11 @@
 //!
 //! 记录字节布局与 CRC 在 `contracts::motor::protocol_calib`；本模块只负责
 //! "擦两页 → 按 64 bit 双字编程 → 回读校验"。代码在 bank 1，擦写 bank 2 不会
-//! 停取指（RM0440 Table 7 的 RWW），但擦除期间任何 flash 访问都会等待，因此
-//! 只在 `init`/标定任务里调用，不进 20 kHz 环。
+//! 停取指（RM0440 Table 7 的 RWW），因此只在 `init`/标定任务里调用，不进 20 kHz 环。
 //!
 //! 擦写序列按 RM0440 §3.3.7（双 bank 下 `PNB` 64–127 为 bank 2）与 §3.3.8
-//! （64 bit 双字编程：先写低字、再写高字，之后只等 BSY）。
+//! （64 bit 双字编程：先写低字、再写高字，之后只等 BSY）。单 bank 映射下
+//! `0x0804_0000` 不存在，擦写与读取一律拒绝，避免破坏单 bank 映射。
 
 use contracts::motor::config_hw::{CALIB_SLOT_BYTES, FLASH_BANK2_BASE, FLASH_PAGE_BYTES};
 use contracts::motor::protocol_calib::CALIB_RECORD_BYTES;
@@ -21,8 +21,12 @@ const BANK2_FIRST_PAGE: u8 = 0;
 
 const _: () = assert!(BANK2_FIRST_PAGE + 4 <= 32);
 
-/// 等待 flash 空闲的循环上限；超时即报错，不无限等。
-const BUSY_LIMIT: u32 = 2_000_000;
+/// `FLASH_OPTR.DBANK`（RM0440 Rev 9 §3.3.1）：1 = 双 bank。
+const OPTR_DBANK: u32 = 1 << 22;
+
+/// 等待 flash 空闲的循环上限；超时即报错，不无限等。覆盖 82 µs 双字编程与
+/// ~40 ms 页擦除（170 MHz 下 ≤0.7 M 周期），留足余量仍能在 ~0.5 s 内判超时。
+const BUSY_LIMIT: u32 = 16_000_000;
 
 /// A/B 槽。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,48 +60,108 @@ pub enum CalibFlashError {
     Erase,
     /// 编程阶段报错。
     Program,
-    /// 写路径尚未启用（页号映射未确认）。
+    /// 写路径尚未启用。
     Disabled,
+    /// 当前映射是单 bank，`0x0804_0000` 不是合法 flash。
+    SingleBank,
 }
 
 /// 写路径总开关。
-///
-/// 2026-11-28 实测：`PNB=32`/`PNB=64` 置 `STRT` 后 BSY 正常、无错误标志，但
-/// `0x0804_0000` 内容不变（空白检查失败）。在按 RM0440 确认 bank 2 页号映射前，
-/// 禁止擦写，避免误erase bank 1 的代码页。
 pub const CALIB_WRITE_ENABLED: bool = true;
 
 /// 读一槽记录原始字节（不做 CRC，交给 `CalibRecord::decode`）。
-pub fn read(slot: CalibSlot) -> [u8; CALIB_RECORD_BYTES] {
-    let mut out = [0u8; CALIB_RECORD_BYTES];
-    let base = slot.address() as *const u8;
-    for (i, byte) in out.iter_mut().enumerate() {
-        // bank 2 是 memory-mapped flash；只读不改状态。
-        *byte = unsafe { core::ptr::read_volatile(base.add(i)) };
+pub fn read(slot: CalibSlot) -> Result<[u8; CALIB_RECORD_BYTES], CalibFlashError> {
+    if !dual_bank() {
+        return Err(CalibFlashError::SingleBank);
+    }
+    Ok(read_raw(slot))
+}
+
+/// 一次读回两个槽的原始 64 B，供启动期 A/B 选择。
+pub fn read_pair() -> Result<([u8; CALIB_RECORD_BYTES], [u8; CALIB_RECORD_BYTES]), CalibFlashError>
+{
+    if !dual_bank() {
+        return Err(CalibFlashError::SingleBank);
+    }
+    Ok((read_raw(CalibSlot::A), read_raw(CalibSlot::B)))
+}
+
+/// 芯片 96 bit UID（`0x1FFF_7590` 起 3 个字，小端按字节返回）。
+pub fn uid96() -> [u8; 12] {
+    const UID_BASE: u32 = 0x1FFF_7590;
+    let base = UID_BASE as *const u32;
+    let mut out = [0u8; 12];
+    for (word, bytes) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // 系统存储区的只读 UID。
+        let value = unsafe { core::ptr::read_volatile(base.add(word)) };
+        *bytes = value.to_le_bytes();
     }
     out
 }
 
-/// 擦除槽所在的两页并写入一条记录，最后回读校验。
+/// 擦除槽所在的两页并写入一条记录；内容已相同则跳过擦写，写入后回读校验。
 pub fn write(slot: CalibSlot, raw: &[u8; CALIB_RECORD_BYTES]) -> Result<(), CalibFlashError> {
     if !CALIB_WRITE_ENABLED {
         return Err(CalibFlashError::Disabled);
     }
+    if !dual_bank() {
+        return Err(CalibFlashError::SingleBank);
+    }
+    if &read_raw(slot) == raw {
+        return Ok(());
+    }
     let flash = pac::FLASH;
-    unlock(&flash);
+    let guard = FlashLockGuard::acquire();
+    let outcome = erase_slot(&flash, slot).and_then(|()| program(&flash, slot.address(), raw));
+    clear_flags(&flash);
+    drop(guard);
+    outcome?;
+    if &read_raw(slot) != raw {
+        return Err(CalibFlashError::Verify);
+    }
+    Ok(())
+}
 
+/// `unlock()` 之后无论成功、超时还是错误返回，`Drop` 都把 `FLASH_CR.LOCK` 置回 1。
+struct FlashLockGuard;
+
+impl FlashLockGuard {
+    fn acquire() -> Self {
+        let flash = pac::FLASH;
+        unlock(&flash);
+        Self
+    }
+}
+
+impl Drop for FlashLockGuard {
+    fn drop(&mut self) {
+        let flash = pac::FLASH;
+        lock(&flash);
+    }
+}
+
+fn dual_bank() -> bool {
+    pac::FLASH.optr().read().0 & OPTR_DBANK != 0
+}
+
+#[inline(never)]
+fn read_raw(slot: CalibSlot) -> [u8; CALIB_RECORD_BYTES] {
+    let base = slot.address() as *const u32;
+    let mut out = [0u8; CALIB_RECORD_BYTES];
+    // bank 2 是 memory-mapped flash；按 32 bit 对齐读，只读不改状态。
+    for (word, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *chunk = unsafe { core::ptr::read_volatile(base.add(word)) }.to_le_bytes();
+    }
+    out
+}
+
+#[inline(never)]
+fn erase_slot(flash: &pac::flash::Flash, slot: CalibSlot) -> Result<(), CalibFlashError> {
     let base = slot.address();
     let pages = CALIB_SLOT_BYTES / FLASH_PAGE_BYTES;
     for page in 0..pages {
         let addr = base + page * FLASH_PAGE_BYTES;
-        erase_page(&flash, addr)?;
-    }
-    program(&flash, base, raw).map_err(|_| CalibFlashError::Program)?;
-    lock(&flash);
-
-    let back = read(slot);
-    if &back != raw {
-        return Err(CalibFlashError::Verify);
+        erase_page(flash, addr)?;
     }
     Ok(())
 }
@@ -111,7 +175,9 @@ fn lock(flash: &pac::flash::Flash) {
     flash.cr().modify(|w| w.set_lock(true));
 }
 
-fn wait_idle(flash: &pac::flash::Flash) -> Result<(), CalibFlashError> {
+/// 只等 `!BSY`，不看错误标志：调用方随后会清掉上一轮残留的 `PROGERR` 等。
+#[inline(never)]
+fn wait_not_busy(flash: &pac::flash::Flash) -> Result<(), CalibFlashError> {
     for _ in 0..BUSY_LIMIT {
         if !flash.sr().read().bsy() {
             return Ok(());
@@ -120,16 +186,50 @@ fn wait_idle(flash: &pac::flash::Flash) -> Result<(), CalibFlashError> {
     Err(CalibFlashError::Timeout)
 }
 
-/// STRT/双字写之后：硬件的 BSY 不是同一拍置位，先等它起来再等它落下。
-fn wait_busy_then_idle(flash: &pac::flash::Flash) -> Result<(), CalibFlashError> {
+#[inline(never)]
+fn wait_idle(flash: &pac::flash::Flash) -> Result<(), CalibFlashError> {
     for _ in 0..BUSY_LIMIT {
-        if flash.sr().read().bsy() {
-            break;
+        let sr = flash.sr().read();
+        if sr.bsy() {
+            continue;
         }
+        if has_error(&sr) {
+            return Err(CalibFlashError::Fault);
+        }
+        return Ok(());
     }
-    wait_idle(flash)
+    Err(CalibFlashError::Timeout)
 }
 
+/// STRT/双字写之后：硬件的 BSY 不是同一拍置位，先等它起来再等它落下；
+/// 等待期间任一错误标志置位立即返回。跑满上限仍未见 `BSY`/`EOP` 说明操作
+/// 根本没有启动，必须报超时，绝不静默当成成功。
+#[inline(never)]
+fn wait_busy_then_idle(flash: &pac::flash::Flash) -> Result<(), CalibFlashError> {
+    for _ in 0..BUSY_LIMIT {
+        let sr = flash.sr().read();
+        if has_error(&sr) {
+            return Err(CalibFlashError::Fault);
+        }
+        if sr.bsy() || sr.eop() {
+            return wait_idle(flash);
+        }
+    }
+    Err(CalibFlashError::Timeout)
+}
+
+#[inline(never)]
+fn has_error(sr: &pac::flash::regs::Sr) -> bool {
+    sr.operr()
+        || sr.progerr()
+        || sr.wrperr()
+        || sr.pgaerr()
+        || sr.sizerr()
+        || sr.pgserr()
+        || sr.miserr()
+}
+
+#[inline(never)]
 fn clear_flags(flash: &pac::flash::Flash) {
     flash.sr().modify(|w| {
         w.set_eop(true);
@@ -143,26 +243,20 @@ fn clear_flags(flash: &pac::flash::Flash) {
     });
 }
 
+#[inline(never)]
 fn check_flags(flash: &pac::flash::Flash) -> Result<(), CalibFlashError> {
-    let sr = flash.sr().read();
-    if sr.operr()
-        || sr.progerr()
-        || sr.wrperr()
-        || sr.pgaerr()
-        || sr.sizerr()
-        || sr.pgserr()
-        || sr.miserr()
-    {
+    if has_error(&flash.sr().read()) {
         return Err(CalibFlashError::Fault);
     }
     Ok(())
 }
 
+#[inline(never)]
 fn erase_page(flash: &pac::flash::Flash, address: u32) -> Result<(), CalibFlashError> {
     let offset = address - FLASH_BANK2_BASE;
     let page = BANK2_FIRST_PAGE + (offset / FLASH_PAGE_BYTES) as u8;
 
-    wait_idle(flash)?;
+    wait_not_busy(flash)?;
     clear_flags(flash);
     flash.cr().modify(|w| {
         w.set_pg(false);
@@ -175,18 +269,20 @@ fn erase_page(flash: &pac::flash::Flash, address: u32) -> Result<(), CalibFlashE
         w.0 |= 1 << 11;
         w.set_strt(true);
     });
+    cortex_m::asm::dsb();
     wait_busy_then_idle(flash)?;
     check_flags(flash)?;
     clear_flags(flash);
     Ok(())
 }
 
+#[inline(never)]
 fn program(
     flash: &pac::flash::Flash,
     address: u32,
     raw: &[u8; CALIB_RECORD_BYTES],
 ) -> Result<(), CalibFlashError> {
-    wait_idle(flash)?;
+    wait_not_busy(flash)?;
     clear_flags(flash);
     flash.cr().modify(|w| {
         w.set_per(false);
@@ -205,28 +301,16 @@ fn program(
             core::ptr::write_volatile(addr as *mut u32, u32::from_le_bytes(lo));
             core::ptr::write_volatile((addr + 4) as *mut u32, u32::from_le_bytes(hi));
         }
+        cortex_m::asm::dsb();
         wait_busy_then_idle(flash)?;
         check_flags(flash)?;
+        clear_flags(flash);
         addr += 8;
     }
-    clear_flags(flash);
     Ok(())
 }
 
 /// 原始状态字（调试用；位含义见 RM0440 FLASH_SR）。
 pub fn status_bits() -> u32 {
     pac::FLASH.sr().read().0
-}
-
-/// 芯片 96 bit UID（`0x1FFF_7590` 起 3 个字）。
-pub fn uid96() -> [u32; 3] {
-    let base = 0x1FFF_7590u32 as *const u32;
-    // 系统存储区的只读 UID。
-    unsafe {
-        [
-            core::ptr::read_volatile(base),
-            core::ptr::read_volatile(base.add(1)),
-            core::ptr::read_volatile(base.add(2)),
-        ]
-    }
 }
