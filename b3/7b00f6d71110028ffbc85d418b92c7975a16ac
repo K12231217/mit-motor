@@ -1,0 +1,20 @@
+.agents/skills/mit-motor-governance/SKILL.md
+  h_e11b342b44f5f6 95-96
+README.md
+  h_e11b342b44f5f6 57-58
+docs/architecture/governance-audit-2026-12-01.md
+  h_e11b342b44f5f6 1-295
+docs/engineering/AGENT_TASK_PROTOCOL.md
+  h_e11b342b44f5f6 1-232
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b37b00f6d71110028ffbc85d418b92c7975a16ac",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
