@@ -1,0 +1,24 @@
+AGENTS.md
+  h_e11b342b44f5f6 1,3-4,6,8-17,21,24,30-32,34,38,40-42,44,46,48-49,51-56
+docs/FOC_CONTRACT.md
+  h_e11b342b44f5f6 1-57
+docs/INDEX.md
+  h_e11b342b44f5f6 30,36
+software/xtask/src/elf_audit.rs
+  h_e11b342b44f5f6 1-941
+software/xtask/src/hygiene.rs
+  h_e11b342b44f5f6 566-567
+software/xtask/src/main.rs
+  h_e11b342b44f5f6 7,10,106-109,140-141,149-150,189-195
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7960177c401a007e7c6f8d11f5598b36972b0f61",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
