@@ -52,10 +52,14 @@ pub const ENC_ZERO_FRAME_LIMIT: u8 = 8;
 pub const ENC_MAG_WARN_LIMIT: u8 = 20;
 pub const ENC_FAIL_LATCH_FRAMES: u8 = 2;
 pub const ENC_JUMP_MARGIN_LSB: u8 = 4;
+pub const VBUS_UVLO_MV: u32 = 7_000;
+pub const VBUS_UVLO_RAW: u16 = (VBUS_UVLO_MV as f32 / hw::VBUS_MV_PER_LSB + 0.5) as u16;
+
 pub const VBUS_OVP_MV: u32 = 27_000;
 pub const VBUS_OVP_RAW: u16 = (VBUS_OVP_MV as f32 / hw::VBUS_MV_PER_LSB + 0.5) as u16;
 pub const VBUS_OVP_ENABLED: bool = true;
 
+const _: () = assert!(VBUS_UVLO_RAW > 0 && VBUS_UVLO_RAW < VBUS_OVP_RAW);
 const _: () = assert!(VBUS_OVP_RAW > 0 && VBUS_OVP_RAW < 4095);
 
 /// 故障清除前要求的无故障持续时长。
@@ -136,3 +140,32 @@ const _: () = assert!(
     ((ENC_MAX_MISS as u32 + 1) * B_MAX_LSB as u32 * POLE_PAIRS * 360)
         <= THETA_E_MAX_DEG * hw::ENC_COUNTS_PER_REV as u32
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_for_mv(mv: u32) -> u16 {
+        (mv as f32 / hw::VBUS_MV_PER_LSB + 0.5) as u16
+    }
+
+    #[test]
+    fn uvlo_raw_maps_back_within_one_lsb() {
+        let mv = f32::from(VBUS_UVLO_RAW) * hw::VBUS_MV_PER_LSB;
+        let err = (mv - VBUS_UVLO_MV as f32).abs();
+        assert!(err <= hw::VBUS_MV_PER_LSB, "uvlo={mv} mV err={err} mV");
+    }
+
+    #[test]
+    fn uvlo_rejects_backfeed_and_admits_live_bus() {
+        let backfeed = code_for_mv(2_560);
+        assert!(backfeed < VBUS_UVLO_RAW, "2.56 V raw={backfeed}");
+        for mv in [7_100, 24_000] {
+            let raw = code_for_mv(mv);
+            assert!(
+                (VBUS_UVLO_RAW..VBUS_OVP_RAW).contains(&raw),
+                "{mv} mV raw={raw} uvlo={VBUS_UVLO_RAW} ovp={VBUS_OVP_RAW}"
+            );
+        }
+    }
+}
