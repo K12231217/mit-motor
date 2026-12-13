@@ -1,0 +1,44 @@
+.gitattributes
+  h_e11b342b44f5f6 12-14
+simulation/README.md
+  h_e11b342b44f5f6 1-139
+simulation/golden/trace_switch_high_mod.csv
+  h_e11b342b44f5f6 1-1601
+simulation/golden/trace_switch_nominal.csv
+  h_e11b342b44f5f6 1-3201
+simulation/params/wk4310h.json
+  h_e11b342b44f5f6 1-42
+simulation/scripts/build_switch_drive.m
+  h_e11b342b44f5f6 1-296
+simulation/scripts/check_controller_parity.m
+  h_e11b342b44f5f6 1-101
+simulation/scripts/foc_ctrl_block.m
+  h_e11b342b44f5f6 1-52
+simulation/scripts/foc_ctrl_step.m
+  h_e11b342b44f5f6 1-174
+simulation/scripts/init_params.m
+  h_e11b342b44f5f6 1-100
+simulation/scripts/plot_switch_waveforms.m
+  h_e11b342b44f5f6 1-81
+simulation/scripts/publish_workspace.m
+  h_e11b342b44f5f6 1-60
+simulation/scripts/pwm_gates_block.m
+  h_e11b342b44f5f6 1-36
+simulation/scripts/run_switch_cases.m
+  h_e11b342b44f5f6 1-273
+simulation/scripts/sense_block.m
+  h_e11b342b44f5f6 1-64
+simulation/scripts/telemetry_block.m
+  h_e11b342b44f5f6 1-80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bbbb499c815576f47d58464123507a941823965f",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
