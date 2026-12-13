@@ -122,7 +122,7 @@ impl EncSnapshot {
     }
 }
 
-systick_monotonic!(Mono, 1_000);
+systick_monotonic!(Mono, 2_000);
 
 const ISR_BUDGET_CYCLES: u32 = ISR_BUDGET_US * (SYS_CLK_HZ / 1_000_000);
 
@@ -137,13 +137,13 @@ const OL_STOP_TICK: u32 = 60_000;
 #[cfg(feature = "hil-open-loop")]
 const OL_DTHETA_RAD: f32 = core::f32::consts::TAU * 78.125 / 20_000.0;
 
-const ENC_OMEGA_DT_INV_S: f32 = 1_000.0;
 const ENC_OMEGA_ALPHA: f32 = 0.25;
+const ENC_DT_MIN_US: u32 = policy::ENC_CTRL_PERIOD_US / 2;
+const ENC_OMEGA_MECH_MAX_RAD_S: f32 = policy::ENC_MECH_RPM_MAX * core::f32::consts::TAU / 60.0;
 const ENC_ARM_OK_FRAMES: u8 = 20;
 const ENC_RESET_HOLDOFF_FRAMES: u16 = 20;
 const ENC_MECH_ZERO_RAD: f32 = 0.0;
-#[cfg(not(feature = "hil-open-loop"))]
-const ENC_EXTRAP_MAX_US: u32 = 5_000;
+const ENC_EXTRAP_MAX_US: u32 = policy::ENC_EXTRAP_MAX_US;
 #[cfg(not(feature = "hil-open-loop"))]
 const FAST_PUB_DIV: u8 = 20;
 
@@ -386,6 +386,15 @@ fn wrap_tau(x: f32) -> f32 {
         0.0
     } else {
         r
+    }
+}
+
+#[inline]
+fn clamp_omega_mech(omega: f32) -> f32 {
+    if omega.is_finite() {
+        omega.clamp(-ENC_OMEGA_MECH_MAX_RAD_S, ENC_OMEGA_MECH_MAX_RAD_S)
+    } else {
+        0.0
     }
 }
 
@@ -840,7 +849,10 @@ mod app {
         encoder: Encoder,
         enc_monitor: EncoderMonitor,
         enc_prev_theta: Option<f32>,
+        enc_prev_t_us: u32,
         enc_omega_mech: f32,
+        enc_theta_e_rad: f32,
+        enc_omega_e_rad_s: f32,
         enc_ok_frames: u8,
         enc_reset_holdoff: u16,
         enc_armed: bool,
@@ -1265,7 +1277,10 @@ mod app {
                     encoder,
                     enc_monitor: EncoderMonitor::new(EncoderParams::default()),
                     enc_prev_theta: None,
+                    enc_prev_t_us: 0,
                     enc_omega_mech: 0.0,
+                    enc_theta_e_rad: 0.0,
+                    enc_omega_e_rad_s: 0.0,
                     enc_ok_frames: 0,
                     enc_reset_holdoff: 0,
                     enc_armed: false,
@@ -1553,6 +1568,7 @@ mod app {
     #[task(priority = 4, local = [ctrl])]
     async fn ctrl(cx: ctrl::Context) {
         let state = cx.local.ctrl;
+        let mut next_deadline = Mono::now();
         loop {
             let now = service_timebase::now_us();
             CTRL_BEAT_US.store(now, Ordering::Release);
@@ -1579,25 +1595,41 @@ mod app {
             ) {
                 ENC_CRC_ERR.fetch_add(1, Ordering::Relaxed);
             }
-            let theta_mech = outcome.theta_rad;
-            if let Some(prev) = state.enc_prev_theta {
-                let mut delta = theta_mech - prev;
-                if delta > core::f32::consts::PI {
-                    delta -= core::f32::consts::TAU;
-                } else if delta < -core::f32::consts::PI {
-                    delta += core::f32::consts::TAU;
+            let latched_now = state.enc_monitor.is_latched();
+            if matches!(outcome.health, Health::Ok | Health::MagWarn { .. }) {
+                let theta_mech = outcome.theta_rad;
+                if let Some(prev) = state.enc_prev_theta {
+                    let dt_us = sample_us.wrapping_sub(state.enc_prev_t_us);
+                    if (ENC_DT_MIN_US..=ENC_EXTRAP_MAX_US).contains(&dt_us) {
+                        let mut delta = theta_mech - prev;
+                        if delta > core::f32::consts::PI {
+                            delta -= core::f32::consts::TAU;
+                        } else if delta < -core::f32::consts::PI {
+                            delta += core::f32::consts::TAU;
+                        }
+                        let omega_raw = clamp_omega_mech(delta * 1_000_000.0 / dt_us as f32);
+                        state.enc_omega_mech = clamp_omega_mech(
+                            state.enc_omega_mech
+                                + ENC_OMEGA_ALPHA * (omega_raw - state.enc_omega_mech),
+                        );
+                    }
                 }
-                let omega_raw = delta * ENC_OMEGA_DT_INV_S;
-                state.enc_omega_mech += ENC_OMEGA_ALPHA * (omega_raw - state.enc_omega_mech);
+                state.enc_prev_theta = Some(theta_mech);
+                state.enc_prev_t_us = sample_us;
+                let mech = wrap_tau(theta_mech - ENC_MECH_ZERO_RAD);
+                state.enc_theta_e_rad = wrap_tau(mech * config_motor::POLE_PAIRS as f32);
+                state.enc_omega_e_rad_s = state.enc_omega_mech * config_motor::POLE_PAIRS as f32;
             }
-            state.enc_prev_theta = Some(theta_mech);
-            let mech = wrap_tau(theta_mech - ENC_MECH_ZERO_RAD);
-            let theta_e = wrap_tau(mech * config_motor::POLE_PAIRS as f32);
-            let omega_e = state.enc_omega_mech * config_motor::POLE_PAIRS as f32;
+            if latched_now {
+                state.enc_armed = false;
+                state.enc_ok_frames = 0;
+                state.enc_prev_theta = None;
+                state.enc_omega_mech = 0.0;
+                state.enc_omega_e_rad_s = 0.0;
+            }
             let cmd_run = mode == Mode::Run && !SAFETY_INTERLOCK.is_latched();
             if cmd_run {
-                if state.enc_monitor.is_latched() {
-                    state.enc_ok_frames = 0;
+                if latched_now {
                     if state.enc_reset_holdoff == 0 {
                         state.enc_monitor.reset();
                         state.enc_reset_holdoff = ENC_RESET_HOLDOFF_FRAMES;
@@ -1613,13 +1645,10 @@ mod app {
             } else {
                 state.enc_ok_frames = 0;
                 state.enc_armed = false;
-                if state.enc_monitor.is_latched() && state.enc_reset_holdoff == 0 {
+                if latched_now && state.enc_reset_holdoff == 0 {
                     state.enc_monitor.reset();
                     state.enc_reset_holdoff = ENC_RESET_HOLDOFF_FRAMES;
                 }
-            }
-            if state.enc_monitor.is_latched() {
-                state.enc_armed = false;
             }
             state.enc_reset_holdoff = state.enc_reset_holdoff.saturating_sub(1);
             let mut flags = enc_health_flag(outcome.health);
@@ -1627,9 +1656,9 @@ mod app {
                 flags |= ENC_FLAG_ARMED;
             }
             ENC_SNAPSHOT.write(&EncFrame {
-                t_us: sample_us,
-                theta_e_rad: theta_e,
-                omega_e_rad_s: omega_e,
+                t_us: state.enc_prev_t_us,
+                theta_e_rad: state.enc_theta_e_rad,
+                omega_e_rad_s: state.enc_omega_e_rad_s,
                 health_flags: flags,
             });
             let mit_iq = mit_impedance(
@@ -1641,7 +1670,7 @@ mod app {
                     tau_ff_nm: 0.0,
                 },
                 MitFeedback {
-                    theta_rad: theta_mech,
+                    theta_rad: state.enc_prev_theta.unwrap_or(0.0),
                     omega_rad_s: state.enc_omega_mech,
                 },
                 MIT_LIMITS,
@@ -1664,7 +1693,12 @@ mod app {
                 bench_amps_10ma: 0,
             });
             state.cmd_seq = state.cmd_seq.wrapping_add(1);
-            Mono::delay(1.millis()).await;
+            next_deadline += 500.micros();
+            let now_mono = Mono::now();
+            if now_mono >= next_deadline {
+                next_deadline = now_mono + 500.micros();
+            }
+            Mono::delay_until(next_deadline).await;
         }
     }
     #[task(priority = 1)]

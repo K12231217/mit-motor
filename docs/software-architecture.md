@@ -96,7 +96,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 死区见 `config_hw::PWM_DEADTIME_NS` / ADR-20；emergency_moe_off；enable 检查 nFAULT 与 BIF |
 | `bsp.motor.bus_comp` | `software/bsp/src/motor/bus_comp.rs` | `init` | impl | COMP6(PB11)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE=1+SYSCFG_CFGR2 与 BIF 清除门 |
 | `bsp.motor.bus_adc` | `software/bsp/src/motor/bus_adc.rs` | `current @8` | impl | ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫；超时返 Err |
-| `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `ctrl @4` | impl | SPI1 总线唯一所有者；1 kHz 软件片选读 3 字节，只搬字节，不判帧 |
+| `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `ctrl @4` | impl | SPI1 总线唯一所有者；2 kHz 软件片选读 3 字节，只搬字节，不判帧 |
 | `bsp.motor.bus_can` | `software/bsp/src/motor/bus_can.rs` | `can @5` | impl | 当前未接线；FDCAN1→SIT3051TK：Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；精确 ID 过滤 |
 | `bsp.motor.service_dwt` | `software/bsp/src/motor/service_dwt.rs` | `current @8` | impl | DWT CYCCNT；先开 DCB.TRCENA，再使能计数器 |
 | `bsp.motor.service_timebase` | `software/bsp/src/motor/service_timebase.rs` | `init` | impl | TIM5 1 MHz，defmt 时间戳；32 位回绕 |
@@ -105,7 +105,7 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `bsp.motor.service_ccm` | `software/bsp/src/motor/service_ccm.rs` | `init` | impl | `.ccmram` LMA→VMA 搬运；启动期一次性、字对齐、dsb+isb |
 | `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | scaffold | Board 单实例；构造后 move 移交 |
 | `lib.motor.service_gate` | `software/algorithms/src/motor/service_gate` | `calib @2` | impl | GainGate 唯一写者；组窗不写主窗 |
-| `lib.motor.service_encoder` | `software/algorithms/src/motor/service_encoder` | `ctrl @4` | impl | MT6701 帧判据纯函数；1 kHz 驱动，不持有 SPI1 总线 |
+| `lib.motor.service_encoder` | `software/algorithms/src/motor/service_encoder` | `ctrl @4` | impl | MT6701 帧判据纯函数；2 kHz 驱动，不持有 SPI1 总线 |
 | `lib.joint.service_fsm` | `software/algorithms/src/joint/service_fsm` | `calib @2` | impl | 迁移矩阵唯一实现；`FsmRuntime` 单写者包装 |
 | `lib.motor.config_motor` | `software/algorithms/src/motor/config_motor.rs` | `lib` | impl | WK4310H 铭牌参数；每相/磁链换算 |
 | `lib.motor.config_policy` | `software/algorithms/src/motor/config_policy.rs` | `lib` | impl | 策略阈值唯一来源；不复制 contracts |
@@ -166,7 +166,7 @@ software/bsp/                  # 唯一 unsafe 层（包名 bsp）[clock/pwm/adc
   src/motor/bus_pwm.rs         #   TIM1：6 路 + BDTR 死区 + emergency_moe_off
   src/motor/bus_comp.rs        #   COMP6(PB11)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE+SYSCFG_CFGR2
   src/motor/bus_adc.rs         #   OPAMP1/2/3 + ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫
-  src/motor/bus_encoder.rs     #   SPI1 软件片选 + MT6701 3 字节读（5.3125 MHz，1 kHz）；帧判据在 algorithms
+  src/motor/bus_encoder.rs     #   SPI1 软件片选 + MT6701 3 字节读（5.3125 MHz，2 kHz）；帧判据在 algorithms
   src/motor/service_dwt.rs     #   CYCCNT 计时与剖面（先 DCB.TRCENA）
   src/motor/service_timebase.rs#   TIM5 @1 MHz；defmt 时间戳
   src/motor/service_trace.rs  #   PB6/PB7 TP_SYNC + DAC1_OUT1/2 遥测
@@ -369,7 +369,7 @@ pub const TRC_Q: usize = 8;
 | 外设 | 归属 | 理由 |
 |---|---|---|
 | TIM1 / ADC1-3 / PWM GPIO | **只有 bsp 碰**，走裸寄存器 | 20 kHz 热路径，不许经过 HAL 的动态检查 |
-| SPI1（双 MT6701 片选） | 只有 bsp 碰，内部用 embassy-stm32 | `ctrl @4` 1 kHz 读取；帧判据在 `algorithms` |
+| SPI1（双 MT6701 片选） | 只有 bsp 碰，内部用 embassy-stm32 | `ctrl @4` 2 kHz 读取；帧判据在 `algorithms` |
 | FDCAN1（PA11/PA12，SIT3051TK） | 只有 `bsp::motor::bus_can` 碰，走裸 PAC | Classic CAN 1 Mbit/s、11-bit 标准帧、最大 8 B；类型不外泄 |
 | USART3 / USB | 未启用（USART3 本季不用、本板无 USB 连接器） | — |
 | RCC / PWR | embassy 配，bsp **读回校验** | 时钟树只能一个主人 |
@@ -406,21 +406,23 @@ pub const TRC_Q: usize = 8;
 |---|---|---|---|---|
 | 8 | `current` | TIM1_UP（现）/ ADC 完成（DMA 为规划） | 50 µs | ≤25 µs（含快照发布 <0.5 µs）|
 | 5 | `can`（计划） | FDCAN1_IT0 | 当前未接线 | — |
-| 4 | `ctrl` | 软件 dispatcher | 1 ms | SPI1 读帧 + 帧判据 + 速度 + MIT；单写 `ENC`/`CMD` 快照 |
+| 4 | `ctrl` | 软件 dispatcher | 500 µs（2 kHz） | SPI1 读帧 + 帧判据 + 速度 + MIT；单写 `ENC`/`CMD` 快照 |
 | 2 | `calib` | 软件 dispatcher | 1 ms 轮询 | TLS SVD/状态机/监督器；剩余预算 |
 | 1 | `monitor` | 软件 dispatcher | 慢速 | 诊断读取与待封存检查 |
 
 当前固件把 `Supervisor::poll` 放在 `calib @2` 的 1 ms 节拍里：`TaskId::Current`
 心跳取自 `current @8` 发布的 TIM5 时间戳，`TaskId::Can` 心跳取自 `ctrl @4` 的
 `CTRL_BEAT_US`（命令发布节拍；FDCAN 任务尚未实现）。停摆窗口
-`SUPERVISOR_TASK_STALL_US = 20 × 50 µs`，与 1 ms 轮询周期同量级；`ctrl` 自己也是
-1 kHz，单拍相位沿由 `calib` 侧新鲜度判据重播种，不当作任务死亡。
+`SUPERVISOR_TASK_STALL_US = 20 × 50 µs`，覆盖两个 `ctrl` 标称周期。
+单拍相位沿由 `calib` 侧新鲜度判据重播种，不当作任务死亡。
 
-编码器在 `ctrl @4`：每 1 ms 读一帧 E1、跑 `EncoderMonitor`、1 kHz 差分速度与 MIT
-外环，把 `(t_us, theta_e, omega_e, health_flags)` 经 4 word seqlock 发布给
+`ctrl @4` 按 500 µs 绝对截止时间调度，读取 E1、运行 `EncoderMonitor`、按有效帧间隔
+差分测速并执行 MIT 外环，把 `(t_us, theta_e, omega_e, health_flags)` 经 4 word seqlock 发布给
 `current @8`，并发布 `CmdSnapshot`。模式由 `calib @2` 经 `MODE_ATOMIC` 广播，
 `FsmRuntime`/`MotorState` 仍是 `calib @2` 单写。
-20 kHz ISR 只 `read_once` 并做 ≤5 ms 的线性外推，不做 SPI、速度或 MIT；`FastSnapshot`
+20 kHz ISR 只 `read_once`，从最近有效帧起线性外推至多 `ENC_EXTRAP_MAX_US = 1000 µs`。
+按 `config_policy` 的 320 rpm、14 极对计算，窗口内电角位移为 26.88°，低于 30° 预算。
+ISR 不做 SPI、测速或 MIT；`FastSnapshot`
 按 1 kHz 抽帧发布，发布成本计入最终的 DWT `elapsed`。
 
 默认 Release 未启用 HIL feature，`init` 不调用 `pwm.enable()`，桥保持关断。
