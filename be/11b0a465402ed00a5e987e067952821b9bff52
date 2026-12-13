@@ -1,0 +1,14 @@
+software/firmware/src/bin/main.rs
+  h_e11b342b44f5f6 643-646,648-652
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "be11b0a465402ed00a5e987e067952821b9bff52",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
