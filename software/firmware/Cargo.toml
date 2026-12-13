@@ -43,6 +43,9 @@ hil-enable-zero = []
 # HIL-only: 25 Hz / 5 V open-loop rotating voltage vector for C2208 bench
 # validation; auto-coasts after 3 s.
 hil-open-loop = []
+# HIL-only: one controlled bank-2 write + readback from the @1 task with the
+# power bridge off; measures RWW impact on the 20 kHz ISR.
+hil-calib-rww = []
 
 [package]
 edition = "2021"

@@ -464,3 +464,326 @@ fn check_snapshot() {
     });
     assert_eq!(snap.read_once(), Some(view(50000)));
 }
+
+mod bank2 {
+    use algorithms::motor::config_policy as policy;
+    use algorithms::motor::service_gate::{
+        gains_from_q14, select_valid_boot_record, validate_boot_slot, BootRecord, BootSlotFault,
+        CalibSlotId::{A, B},
+        CalibStore, CommitAction, CommitError, FrozenCalib,
+    };
+    use algorithms::{TlsGainGate, TlsGateStatus, TlsSampleInput, WK4310H};
+    use contracts::motor::{
+        config_hw as hw, protocol_calib::CalibRecord, protocol_safety::ActiveCalibration,
+    };
+    use foc_fast_core::{motor::chain_sense::currents, FastLoop, SenseParams};
+    use motor_safety::{CalibrationBank, SafetyInterlock};
+
+    type Slot = [u8; 64];
+    const ERASED: Slot = [0xff; 64];
+    const UID: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const SAMPLE: FrozenCalib = FrozenCalib {
+        offset_enable_lsb: [-11, 17, -4],
+        offset_safe_off_lsb: [6, -7, 8],
+        gain_q14: [16896, 16256],
+        ovp_mv: 27000,
+    };
+
+    fn seal(raw: &mut Slot) {
+        let mut crc = u32::MAX;
+        for &byte in &raw[..60] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
+            }
+        }
+        raw[60..].copy_from_slice(&(!crc).to_le_bytes());
+    }
+
+    fn v2(seq: u32, payload: FrozenCalib) -> Slot {
+        let mut raw = [0; 64];
+        raw[..6].copy_from_slice(&[0x42, 0x4c, 0x41, 0x43, 2, 0]);
+        raw[8..12].copy_from_slice(&seq.to_le_bytes());
+        raw[12..24].copy_from_slice(&UID);
+        for (i, value) in payload.offset_enable_lsb.into_iter().enumerate() {
+            raw[24 + 2 * i..26 + 2 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        for (i, value) in payload.offset_safe_off_lsb.into_iter().enumerate() {
+            raw[30 + 2 * i..32 + 2 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        raw[36..38].copy_from_slice(&payload.gain_q14[0].to_le_bytes());
+        raw[38..40].copy_from_slice(&payload.gain_q14[1].to_le_bytes());
+        raw[40..42].copy_from_slice(&payload.ovp_mv.to_le_bytes());
+        seal(&mut raw);
+        raw
+    }
+
+    fn expected(seq: u32, payload: FrozenCalib) -> CalibRecord {
+        CalibRecord {
+            seq,
+            board_uid: [0x0403_0201, 0x0807_0605, 0x0c0b_0a09],
+            offset_enable_lsb: payload.offset_enable_lsb,
+            offset_safe_off_lsb: payload.offset_safe_off_lsb,
+            gain_q14: payload.gain_q14,
+            ovp_mv: payload.ovp_mv,
+        }
+    }
+
+    #[test]
+    fn empty_tied_and_newest_slots() {
+        assert_eq!(select_valid_boot_record(&ERASED, &ERASED, &UID), None);
+        assert_eq!(
+            validate_boot_slot(&ERASED, &UID),
+            Err(BootSlotFault::Missing)
+        );
+        assert_eq!(BootSlotFault::Missing.as_u8(), 1);
+        let a = v2(5, SAMPLE);
+        assert_eq!(&a[60..], &0x6ed0_a952u32.to_le_bytes());
+        let other = FrozenCalib {
+            ovp_mv: 27123,
+            ..SAMPLE
+        };
+        for (seq, slot, record) in [
+            (4, A, expected(5, SAMPLE)),
+            (5, A, expected(5, SAMPLE)),
+            (6, B, expected(6, other)),
+        ] {
+            assert_eq!(
+                select_valid_boot_record(&a, &v2(seq, other), &UID),
+                Some(BootRecord { slot, record })
+            );
+        }
+    }
+
+    fn reject_newer(raw: Slot, fault: BootSlotFault) {
+        assert_eq!(validate_boot_slot(&raw, &UID), Err(fault));
+        let good = v2(5, SAMPLE);
+        for (a, b, slot) in [(good, raw, A), (raw, good, B)] {
+            assert_eq!(
+                select_valid_boot_record(&a, &b, &UID),
+                Some(BootRecord {
+                    slot,
+                    record: expected(5, SAMPLE)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_headers_uid_and_crc_never_win() {
+        for (index, mask, fault) in [
+            (0, 1, BootSlotFault::Missing),
+            (4, 3, BootSlotFault::Version),
+            (23, 1, BootSlotFault::Uid),
+        ] {
+            let mut raw = v2(99, SAMPLE);
+            raw[index] ^= mask;
+            seal(&mut raw);
+            reject_newer(raw, fault);
+        }
+        let mut raw = v2(99, SAMPLE);
+        raw[60] ^= 1;
+        reject_newer(raw, BootSlotFault::Crc);
+    }
+
+    #[test]
+    fn both_offsets_and_all_three_gains_are_bounded() {
+        let mut store = CalibStore::new(None);
+        let mut reject = |payload, fault| {
+            reject_newer(v2(99, payload), fault);
+            assert_eq!(
+                store.request(&payload, &UID, false),
+                Err(CommitError::InvalidRecord)
+            );
+        };
+        for i in 0..6 {
+            for sign in [-1, 1] {
+                let mut p = SAMPLE;
+                for delta in [512, 513] {
+                    if i < 3 {
+                        p.offset_enable_lsb[i] = sign * delta;
+                    } else {
+                        p.offset_safe_off_lsb[i - 3] = sign * delta;
+                    }
+                    if delta == 512 {
+                        assert_eq!(validate_boot_slot(&v2(99, p), &UID), Ok(expected(99, p)));
+                    } else {
+                        reject(p, BootSlotFault::Offset);
+                    }
+                }
+            }
+        }
+        // 17531 / 2^14 ≈ 1.07 for B and C, hence A ≈ 0.86.
+        for gain_q14 in [
+            [18000, 15576],
+            [15576, 18000],
+            [15000, 17076],
+            [17076, 15000],
+            [17531; 2],
+            [15237; 2],
+        ] {
+            reject(FrozenCalib { gain_q14, ..SAMPLE }, BootSlotFault::Gain);
+        }
+    }
+
+    #[test]
+    fn sequence_cannot_wrap() {
+        let active = select_valid_boot_record(&ERASED, &v2(u32::MAX, SAMPLE), &UID);
+        let mut store = CalibStore::new(active);
+        let changed = FrozenCalib {
+            ovp_mv: 27123,
+            ..SAMPLE
+        };
+        assert_eq!(
+            store.request(&changed, &UID, false),
+            Err(CommitError::SeqExhausted)
+        );
+        assert_eq!(store.active(), active);
+    }
+
+    #[test]
+    fn alternating_commits_switch_only_after_exact_readback() {
+        let mut flash = [ERASED; 2];
+        let mut store = CalibStore::new(None);
+        let mut writes = 0;
+        for (index, slot, seq) in [(0, A, 1), (1, B, 2), (0, A, 3)] {
+            let mut payload = SAMPLE;
+            payload.offset_safe_off_lsb[2] += seq as i16;
+            let old = store.active();
+            for repeat in [false, true] {
+                assert_eq!(
+                    store.request(&payload, &UID, true),
+                    Err(CommitError::BridgeOn)
+                );
+                let action = store.request(&payload, &UID, false).unwrap();
+                if repeat {
+                    assert_eq!(action, CommitAction::Unchanged);
+                } else {
+                    let CommitAction::Write(plan) = action else {
+                        panic!("missing write")
+                    };
+                    assert_eq!(
+                        (plan.slot, plan.seq, plan.raw),
+                        (slot, seq, v2(seq, payload))
+                    );
+                    assert_eq!(store.request(&SAMPLE, &UID, false), Err(CommitError::Busy));
+                    flash[index] = ERASED;
+                    flash[index].copy_from_slice(&plan.raw);
+                    writes += 1;
+                    assert_eq!(store.active(), old);
+                    let boot = BootRecord {
+                        slot,
+                        record: expected(seq, payload),
+                    };
+                    assert_eq!(store.confirm(&flash[index]), Ok(boot));
+                    assert_eq!(store.confirm(&flash[index]), Err(CommitError::NoPending));
+                    assert_eq!(store.active(), Some(boot));
+                }
+                assert_eq!(writes, seq);
+                assert_eq!(
+                    select_valid_boot_record(&flash[0], &flash[1], &UID),
+                    store.active()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn erased_torn_or_corrupted_target_recovers_previous_slot() {
+        let changed = FrozenCalib {
+            gain_q14: [16384; 2],
+            ..SAMPLE
+        };
+        for (index, slot) in [(0, A), (1, B)] {
+            for len in [0, 32, 64] {
+                let mut flash = [v2(4, changed); 2];
+                flash[1 - index] = v2(5, SAMPLE);
+                let old = select_valid_boot_record(&flash[0], &flash[1], &UID);
+                let mut store = CalibStore::new(old);
+                let CommitAction::Write(plan) = store.request(&changed, &UID, false).unwrap()
+                else {
+                    panic!("missing write")
+                };
+                assert_eq!(plan.slot, slot);
+                assert_eq!(plan.raw, v2(6, changed));
+                flash[index] = ERASED;
+                flash[index][..len].copy_from_slice(&plan.raw[..len]);
+                if len == 64 {
+                    flash[index][37] ^= 1;
+                    assert_eq!(store.confirm(&flash[index]), Err(CommitError::Verify));
+                }
+                store.abort();
+                assert_eq!(store.confirm(&plan.raw), Err(CommitError::NoPending));
+                assert_eq!(store.active(), old);
+                assert_eq!(flash[1 - index], v2(5, SAMPLE));
+                assert_eq!(select_valid_boot_record(&flash[0], &flash[1], &UID), old);
+            }
+        }
+    }
+
+    #[test]
+    fn valid_but_different_readback_cannot_confirm() {
+        let mut store = CalibStore::new(None);
+        let mut other = v2(1, SAMPLE);
+        other[42] = 1;
+        seal(&mut other);
+        assert_eq!(validate_boot_slot(&other, &UID), Ok(expected(1, SAMPLE)));
+        store.request(&SAMPLE, &UID, false).unwrap();
+        assert_eq!(store.confirm(&other), Err(CommitError::Verify));
+        assert_eq!(store.active(), None);
+    }
+
+    #[test]
+    fn fast_loop_loads_boot_and_observes_first_tls_promotion() {
+        let rec = select_valid_boot_record(&ERASED, &v2(99, SAMPLE), &UID)
+            .unwrap()
+            .record;
+        let boot =
+            ActiveCalibration::new(1, gains_from_q14(rec.gain_q14), rec.offset_enable_code());
+        let lock = SafetyInterlock::new();
+        let bank = CalibrationBank::new();
+        assert!(bank.publish(boot, lock.authorize_promotion(&boot).unwrap()));
+        let mut fast =
+            FastLoop::new(SenseParams::nominal(), WK4310H, policy::CURRENT_BW_RAD_S).unwrap();
+        fast.set_calibration(&boot);
+        assert!(fast.calib_converged());
+        let offsets = [2037.0, 2065.0, 2044.0];
+        assert_eq!(fast.sense().offset_code, offsets);
+        assert_eq!(fast.sense().gain, [0.9765625, 1.03125, 0.9921875]);
+        let amps = currents(&fast.sense(), [2165, 2033, 2172]);
+        let scale = hw::SOX_CURRENT_SIGN * hw::SOX_AMPS_PER_LSB;
+        assert_eq!(
+            [amps.a_amps, amps.b_amps, amps.c_amps],
+            [125.0 * scale, -33.0 * scale, 127.0 * scale]
+        );
+        let active_gen = boot.generation;
+        let promo_gen = bank.snapshot().unwrap().generation;
+        let mut snapshot = ActiveCalibration::default();
+        assert!(!bank.snapshot_if_newer_into(active_gen, &mut snapshot));
+        let mut gate = TlsGainGate::new_with_offset(boot.offset_lsb);
+        let mut status = TlsGateStatus::Warmup;
+        for tick in 0..policy::TLS_WINDOW_SAMPLES * u32::from(policy::TLS_CONSISTENT_WINDOWS) {
+            let theta = std::f64::consts::TAU * f64::from(tick) / 128.0;
+            let code = std::array::from_fn(|i| {
+                let phase = theta - i as f64 * std::f64::consts::TAU / 3.0;
+                (f64::from(offsets[i]) + [824.0, 780.0, 800.0][i] * phase.cos()).round() as u16
+            });
+            status = gate.step(TlsSampleInput {
+                code,
+                window_all_three: true,
+                reconstructed: false,
+                rail_clip: false,
+            });
+        }
+        assert_eq!(status, TlsGateStatus::Ready);
+        let next = gate.candidate().unwrap().into_active(promo_gen + 1);
+        assert_eq!(next.generation, 2);
+        assert!(bank.publish(next, lock.authorize_promotion(&next).unwrap()));
+        assert!(bank.snapshot_if_newer_into(active_gen, &mut snapshot));
+        assert_eq!(snapshot, next);
+        fast.set_calibration(&snapshot);
+        assert_eq!(fast.sense().gain, next.gain);
+        assert_ne!(fast.sense().gain, boot.gain);
+        assert!(!bank.snapshot_if_newer_into(2, &mut snapshot));
+    }
+}

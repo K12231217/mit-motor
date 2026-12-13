@@ -4,15 +4,23 @@
 
 #[cfg(all(feature = "hil-enable-zero", feature = "hil-open-loop"))]
 compile_error!("hil-enable-zero and hil-open-loop cannot be enabled together");
+#[cfg(all(feature = "hil-calib-rww", feature = "hil-open-loop"))]
+compile_error!("hil-calib-rww and hil-open-loop cannot be enabled together");
+#[cfg(all(feature = "hil-calib-rww", feature = "hil-enable-zero"))]
+compile_error!("hil-calib-rww and hil-enable-zero cannot be enabled together");
 
 mod trace;
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use algorithms::joint::service_supervisor::{Supervisor, SupervisorEvent, TaskId};
 use algorithms::motor::config_motor;
 use algorithms::motor::config_policy as policy;
+use algorithms::motor::service_gate::{
+    gains_from_q14, select_valid_boot_record, validate_boot_slot, CalibSlotId, CalibStore,
+    CommitAction, FrozenCalib,
+};
 use algorithms::{
     EncoderMonitor, EncoderParams, Fault, FsmRuntime, Health, TlsGainGate, TlsGateStatus,
     TlsSampleInput, WK4310H,
@@ -21,6 +29,7 @@ use bsp::motor::bus_adc::{vrefbuf_csr, Adc, AdcPins, VALID_MASK_ALL};
 use bsp::motor::bus_comp;
 use bsp::motor::bus_encoder::{Encoder, EncoderId, EncoderPins};
 use bsp::motor::bus_pwm::{emergency_moe_off, Pwm, PwmPins};
+use bsp::motor::service_calib;
 use bsp::motor::service_ccm;
 use bsp::motor::service_clock;
 use bsp::motor::service_dwt::Dwt;
@@ -33,9 +42,11 @@ use contracts::joint::protocol_faults::FaultCode;
 #[cfg(not(feature = "hil-open-loop"))]
 use contracts::joint::protocol_faults::{StatusWord, SAMPLE_VALID_BIT, WINDOW_OK_BIT};
 use contracts::joint::protocol_fsm::SysEvent;
+use contracts::joint::protocol_icd::GAIN_Q14_ONE;
 use contracts::joint::protocol_snapshot::{CmdSnapshot, CmdView};
 #[cfg(not(feature = "hil-open-loop"))]
 use contracts::joint::protocol_snapshot::{FastSnapshot, FastView};
+use contracts::joint::protocol_wire::gain_to_q14;
 use contracts::motor::config_hw;
 use contracts::motor::protocol_calib::{
     DualWindowSettler, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
@@ -174,6 +185,8 @@ static LAST_TIM1_CNT: AtomicU32 = AtomicU32::new(0);
 static ZERO_SUM: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static ZERO_N: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_OFF_MILLI: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static SAFE_OFF_LSB: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
+static SAFE_OFF_VALID: AtomicU8 = AtomicU8::new(0);
 static SAFETY_TRIPS: AtomicU32 = AtomicU32::new(0);
 static PROMOTIONS: AtomicU32 = AtomicU32::new(0);
 static CALIB_FAULT: AtomicU32 = AtomicU32::new(0);
@@ -218,6 +231,8 @@ static OL_DIAG: OpenLoopDiag = OpenLoopDiag {
 static SAFETY_INTERLOCK: SafetyInterlock = SafetyInterlock::new();
 
 static CALIB_BANK: CalibrationBank = CalibrationBank::new();
+static PERSIST_REQUEST: AtomicU32 = AtomicU32::new(0);
+static FLASH_WRITE_BUSY: AtomicU32 = AtomicU32::new(0);
 
 const CALIB_QUEUE_LEN: usize = 64;
 const _: () = assert!(CALIB_QUEUE_LEN.is_power_of_two());
@@ -867,6 +882,7 @@ mod app {
         supervisor: Supervisor,
         boot_fault: Option<FaultCode>,
         ctrl: CtrlState,
+        calib_store: CalibStore,
         _timebase: ServiceTimebase,
     }
     #[init]
@@ -1008,6 +1024,10 @@ mod app {
             None
         };
         if let Some(sleep) = sleep_offset_lsb {
+            for (slot, lsb) in SAFE_OFF_LSB.iter().zip(sleep) {
+                slot.store(i32::from(lsb), Ordering::Relaxed);
+            }
+            SAFE_OFF_VALID.store(1, Ordering::Release);
             defmt::info!(
                 "sleep_offset n={=u32} a={=i16} b={=i16} c={=i16}",
                 sleep_count,
@@ -1183,16 +1203,85 @@ mod app {
                 bridge_enabled = false;
             }
         }
+        let (boot_selection, slot_a_fault, slot_b_fault) = match service_calib::read_pair() {
+            Ok((slot_a, slot_b)) => {
+                let uid = service_calib::uid96();
+                (
+                    select_valid_boot_record(&slot_a, &slot_b, &uid),
+                    validate_boot_slot(&slot_a, &uid).err(),
+                    validate_boot_slot(&slot_b, &uid).err(),
+                )
+            }
+            Err(_) => (None, None, None),
+        };
+        let mut boot_calib: Option<ActiveCalibration> = None;
+        let mut boot_calib_rejected = false;
+        let (mut boot_slot, mut boot_seq) = (0u8, 0u32);
+        if let Some(selected) = boot_selection {
+            let record = selected.record;
+            let record_offset = record.offset_enable_code();
+            let consistent = record_offset
+                .iter()
+                .zip(zero_offset.iter())
+                .all(|(saved, measured)| (*saved - *measured).abs() <= policy::ZERO_OFFSET_TOL_LSB);
+            if consistent {
+                zero_offset = record_offset;
+                boot_calib = Some(ActiveCalibration::new(
+                    1,
+                    gains_from_q14(record.gain_q14),
+                    record_offset,
+                ));
+                boot_slot = selected.slot.as_u8();
+                boot_seq = record.seq;
+            } else {
+                boot_calib_rejected = true;
+                defmt::warn!(
+                    "boot_calib conflict slot={=u8} seq={=u32} saved={},{},{} measured={},{},{}",
+                    selected.slot.as_u8(),
+                    record.seq,
+                    record_offset[0],
+                    record_offset[1],
+                    record_offset[2],
+                    zero_offset[0],
+                    zero_offset[1],
+                    zero_offset[2]
+                );
+                pwm.coast();
+                bridge_enabled = false;
+            }
+        }
+        let boot_bank_synced = match boot_calib {
+            Some(cal) => match SAFETY_INTERLOCK.authorize_promotion(&cal) {
+                Some(permit) => CALIB_BANK.publish(cal, permit),
+                None => false,
+            },
+            None => false,
+        };
+        defmt::info!(
+            "boot_calib loaded={} slot={=u8} seq={=u32} bank_sync={} a_fault={=u8} b_fault={=u8} off={},{},{}",
+            boot_calib.is_some(),
+            boot_slot,
+            boot_seq,
+            boot_bank_synced,
+            slot_a_fault.map_or(0, |fault| fault.as_u8()),
+            slot_b_fault.map_or(0, |fault| fault.as_u8()),
+            zero_offset[0],
+            zero_offset[1],
+            zero_offset[2]
+        );
         let mut sense = SenseParams::nominal();
         sense.offset_code = zero_offset;
         store_active_offset(zero_offset);
-        let Some(fast) = FastLoop::new(sense, WK4310H, policy::CURRENT_BW_RAD_S) else {
+        let Some(mut fast) = FastLoop::new(sense, WK4310H, policy::CURRENT_BW_RAD_S) else {
             emergency_moe_off();
             defmt::error!("fast loop init failed");
             loop {
                 cortex_m::asm::wfi();
             }
         };
+        if let Some(cal) = boot_calib {
+            fast.set_calibration(&cal);
+        }
         let mut safety = SafetySupervisor::with_boot_offset(zero_offset);
         if vbus_over {
             latch_trip(&mut safety, TripReason::OverVoltage);
@@ -1206,6 +1295,15 @@ mod app {
             CALIB_FAULT.store(u32::from(fault as u8), Ordering::Relaxed);
             latch_trip(&mut safety, TripReason::CalInvalid);
         }
+        if boot_calib_rejected {
+            if calib_fault.is_none() {
+                CALIB_FAULT.store(
+                    u32::from(OffsetFault::StateMismatch as u8),
+                    Ordering::Relaxed,
+                );
+            }
+            latch_trip(&mut safety, TripReason::CalInvalid);
+        }
         let boot_beat = service_timebase::now_us();
         CURRENT_BEAT_US.store(boot_beat, Ordering::Release);
         CTRL_BEAT_US.store(boot_beat, Ordering::Release);
@@ -1213,7 +1311,7 @@ mod app {
         let _ = ctrl::spawn();
         let _ = monitor::spawn();
         defmt::info!("current=go (20 kHz TIM1_UP, Wave 2 S->F->validate_duty->CCR)");
-        let boot_fault = if calib_fault.is_some() {
+        let boot_fault = if calib_fault.is_some() || boot_calib_rejected {
             Some(FaultCode::CalibLatched)
         } else if vbus_over || comp.bif {
             Some(FaultCode::OverVoltage)
@@ -1235,7 +1333,7 @@ mod app {
                     trace,
                     safety,
                     fast,
-                    active_gen: 0,
+                    active_gen: u32::from(boot_calib.is_some()),
                     max_cycles: 0,
                     bridge_enabled,
                     driver_awake: wake_ok,
@@ -1269,7 +1367,7 @@ mod app {
                     },
                 },
                 tls_gate: TlsGainGate::new_with_offset(zero_offset),
-                promo_gen: 0,
+                promo_gen: u32::from(boot_calib.is_some()),
                 fsm: FsmRuntime::new(false),
                 supervisor: Supervisor::new(boot_beat),
                 boot_fault,
@@ -1286,6 +1384,7 @@ mod app {
                     enc_armed: false,
                     cmd_seq: 0,
                 },
+                calib_store: CalibStore::new(boot_selection),
                 _timebase: timebase,
             },
         )
@@ -1701,8 +1800,133 @@ mod app {
             Mono::delay_until(next_deadline).await;
         }
     }
-    #[task(priority = 1)]
-    async fn monitor(_cx: monitor::Context) {
+    fn bsp_slot(slot: CalibSlotId) -> service_calib::CalibSlot {
+        match slot {
+            CalibSlotId::A => service_calib::CalibSlot::A,
+            CalibSlotId::B => service_calib::CalibSlot::B,
+        }
+    }
+    fn code_to_lsb(code: f32) -> i16 {
+        (code - f32::from(OFFSET_MID_CODE)) as i16
+    }
+    /// sleep（安全关断）态零偏只来自启动期实测；`persist_calib` 已保证
+    /// `SAFE_OFF_VALID != 0`，这里没有任何用 enable 零偏顶替的路径。
+    fn safe_off_lsb() -> [i16; 3] {
+        let mut out = [0i16; 3];
+        for (slot, stored) in out.iter_mut().zip(SAFE_OFF_LSB.iter()) {
+            *slot = stored.load(Ordering::Relaxed) as i16;
+        }
+        out
+    }
+    fn frozen_from(cal: ActiveCalibration) -> FrozenCalib {
+        let [_, gain_b, gain_c] = cal.gain;
+        let enable = cal.offset_lsb.map(code_to_lsb);
+        FrozenCalib {
+            offset_enable_lsb: enable,
+            offset_safe_off_lsb: safe_off_lsb(),
+            gain_q14: [gain_to_q14(gain_b), gain_to_q14(gain_c)],
+            ovp_mv: policy::VBUS_OVP_MV as u16,
+        }
+    }
+    fn frozen_candidate() -> FrozenCalib {
+        if let Some(cal) = CALIB_BANK.snapshot() {
+            if cal.is_valid() && cal.generation > 0 {
+                return frozen_from(cal);
+            }
+        }
+        let mut offsets = [0i16; 3];
+        for (slot, milli) in offsets.iter_mut().zip(ACTIVE_OFF_MILLI.iter()) {
+            *slot = ((milli.load(Ordering::Relaxed) / 1_000) as i32 - i32::from(OFFSET_MID_CODE))
+                as i16;
+        }
+        FrozenCalib {
+            offset_enable_lsb: offsets,
+            offset_safe_off_lsb: safe_off_lsb(),
+            gain_q14: [GAIN_Q14_ONE; 2],
+            ovp_mv: policy::VBUS_OVP_MV as u16,
+        }
+    }
+    struct PersistOutcome {
+        wrote: bool,
+        fault: u8,
+        slot: u8,
+        seq: u32,
+    }
+    fn service_persist_request(store: &mut CalibStore) -> Option<PersistOutcome> {
+        if PERSIST_REQUEST.swap(0, Ordering::AcqRel) == 0 {
+            return None;
+        }
+        Some(persist_calib(store))
+    }
+    /// 受控写盘：先断桥再擦写；开桥唯一入口是 `init` 的 `pwm.enable()`，任务期无重开路径。
+    fn persist_calib(store: &mut CalibStore) -> PersistOutcome {
+        let mut outcome = PersistOutcome {
+            wrote: false,
+            fault: 0,
+            slot: 0,
+            seq: 0,
+        };
+        // 故障/漂移锁存态：拒绝把未标定的回退值写进 Flash 覆盖现场档案。
+        if CALIB_FAULT.load(Ordering::Acquire) != 0 || SAFETY_INTERLOCK.is_latched() {
+            outcome.fault = 12;
+            return outcome;
+        }
+        // 睡眠态零偏未采到：没有真实 safe_off，绝不拿 enable 零偏顶替写盘。
+        if SAFE_OFF_VALID.load(Ordering::Acquire) == 0 {
+            outcome.fault = 13;
+            return outcome;
+        }
+        emergency_moe_off();
+        if TIM1_REGS.bdtr().read().moe() {
+            outcome.fault = 7;
+            return outcome;
+        }
+        if FLASH_WRITE_BUSY.swap(1, Ordering::AcqRel) != 0 {
+            outcome.fault = 8;
+            return outcome;
+        }
+        let frozen = frozen_candidate();
+        let uid = service_calib::uid96();
+        match store.request(&frozen, &uid, false) {
+            Ok(CommitAction::Unchanged) => {
+                if let Some(active) = store.active() {
+                    outcome.slot = active.slot.as_u8();
+                    outcome.seq = active.record.seq;
+                }
+            }
+            Ok(CommitAction::Write(plan)) => {
+                match service_calib::write(bsp_slot(plan.slot), &plan.raw) {
+                    Ok(()) => match service_calib::read(bsp_slot(plan.slot)) {
+                        Ok(readback) => match store.confirm(&readback) {
+                            Ok(committed) => {
+                                outcome.wrote = true;
+                                outcome.slot = committed.slot.as_u8();
+                                outcome.seq = committed.record.seq;
+                            }
+                            Err(error) => {
+                                store.abort();
+                                outcome.fault = error.as_u8();
+                            }
+                        },
+                        Err(_) => {
+                            store.abort();
+                            outcome.fault = 9;
+                        }
+                    },
+                    Err(_) => {
+                        store.abort();
+                        outcome.fault = 10;
+                    }
+                }
+            }
+            Err(error) => outcome.fault = error.as_u8(),
+        }
+        FLASH_WRITE_BUSY.store(0, Ordering::Release);
+        outcome
+    }
+    #[task(priority = 1, local = [calib_store])]
+    async fn monitor(cx: monitor::Context) {
+        let store = cx.local.calib_store;
         #[cfg(feature = "hil-open-loop")]
         for sec in 1..=3u32 {
             Mono::delay(1_000.millis()).await;
@@ -1726,6 +1950,20 @@ mod app {
         }
         #[cfg(not(feature = "hil-open-loop"))]
         Mono::delay(1_000.millis()).await;
+        #[cfg(feature = "hil-calib-rww")]
+        PERSIST_REQUEST.store(1, Ordering::Release);
+        if let Some(outcome) = service_persist_request(store) {
+            defmt::info!(
+                "calib_persist rww_ok={} wrote={} fault={=u8} slot={=u8} seq={=u32} isr_overruns={=u32} calib_dropped={=u32}",
+                outcome.fault == 0 && outcome.wrote,
+                outcome.wrote,
+                outcome.fault,
+                outcome.slot,
+                outcome.seq,
+                ISR_OVERRUNS.load(Ordering::Relaxed),
+                CALIB_QUEUE.dropped()
+            );
+        }
         #[cfg(not(feature = "hil-open-loop"))]
         if let Some(fast) = FAST_SNAPSHOT.read_retry() {
             defmt::info!(
