@@ -1,22 +1,22 @@
 {
-  "git_head": "7ef13c8e27777ce69caafaf8d6db8b6364d31274",
+  "git_head": "6c17e342e466942b69c4e19d81b0b763bf7a2fb7",
   "mode": "safe-off",
-  "elf_sha256": "dfc4c553aef4bfe4",
+  "elf_sha256": "2ed255fb17aff9f1",
   "pass": true,
-  "timestamp_utc": 1797184884,
+  "timestamp_utc": 1797185213,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-  "isr_last": 1119,
-  "isr_max": 1454,
+  "isr_last": 1124,
+  "isr_max": 1460,
   "isr_overruns": 0,
   "isr_budget": 4250,
-  "isr_count": 20007,
+  "isr_count": 20006,
   "adc_errors": 0,
   "ovp": 0,
-  "calib_steps": 20006,
+  "calib_steps": 20005,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/enc-cadence-1khz/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/calib-flash-wire/.scratch/hil/bench.log"
 }
