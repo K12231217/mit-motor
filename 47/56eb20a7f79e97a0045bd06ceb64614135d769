@@ -1,0 +1,14 @@
+software/xtask/src/elf_audit.rs
+  h_e11b342b44f5f6 784
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4756eb20a7f79e97a0045bd06ceb64614135d769",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
