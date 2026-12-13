@@ -1,0 +1,54 @@
+docs/software-architecture.md
+  s_4a5061e5e67647::t_6593fd418c568f 17,96,100,120,260,264-265,314-315,407-409,412-431
+software/sim-replay/tests/tests.rs
+  s_4a5061e5e67647::t_dd01865c34797f 467-477,483-484,488-491,501-507,509-512,550,558-564,575,583,598,606,635-636,644-647,649-651,655-656,672,680,684-687,696,698,702,704,707,710-712
+  s_4a5061e5e67647::t_7f80c2527d5ac3 478-482,485-487,492-500,508,513-549,551-557,565-574,576-582,584-597,599-605,607-634,637-643,648,652-654,657-671,673-679,681-683,688-695,697,699-701,703,705-706,708-709,713
+software/algorithms/src/joint/service_supervisor/tests.rs
+  s_4a5061e5e67647::t_d08178354ca14f 129-138,150,179-194,197-201,206,211,216-217,220,225
+  s_4a5061e5e67647::t_7f80c2527d5ac3 139-149,151-178,195-196,202-205,207-210,212-215,218-219,221-224,226-230
+software/algorithms/src/joint/service_fsm/tests.rs
+  s_4a5061e5e67647::t_7f80c2527d5ac3 378-380,383-390,394-398,419-424,427-430,432
+  s_4a5061e5e67647::t_d8fe184ddc435c 372-377,381-382,391-393,399-418,425-426,431
+software/algorithms/src/joint/service_fsm.rs
+  s_6808bb97a2e114::t_f2d5709ed9afed 1,136-160,196-204
+software/algorithms/src/joint/service_supervisor.rs
+  s_6808bb97a2e114::t_3b4a40edc5f624 2-8,114-197
+software/algorithms/src/lib.rs
+  s_6808bb97a2e114::t_fe30374ff2940c 18-21
+software/bsp/src/motor/bus_pwm.rs
+  s_15d5fec5e5367b::t_d8ddee1de9dc68 6-8,53-54,103-104,118,212,239-240,246-256,265,270,274,276-298,301,305,307-320,322-325,327,331,335,350,356-358,387
+software/motor-safety/src/motor/service_safety.rs
+  s_6808bb97a2e114::t_f70acffea334d5 392-437
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "94b9e9f61a470afcd91adec2b0aeeb335d7b746e",
+  "prompts": {},
+  "sessions": {
+    "s_15d5fec5e5367b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27069-be46-7770-a289-7e944dc588dc",
+        "model": "unknown"
+      },
+      "human_author": "LQY <3369604906@qq.com>"
+    },
+    "s_4a5061e5e67647": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2706c-32d5-76a3-bc73-14214f08f23d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LQY <3369604906@qq.com>"
+    },
+    "s_6808bb97a2e114": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2705b-1f88-76d1-8e75-c441ff5fb9c2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
