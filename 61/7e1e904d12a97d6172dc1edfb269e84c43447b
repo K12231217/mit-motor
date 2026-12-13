@@ -1,0 +1,24 @@
+.github/workflows/ci.yml
+  h_e11b342b44f5f6 26,30,34,36-37
+docs/architecture/governance.md
+  h_e11b342b44f5f6 12,533-553
+software/xtask/src/checks.rs
+  h_e11b342b44f5f6 15-59,123,125,127-130,132-136,139,141,146-147,152-191,194,196-200,545-561
+software/xtask/src/hygiene.rs
+  h_e11b342b44f5f6 1,33,35,40,62,553-861,864,866-869,910-949
+software/xtask/src/main.rs
+  h_e11b342b44f5f6 26-63,70-78,80-91,94,135-151,157-165,167,180-187,191,198-203,206-216,218-222,226-227,229,341,437,553,555-561
+software/xtask/src/tier.rs
+  h_e11b342b44f5f6 1,3-7,9,21,34,42-44,55,60,66-78,80,88-90,93,95-292,308-382
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "617e1e904d12a97d6172dc1edfb269e84c43447b",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
