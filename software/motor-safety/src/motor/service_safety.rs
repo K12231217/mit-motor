@@ -389,6 +389,52 @@ impl SafetySupervisor {
         }
         self.verdict()
     }
+
+    /// 只读原始健康判据：不读写锁存、不累计 KCL 坏拍，供 `ClearFault` 累计无故障窗口。
+    ///
+    /// 与 [`Self::evaluate_raw`] 共用同一组器件阈值，但以调用方给定的恢复上限
+    /// `max_amps` 替代过流阈值；任一判据不成立即返回 `false`。
+    pub fn raw_health_ok(&self, input: RawSafetyInput, max_amps: f32) -> bool {
+        if !input.adc_ok || !input.window_ok {
+            return false;
+        }
+        let config = self.config;
+        let [code_a, code_b, code_c] = input.code;
+        if !(config.rail_low_code..=config.rail_high_code).contains(&code_a)
+            || !(config.rail_low_code..=config.rail_high_code).contains(&code_b)
+            || !(config.rail_low_code..=config.rail_high_code).contains(&code_c)
+        {
+            return false;
+        }
+        let [off_a, off_b, off_c] = self.offset_boot;
+        let amps_per_lsb = config_hw::SOX_AMPS_PER_LSB;
+        let i_a = (f32::from(code_a) - off_a) * amps_per_lsb;
+        let i_b = (f32::from(code_b) - off_b) * amps_per_lsb;
+        let i_c = (f32::from(code_c) - off_c) * amps_per_lsb;
+        if i_a.abs() > max_amps || i_b.abs() > max_amps || i_c.abs() > max_amps {
+            return false;
+        }
+        let residual_abs = (i_a + i_b + i_c).abs();
+        let sum_abs = i_a.abs() + i_b.abs() + i_c.abs();
+        if residual_abs > config.kcl_abs_limit_amps {
+            return false;
+        }
+        !(sum_abs > config.kcl_sum_floor_amps && residual_abs > config.kcl_norm_limit * sum_abs)
+    }
+
+    /// 受控复位：只在 `Latched`、桥已关断、独立原始检查通过且首因可恢复时清锁存。
+    pub fn rearm_checked(&mut self, bridge_off: bool, raw_ok: bool) -> bool {
+        if self.state != SafetyState::Latched || !bridge_off || !raw_ok {
+            return false;
+        }
+        if matches!(
+            self.reason,
+            Some(TripReason::Comp6Break | TripReason::HardFault | TripReason::CalInvalid)
+        ) {
+            return false;
+        }
+        self.rearm()
+    }
 }
 
 impl Default for SafetySupervisor {

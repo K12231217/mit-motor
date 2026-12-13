@@ -1,3 +1,4 @@
+use contracts::joint::protocol_faults::FaultCode;
 use contracts::joint::protocol_fsm::{LoopAction, MotorState, Reject, SysEvent};
 use contracts::{CalibStep, Cmd, Mode};
 
@@ -132,6 +133,31 @@ const fn bench_cmd(cmd: Cmd, record_valid: bool) -> Result<(MotorState, LoopActi
     }
 }
 
+/// `ClearFault` 白名单：只有可恢复故障允许由显式指令清除；`Comp6Break`（映射为
+/// `OverVoltage`）、`HardFault` 与 `CalInvalid` 等硬故障必须断电复核。
+pub const fn clear_fault_eligible(code: FaultCode) -> bool {
+    matches!(
+        code,
+        FaultCode::CommTimeout
+            | FaultCode::AdcTimeout
+            | FaultCode::UnderVoltage
+            | FaultCode::NfaultPin
+    )
+}
+
+/// 显式清故障的完整门：可恢复故障、持续无故障窗口、独立原始检查与桥已关断。
+pub const fn clear_fault_gate(
+    code: FaultCode,
+    fault_free_us: u32,
+    raw_ok: bool,
+    bridge_off: bool,
+) -> bool {
+    clear_fault_eligible(code)
+        && bridge_off
+        && raw_ok
+        && fault_free_us >= policy::FAULT_CLEAR_HOLD_US
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FsmRuntime {
     state: MotorState,
@@ -165,6 +191,15 @@ impl FsmRuntime {
             MotorState::ClosedLoop => Mode::Run,
             MotorState::Bench => Mode::Bench,
             MotorState::Fault(_) => Mode::Fault,
+        }
+    }
+    pub fn set_record_valid(&mut self, valid: bool) {
+        self.record_valid = valid;
+    }
+    pub const fn fault_code(self) -> Option<FaultCode> {
+        match self.state {
+            MotorState::Fault(code) => Some(code),
+            _ => None,
         }
     }
 }

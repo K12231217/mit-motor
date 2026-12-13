@@ -14,6 +14,10 @@ mod trace;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
 
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use algorithms::clear_fault_gate;
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use algorithms::joint::service_supervisor::{decode_command, pack_feedback, FeedbackSnapshot};
 use algorithms::joint::service_supervisor::{Supervisor, SupervisorEvent, TaskId};
 use algorithms::motor::config_motor;
 use algorithms::motor::config_policy as policy;
@@ -26,6 +30,9 @@ use algorithms::{
     TlsSampleInput, WK4310H,
 };
 use bsp::motor::bus_adc::{vrefbuf_csr, Adc, AdcPins, VALID_MASK_ALL};
+use bsp::motor::bus_can::Can;
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use bsp::motor::bus_can::{CanPins, ClassicFrame, Recovery, RxError, TxError};
 use bsp::motor::bus_comp;
 use bsp::motor::bus_encoder::{Encoder, EncoderId, EncoderPins};
 use bsp::motor::bus_pwm::{emergency_moe_off, Pwm, PwmPins};
@@ -35,18 +42,27 @@ use bsp::motor::service_clock;
 use bsp::motor::service_dwt::Dwt;
 use bsp::motor::service_timebase::{self, Timebase as ServiceTimebase};
 use bsp::motor::service_trace::{Trace, TracePins};
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use contracts::joint::config_budget::CAN_TIMEOUT_MS;
 #[cfg(not(feature = "hil-open-loop"))]
 use contracts::joint::config_budget::ISR_PERIOD_US;
-use contracts::joint::config_budget::{CAN_TIMEOUT_MS, ISR_BUDGET_US, SYS_CLK_HZ};
+use contracts::joint::config_budget::{ISR_BUDGET_US, SYS_CLK_HZ};
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use contracts::joint::protocol_events::Cmd;
 use contracts::joint::protocol_faults::FaultCode;
 #[cfg(not(feature = "hil-open-loop"))]
 use contracts::joint::protocol_faults::{StatusWord, SAMPLE_VALID_BIT, WINDOW_OK_BIT};
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use contracts::joint::protocol_fsm::LoopAction;
 use contracts::joint::protocol_fsm::SysEvent;
 use contracts::joint::protocol_icd::GAIN_Q14_ONE;
-use contracts::joint::protocol_snapshot::{CmdSnapshot, CmdView};
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use contracts::joint::protocol_icd::{fb_diag_id, fb_id, CLASSIC_CAN_MAX_BYTES, TTL_MS_NONE};
 #[cfg(not(feature = "hil-open-loop"))]
 use contracts::joint::protocol_snapshot::{FastSnapshot, FastView};
 use contracts::joint::protocol_wire::gain_to_q14;
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+use contracts::joint::protocol_wire::{amps_to_ma, ma_to_amps};
 use contracts::motor::config_hw;
 use contracts::motor::protocol_calib::{
     DualWindowSettler, OffsetFault, OffsetInput, OffsetWindow, OFFSET_MID_CODE,
@@ -87,6 +103,23 @@ struct EncFrame {
     health_flags: u32,
 }
 
+struct CanState {
+    can: Option<Can>,
+    session_gen: u32,
+    rx_active: bool,
+    last_rx_us: u32,
+}
+
+#[cfg(any(feature = "hil-enable-zero", feature = "hil-open-loop"))]
+fn can_state_hil_probe(state: &CanState) {
+    let _ = (
+        state.can.is_none(),
+        state.session_gen,
+        state.rx_active,
+        state.last_rx_us,
+    );
+}
+
 struct EncSnapshot {
     seq: AtomicU32,
     words: [AtomicU32; 4],
@@ -109,7 +142,7 @@ impl EncSnapshot {
         self.words[3].store(frame.health_flags, Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
-    #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
     fn read_once(&self) -> Option<EncFrame> {
         let s0 = self.seq.load(Ordering::Acquire);
         if s0 & 1 != 0 {
@@ -193,11 +226,61 @@ static CALIB_FAULT: AtomicU32 = AtomicU32::new(0);
 static GLITCH_COUNT: AtomicU32 = AtomicU32::new(0);
 
 static CURRENT_BEAT_US: AtomicU32 = AtomicU32::new(0);
-static CTRL_BEAT_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CAN_BEAT_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CAN_RX_LAST_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CAN_RX_REJECTED: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CAN_TX_BUSY: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CAN_STATE: AtomicU32 = AtomicU32::new(2);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static SESSION_EPOCH: AtomicU32 = AtomicU32::new(1);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CAN_SESSION_RESET: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static RUN_SESSION: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static RUN_TARGET_GEN: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static TARGET_PACKED: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static RUN_DEADLINE_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static ACTIVE_SESSION: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static BRIDGE_ON: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static REARM_REQ: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static REARM_SESSION: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static REARM_ACK: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static RAW_HEALTH_OK: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static FAULT_FREE_SINCE_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static SAFETY_REASON_ATOMIC: AtomicU32 = AtomicU32::new(0xFF);
 static MODE_ATOMIC: AtomicU8 = AtomicU8::new(Mode::SelfTest as u8);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static FAULT_CODE_ATOMIC: AtomicU8 = AtomicU8::new(FaultCode::None as u8);
 static SUPERVISOR_FAULT: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CALIB_LAST_DROPPED: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static MIN_SESSION: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static PENDING_REARM: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static PENDING_SINCE_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static FAULT_GEN: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static FSM_IN_FAULT: AtomicU32 = AtomicU32::new(0);
 
-static CMD_SNAPSHOT: CmdSnapshot = CmdSnapshot::empty();
 static ENC_SNAPSHOT: EncSnapshot = EncSnapshot::new();
 static ENC_READ_OK: AtomicU32 = AtomicU32::new(0);
 static ENC_CRC_ERR: AtomicU32 = AtomicU32::new(0);
@@ -326,6 +409,110 @@ impl CalibQueue {
 
 static CALIB_QUEUE: CalibQueue = CalibQueue::new();
 
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+const CMD_QUEUE_LEN: usize = contracts::joint::config_budget::CMD_Q;
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+const _: () = assert!(CMD_QUEUE_LEN.is_power_of_two());
+
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+#[derive(Clone, Copy)]
+struct QueuedCmd {
+    raw: [u8; CLASSIC_CAN_MAX_BYTES],
+    rx_us: u32,
+    session_gen: u32,
+}
+
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+struct CmdQueueSlot {
+    w0: AtomicU32,
+    w1: AtomicU32,
+    w2: AtomicU32,
+    w3: AtomicU32,
+}
+
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+impl CmdQueueSlot {
+    const fn new() -> Self {
+        Self {
+            w0: AtomicU32::new(0),
+            w1: AtomicU32::new(0),
+            w2: AtomicU32::new(0),
+            w3: AtomicU32::new(0),
+        }
+    }
+    #[inline]
+    fn write(&self, cmd: QueuedCmd) {
+        let [a0, a1, a2, a3, b0, b1, b2, b3] = cmd.raw;
+        self.w0
+            .store(u32::from_le_bytes([a0, a1, a2, a3]), Ordering::Relaxed);
+        self.w1
+            .store(u32::from_le_bytes([b0, b1, b2, b3]), Ordering::Relaxed);
+        self.w2.store(cmd.rx_us, Ordering::Relaxed);
+        self.w3.store(cmd.session_gen, Ordering::Relaxed);
+    }
+    #[inline]
+    fn read(&self) -> QueuedCmd {
+        let [a0, a1, a2, a3] = self.w0.load(Ordering::Relaxed).to_le_bytes();
+        let [b0, b1, b2, b3] = self.w1.load(Ordering::Relaxed).to_le_bytes();
+        QueuedCmd {
+            raw: [a0, a1, a2, a3, b0, b1, b2, b3],
+            rx_us: self.w2.load(Ordering::Relaxed),
+            session_gen: self.w3.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+struct CmdQueue {
+    head: AtomicU32,
+    tail: AtomicU32,
+    dropped: AtomicU32,
+    slots: [CmdQueueSlot; CMD_QUEUE_LEN],
+}
+
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+impl CmdQueue {
+    const fn new() -> Self {
+        Self {
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            dropped: AtomicU32::new(0),
+            slots: [const { CmdQueueSlot::new() }; CMD_QUEUE_LEN],
+        }
+    }
+    fn push(&self, cmd: QueuedCmd) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= CMD_QUEUE_LEN as u32 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let idx = (head as usize) & (CMD_QUEUE_LEN - 1);
+        if let Some(slot) = self.slots.get(idx) {
+            slot.write(cmd);
+        }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+    fn pop(&self) -> Option<QueuedCmd> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let idx = (tail as usize) & (CMD_QUEUE_LEN - 1);
+        let slot = self.slots.get(idx)?;
+        let cmd = slot.read();
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(cmd)
+    }
+    fn dropped(&self) -> u32 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+static CMD_QUEUE: CmdQueue = CmdQueue::new();
+
 #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline(never)]
 fn push_trace_and_queue(tick: u32, code: [u16; 3], status: u8, freeze_reason: Option<TripReason>) {
@@ -369,7 +556,8 @@ fn push_trace_and_queue(tick: u32, code: [u16; 3], status: u8, freeze_reason: Op
     });
 }
 
-#[inline]
+#[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
+#[inline(never)]
 fn calibration_window_mask(duty: Duty) -> WindowMask {
     match duty {
         Duty::Coast => WindowMask { valid: [false; 3] },
@@ -511,7 +699,11 @@ unsafe fn HardFault(_ef: &ExceptionFrame) -> ! {
     }
 }
 
-#[app(device = embassy_stm32::pac, peripherals = false, dispatchers = [SPI2, SPI3, SPI4])]
+#[app(
+    device = embassy_stm32::pac,
+    peripherals = false,
+    dispatchers = [SPI2, SPI3, SPI4, I2C1_EV]
+)]
 mod app {
     use super::*;
     #[cfg(not(feature = "hil-open-loop"))]
@@ -520,7 +712,9 @@ mod app {
         last_vbus_raw: u16,
         last_window_ok: bool,
         last_all_valid: bool,
+        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
         enc_frame: EncFrame,
+        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
         enc_have: bool,
         enc_theta_e: f32,
         enc_omega_e: f32,
@@ -528,8 +722,9 @@ mod app {
         last_elapsed: u32,
         fast_i_dq: [f32; 2],
         pending_view: FastView,
-        cmd: CmdView,
-        cmd_seen: bool,
+        target_d: f32,
+        target_q: f32,
+        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
         cmd_run: bool,
         closed_loop: bool,
     }
@@ -575,7 +770,7 @@ mod app {
         let d = (i32::from(a) - i32::from(b)).rem_euclid(16_384) as u16;
         d.min(16_384 - d)
     }
-    #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
     const ENC_FRAME_ZERO: EncFrame = EncFrame {
         t_us: 0,
         theta_e_rad: 0.0,
@@ -596,18 +791,6 @@ mod app {
         dropped: 0,
         seq_hint: 0,
     };
-    #[cfg(not(feature = "hil-open-loop"))]
-    const CMD_NEUTRAL: CmdView = CmdView {
-        t_us: 0,
-        i_dq_amps: [0.0; 2],
-        mode: Mode::Standby as u8,
-        seq: 0,
-        flags: 0,
-        rsvd0: 0,
-        ttl_ms: 0,
-        bench_phase: 0xFF,
-        bench_amps_10ma: 0,
-    };
     fn enc_health_flag(health: Health) -> u32 {
         match health {
             Health::Ok => ENC_FLAG_OK,
@@ -615,6 +798,16 @@ mod app {
             Health::Rejected(_) => ENC_FLAG_REJECTED,
             Health::Latched(_) => ENC_FLAG_LATCHED,
         }
+    }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    #[inline(always)]
+    fn revoke_run(current: &mut CurrentState) {
+        if current.bridge_enabled {
+            current.pwm.coast();
+            current.bridge_enabled = false;
+        }
+        BRIDGE_ON.store(0, Ordering::Relaxed);
+        ACTIVE_SESSION.store(0, Ordering::Relaxed);
     }
     #[inline(always)]
     fn latch_off(current: &mut CurrentState) {
@@ -629,7 +822,88 @@ mod app {
         current.bridge_enabled = false;
         latch_trip(&mut current.safety, reason);
     }
-    #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
+    #[inline(never)]
+    fn service_recovery(
+        current: &mut CurrentState,
+        code: [u16; 3],
+        vbus_raw: u16,
+        all_valid: bool,
+        window_ok: bool,
+        tick: u32,
+        now_us: u32,
+    ) {
+        BRIDGE_ON.store(0, Ordering::Relaxed);
+        ACTIVE_SESSION.store(0, Ordering::Relaxed);
+        if let Some(reason) = current.safety.reason() {
+            SAFETY_REASON_ATOMIC.store(reason as u32, Ordering::Relaxed);
+        }
+        let vbus_ok = (policy::VBUS_UVLO_RAW..policy::VBUS_OVP_RAW).contains(&vbus_raw);
+        let raw_ok = all_valid
+            && window_ok
+            && vbus_ok
+            && !current.pwm.break_tripped()
+            && !current.pwm.nfault_low()
+            && current.safety.raw_health_ok(
+                RawSafetyInput {
+                    code,
+                    window_ok,
+                    adc_ok: all_valid,
+                    tick,
+                },
+                policy::FAULT_CLEAR_MAX_AMPS,
+            );
+        if raw_ok {
+            if RAW_HEALTH_OK.load(Ordering::Relaxed) == 0 {
+                FAULT_FREE_SINCE_US.store(now_us, Ordering::Relaxed);
+            }
+            RAW_HEALTH_OK.store(1, Ordering::Relaxed);
+        } else {
+            RAW_HEALTH_OK.store(0, Ordering::Relaxed);
+            FAULT_FREE_SINCE_US.store(now_us, Ordering::Relaxed);
+            REARM_REQ.store(0, Ordering::Release);
+        }
+        let request = REARM_REQ.load(Ordering::Acquire);
+        if request == 0
+            || REARM_ACK.load(Ordering::Acquire) == request
+            || current.bridge_enabled
+            || current.pwm.break_tripped()
+            || current.pwm.nfault_low()
+            || !raw_ok
+        {
+            return;
+        }
+        if ((REARM_SESSION
+            .load(Ordering::Acquire)
+            .wrapping_sub(MIN_SESSION.load(Ordering::Acquire))) as i32)
+            < 0
+        {
+            REARM_REQ.store(0, Ordering::Release);
+            return;
+        }
+        let hold = now_us.wrapping_sub(FAULT_FREE_SINCE_US.load(Ordering::Relaxed));
+        if hold < policy::FAULT_CLEAR_HOLD_US {
+            return;
+        }
+        if current.safety.state() == SafetyState::Armed {
+            RAW_HEALTH_OK.store(0, Ordering::Relaxed);
+            REARM_ACK.store(request, Ordering::Release);
+        } else if current.safety.rearm_checked(true, true) {
+            SAFETY_INTERLOCK.rearm();
+            RAW_HEALTH_OK.store(0, Ordering::Relaxed);
+            REARM_ACK.store(request, Ordering::Release);
+        }
+    }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
+    #[inline(never)]
+    fn reset_health(now_us: u32) {
+        RAW_HEALTH_OK.store(0, Ordering::Relaxed);
+        FAULT_FREE_SINCE_US.store(now_us, Ordering::Relaxed);
+        REARM_REQ.store(0, Ordering::Release);
+    }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
     #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn update_encoder_view(current: &mut CurrentState, now_us: u32) {
@@ -664,25 +938,34 @@ mod app {
         } else if current.fast_io.cmd_run && armed && !latched && !stale {
             current.fast_io.closed_loop = true;
         }
+        if current.fast_io.closed_loop && current.safety.state() == SafetyState::Armed {
+            if !current.bridge_enabled && current.pwm.enable_outputs().is_ok() {
+                current.bridge_enabled = true;
+                BRIDGE_ON.store(1, Ordering::Relaxed);
+                ACTIVE_SESSION.store(RUN_SESSION.load(Ordering::Acquire), Ordering::Relaxed);
+            }
+        } else if current.bridge_enabled && !current.fast_io.closed_loop {
+            revoke_run(current);
+        }
     }
-    #[cfg(not(feature = "hil-open-loop"))]
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
     #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     #[inline(never)]
     fn update_command(current: &mut CurrentState, now_us: u32) {
-        if let Some(cmd) = CMD_SNAPSHOT.read_once() {
-            current.fast_io.cmd = cmd;
-            current.fast_io.cmd_seen = true;
+        let session = RUN_SESSION.load(Ordering::Acquire);
+        let target_gen = RUN_TARGET_GEN.load(Ordering::Acquire);
+        let packed = TARGET_PACKED.load(Ordering::Relaxed);
+        current.fast_io.target_d = ma_to_amps(packed as u16 as i16);
+        current.fast_io.target_q = ma_to_amps((packed >> 16) as u16 as i16);
+        let deadline_us = RUN_DEADLINE_US.load(Ordering::Relaxed);
+        let fresh = target_gen != 0 && now_us.wrapping_sub(deadline_us) >= 0x8000_0000;
+        let faulted = MODE_ATOMIC.load(Ordering::Relaxed) == Mode::Fault.as_u8();
+        let session_ok = !session_before(session, MIN_SESSION.load(Ordering::Acquire));
+        current.fast_io.cmd_run = session != 0 && session_ok && fresh && !faulted;
+        if !current.fast_io.cmd_run {
+            current.fast_io.closed_loop = false;
+            revoke_run(current);
         }
-        let cmd = current.fast_io.cmd;
-        let ttl_ms = if cmd.ttl_ms == 0 {
-            CAN_TIMEOUT_MS
-        } else {
-            cmd.ttl_ms
-        };
-        let age_us = now_us.wrapping_sub(cmd.t_us as u32);
-        current.fast_io.cmd_run = current.fast_io.cmd_seen
-            && age_us <= u32::from(ttl_ms) * 1_000
-            && cmd.mode == Mode::Run.as_u8();
     }
     #[cfg(not(feature = "hil-open-loop"))]
     #[inline]
@@ -693,10 +976,9 @@ mod app {
                 q_amps: 0.0,
             };
         }
-        let [d_cmd, q_cmd] = current.fast_io.cmd.i_dq_amps;
         DqTarget {
-            d_amps: finite_or_zero(d_cmd),
-            q_amps: finite_or_zero(q_cmd),
+            d_amps: finite_or_zero(current.fast_io.target_d),
+            q_amps: finite_or_zero(current.fast_io.target_q),
         }
     }
     #[cfg(not(feature = "hil-open-loop"))]
@@ -871,7 +1153,6 @@ mod app {
         enc_ok_frames: u8,
         enc_reset_holdoff: u16,
         enc_armed: bool,
-        cmd_seq: u8,
     }
     #[local]
     struct Local {
@@ -883,6 +1164,7 @@ mod app {
         boot_fault: Option<FaultCode>,
         ctrl: CtrlState,
         calib_store: CalibStore,
+        can: CanState,
         _timebase: ServiceTimebase,
     }
     #[init]
@@ -907,6 +1189,36 @@ mod app {
         Mono::start(cx.core.SYST, SYS_CLK_HZ);
         let dwt = Dwt::new(cx.core.DWT, cx.core.DCB, SYS_CLK_HZ);
         let timebase = ServiceTimebase::init(p.TIM5);
+        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+        let can_state = {
+            let can = Can::new(
+                CanPins {
+                    rx: p.PA11,
+                    tx: p.PA12,
+                },
+                policy::CAN_NODE_ADDR,
+            );
+            defmt::info!(
+                "can_init node={=u8} ok={}",
+                policy::CAN_NODE_ADDR,
+                can.is_ok()
+            );
+            CanState {
+                can: can.ok(),
+                session_gen: 1,
+                rx_active: false,
+                last_rx_us: 0,
+            }
+        };
+        #[cfg(any(feature = "hil-enable-zero", feature = "hil-open-loop"))]
+        let can_state = CanState {
+            can: None,
+            session_gen: 1,
+            rx_active: false,
+            last_rx_us: 0,
+        };
+        #[cfg(any(feature = "hil-enable-zero", feature = "hil-open-loop"))]
+        can_state_hil_probe(&can_state);
         defmt::info!(
             "clock=ok (HSE 16M / PLL 170M) rcc_csr=0x{=u32:x} reset_cause={=u8} blackbox_prev recovered={} total={} frozen={} corrupted={} fault_reason={=u32}",
             csr_raw,
@@ -1306,10 +1618,13 @@ mod app {
         }
         let boot_beat = service_timebase::now_us();
         CURRENT_BEAT_US.store(boot_beat, Ordering::Release);
-        CTRL_BEAT_US.store(boot_beat, Ordering::Release);
+        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+        CAN_BEAT_US.store(boot_beat, Ordering::Release);
         let _ = calib::spawn();
         let _ = ctrl::spawn();
         let _ = monitor::spawn();
+        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+        let _ = can::spawn();
         defmt::info!("current=go (20 kHz TIM1_UP, Wave 2 S->F->validate_duty->CCR)");
         let boot_fault = if calib_fault.is_some() || boot_calib_rejected {
             Some(FaultCode::CalibLatched)
@@ -1347,7 +1662,9 @@ mod app {
                         last_vbus_raw: 0,
                         last_window_ok: false,
                         last_all_valid: false,
+                        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
                         enc_frame: ENC_FRAME_ZERO,
+                        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
                         enc_have: false,
                         enc_theta_e: 0.0,
                         enc_omega_e: 0.0,
@@ -1355,8 +1672,9 @@ mod app {
                         last_elapsed: 0,
                         fast_i_dq: [0.0; 2],
                         pending_view: FAST_VIEW_ZERO,
-                        cmd: CMD_NEUTRAL,
-                        cmd_seen: false,
+                        target_d: 0.0,
+                        target_q: 0.0,
+                        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
                         cmd_run: false,
                         closed_loop: false,
                     },
@@ -1382,9 +1700,9 @@ mod app {
                     enc_ok_frames: 0,
                     enc_reset_holdoff: 0,
                     enc_armed: false,
-                    cmd_seq: 0,
                 },
                 calib_store: CalibStore::new(boot_selection),
+                can: can_state,
                 _timebase: timebase,
             },
         )
@@ -1408,7 +1726,7 @@ mod app {
         if SUPERVISOR_FAULT.load(Ordering::Relaxed) != 0 {
             coast_and_trip(current, TripReason::Watchdog);
         }
-        #[cfg(not(feature = "hil-open-loop"))]
+        #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
         if current.safety.state() == SafetyState::Armed {
             update_command(current, now_us);
             update_encoder_view(current, now_us);
@@ -1426,6 +1744,8 @@ mod app {
             Err(_) => {
                 ADC_ERRORS.fetch_add(1, Ordering::Relaxed);
                 coast_and_trip(current, TripReason::AdcTimeout);
+                #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+                reset_health(now_us);
                 let tick = current.last_tick.wrapping_add(1);
                 current.last_tick = tick;
                 trace::BLACKBOX.push(
@@ -1500,6 +1820,21 @@ mod app {
                         Duty::Coast
                     };
                     tripped = apply_duty(current, duty);
+                }
+                #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+                if current.safety.state() != SafetyState::Armed
+                    || MODE_ATOMIC.load(Ordering::Relaxed) == Mode::Fault.as_u8()
+                {
+                    let window_ok = !current.bridge_enabled || sample.window_ok;
+                    service_recovery(
+                        current,
+                        sample.raw.code,
+                        sample.vbus_raw,
+                        all_valid,
+                        window_ok,
+                        sample.raw.tick,
+                        now_us,
+                    );
                 }
                 let mut glitch = false;
                 if !tripped && cfg!(feature = "hil-enable-zero") {
@@ -1583,6 +1918,237 @@ mod app {
             true
         }
     }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn drop_run_authority() {
+        RUN_SESSION.store(0, Ordering::Release);
+    }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    const fn session_before(session: u32, min_session: u32) -> bool {
+        (session.wrapping_sub(min_session) as i32) < 0
+    }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn enforce_run_session(fsm: &mut FsmRuntime) {
+        if fsm.mode() != Mode::Run {
+            if RUN_SESSION.load(Ordering::Acquire) != 0 {
+                drop_run_authority();
+            }
+            return;
+        }
+        let session = RUN_SESSION.load(Ordering::Acquire);
+        if session == 0 || session_before(session, MIN_SESSION.load(Ordering::Acquire)) {
+            let _ = fsm.apply(SysEvent::Cmd(Cmd::SetMode(Mode::Standby)));
+            RUN_SESSION.store(0, Ordering::Release);
+            drop_run_authority();
+        }
+    }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn cancel_rearm() {
+        REARM_REQ.store(0, Ordering::Release);
+        PENDING_REARM.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn note_fsm_fault(fsm: &FsmRuntime) {
+        let in_fault = fsm.fault_code().is_some();
+        let was_fault = FSM_IN_FAULT.swap(u32::from(in_fault), Ordering::AcqRel) != 0;
+        FAULT_CODE_ATOMIC.store(
+            fsm.fault_code()
+                .map_or(FaultCode::None, |code| code)
+                .as_u8(),
+            Ordering::Relaxed,
+        );
+        if in_fault && !was_fault {
+            FAULT_GEN.fetch_add(1, Ordering::Relaxed);
+            drop_run_authority();
+            CAN_SESSION_RESET.store(1, Ordering::Release);
+            MIN_SESSION.store(
+                SESSION_EPOCH.load(Ordering::Acquire).wrapping_add(1),
+                Ordering::Relaxed,
+            );
+            PENDING_REARM.store(0, Ordering::Relaxed);
+            REARM_REQ.store(0, Ordering::Relaxed);
+            RAW_HEALTH_OK.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn encoder_clear_ok(now_us: u32) -> bool {
+        match ENC_SNAPSHOT.read_once() {
+            Some(frame) => {
+                frame.health_flags & ENC_FLAG_OK != 0
+                    && frame.health_flags & (ENC_FLAG_REJECTED | ENC_FLAG_LATCHED) == 0
+                    && now_us.wrapping_sub(frame.t_us) <= ENC_EXTRAP_MAX_US
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn publish_target(target: DqTarget, rx_us: u32, ttl_ms: u16) {
+        let ttl_us = if ttl_ms == TTL_MS_NONE {
+            0x3FFF_FFFF
+        } else {
+            u32::from(ttl_ms) * 1_000
+        };
+        let d_ma = amps_to_ma(target.d_amps) as u16;
+        let q_ma = amps_to_ma(target.q_amps) as u16;
+        TARGET_PACKED.store(u32::from(d_ma) | (u32::from(q_ma) << 16), Ordering::Relaxed);
+        RUN_DEADLINE_US.store(rx_us.wrapping_add(ttl_us), Ordering::Relaxed);
+        RUN_TARGET_GEN.fetch_add(1, Ordering::Release);
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn request_clear(fsm: &FsmRuntime, now_us: u32, session_gen: u32) {
+        let Some(code) = fsm.fault_code() else {
+            return;
+        };
+        if PENDING_REARM.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let raw_ok = RAW_HEALTH_OK.load(Ordering::Relaxed) != 0;
+        let since_us = FAULT_FREE_SINCE_US.load(Ordering::Relaxed);
+        let fault_free_us = if raw_ok {
+            now_us.wrapping_sub(since_us)
+        } else {
+            0
+        };
+        let bridge_off = BRIDGE_ON.load(Ordering::Relaxed) == 0;
+        if !clear_fault_gate(code, fault_free_us, raw_ok, bridge_off) || !encoder_clear_ok(now_us) {
+            return;
+        }
+        let request = FAULT_GEN.load(Ordering::Acquire);
+        if request == 0 {
+            return;
+        }
+        REARM_SESSION.store(session_gen, Ordering::Release);
+        PENDING_REARM.store(request, Ordering::Relaxed);
+        PENDING_SINCE_US.store(now_us, Ordering::Relaxed);
+        REARM_REQ.store(request, Ordering::Release);
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn complete_rearm(fsm: &mut FsmRuntime, supervisor: &mut Supervisor, now_us: u32) {
+        let pending = PENDING_REARM.load(Ordering::Relaxed);
+        if pending == 0 {
+            return;
+        }
+        if REARM_ACK.load(Ordering::Acquire) == pending
+            && FAULT_GEN.load(Ordering::Acquire) == pending
+            && !SAFETY_INTERLOCK.is_latched()
+        {
+            if fsm
+                .apply(SysEvent::ClearFault {
+                    fault_free_us: policy::FAULT_CLEAR_HOLD_US,
+                })
+                .is_ok()
+            {
+                supervisor.clear(now_us);
+                SUPERVISOR_FAULT.store(0, Ordering::Relaxed);
+                CAN_SESSION_RESET.store(1, Ordering::Release);
+                MIN_SESSION.store(
+                    SESSION_EPOCH.load(Ordering::Acquire).wrapping_add(1),
+                    Ordering::Relaxed,
+                );
+                RAW_HEALTH_OK.store(0, Ordering::Relaxed);
+                REARM_REQ.store(0, Ordering::Relaxed);
+                PENDING_REARM.store(0, Ordering::Relaxed);
+                note_fsm_fault(fsm);
+            }
+        } else if now_us.wrapping_sub(PENDING_SINCE_US.load(Ordering::Relaxed)) > 250_000 {
+            PENDING_REARM.store(0, Ordering::Relaxed);
+            REARM_REQ.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn process_cmd_queue(fsm: &mut FsmRuntime, supervisor: &mut Supervisor, now_us: u32) {
+        let dropped = CMD_QUEUE.dropped();
+        if dropped != CALIB_LAST_DROPPED.load(Ordering::Relaxed) {
+            CALIB_LAST_DROPPED.store(dropped, Ordering::Relaxed);
+            if fsm.mode() == Mode::Run {
+                let _ = fsm.apply(SysEvent::Cmd(Cmd::SetMode(Mode::Standby)));
+            }
+            drop_run_authority();
+            CAN_SESSION_RESET.store(1, Ordering::Release);
+            MIN_SESSION.store(
+                SESSION_EPOCH.load(Ordering::Acquire).wrapping_add(1),
+                Ordering::Relaxed,
+            );
+        }
+        enforce_run_session(fsm);
+        while let Some(queued) = CMD_QUEUE.pop() {
+            enforce_run_session(fsm);
+            let Ok(decoded) = decode_command(
+                &queued.raw,
+                CLASSIC_CAN_MAX_BYTES as u8,
+                queued.rx_us,
+                queued.session_gen,
+            ) else {
+                continue;
+            };
+            if decoded.ttl_ms != TTL_MS_NONE
+                && now_us.wrapping_sub(decoded.rx_us) > u32::from(decoded.ttl_ms) * 1_000
+            {
+                continue;
+            }
+            if (decoded
+                .session_gen
+                .wrapping_sub(MIN_SESSION.load(Ordering::Acquire)) as i32)
+                < 0
+            {
+                continue;
+            }
+            match decoded.cmd {
+                Cmd::ClearFault => {
+                    request_clear(fsm, now_us, decoded.session_gen);
+                    if (decoded
+                        .session_gen
+                        .wrapping_sub(MIN_SESSION.load(Ordering::Acquire))
+                        as i32)
+                        < 0
+                    {
+                        drop_run_authority();
+                        cancel_rearm();
+                    }
+                }
+                other => {
+                    let outcome = fsm.apply(SysEvent::Cmd(other));
+                    match outcome {
+                        Ok(LoopAction::Current) => match other {
+                            Cmd::SetMode(Mode::Run) => {
+                                let previous = RUN_SESSION.load(Ordering::Acquire);
+                                if previous != decoded.session_gen {
+                                    RUN_TARGET_GEN.store(0, Ordering::Release);
+                                }
+                                RUN_SESSION.store(decoded.session_gen, Ordering::Release);
+                            }
+                            Cmd::SetTarget(target) => {
+                                publish_target(target, decoded.rx_us, decoded.ttl_ms);
+                            }
+                            _ => drop_run_authority(),
+                        },
+                        Ok(_) => drop_run_authority(),
+                        Err(_) => {}
+                    }
+                    if (decoded
+                        .session_gen
+                        .wrapping_sub(MIN_SESSION.load(Ordering::Acquire))
+                        as i32)
+                        < 0
+                    {
+                        drop_run_authority();
+                        cancel_rearm();
+                        if fsm.mode() == Mode::Run {
+                            let _ = fsm.apply(SysEvent::Cmd(Cmd::SetMode(Mode::Standby)));
+                        }
+                    } else if outcome.is_ok() {
+                        supervisor.can_frame(decoded.rx_us);
+                    }
+                }
+            }
+        }
+    }
+
     #[task(priority = 2, local = [tls_gate, promo_gen, fsm, supervisor, boot_fault])]
     async fn calib(cx: calib::Context) {
         let gate = cx.local.tls_gate;
@@ -1594,31 +2160,45 @@ mod app {
             Some(code) => fsm.apply(SysEvent::SelfTestFailed(code)),
             None => fsm.apply(SysEvent::SelfTestPassed),
         };
+        let mut next = Mono::now();
         loop {
-            let beat = CURRENT_BEAT_US.load(Ordering::Acquire);
-            let ctrl_beat = CTRL_BEAT_US.load(Ordering::Acquire);
+            let current_beat = CURRENT_BEAT_US.load(Ordering::Acquire);
+            #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+            let can_beat = CAN_BEAT_US.load(Ordering::Acquire);
             let now = service_timebase::now_us();
-            supervisor.beat(TaskId::Current, beat);
-            supervisor.beat(TaskId::Can, ctrl_beat);
-            match supervisor.poll(now, false) {
+            supervisor.beat(TaskId::Current, current_beat);
+            #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+            supervisor.beat(TaskId::Can, can_beat);
+            #[cfg(any(feature = "hil-enable-zero", feature = "hil-open-loop"))]
+            supervisor.beat(TaskId::Can, now);
+            let require_comm = fsm.mode() == Mode::Run;
+            match supervisor.poll(now, require_comm) {
                 SupervisorEvent::TaskStalled(TaskId::Current) => {
                     emergency_moe_off();
                     SUPERVISOR_FAULT.store(1, Ordering::Relaxed);
                     let _ = fsm.apply(SysEvent::HwFault(FaultCode::AdcTimeout));
                 }
                 SupervisorEvent::TaskStalled(TaskId::Can) => {
-                    if now.wrapping_sub(beat) <= policy::SUPERVISOR_TASK_STALL_US {
-                        supervisor.clear(now);
-                    } else {
-                        emergency_moe_off();
-                        SUPERVISOR_FAULT.store(1, Ordering::Relaxed);
-                        let _ = fsm.apply(SysEvent::HwFault(FaultCode::AdcTimeout));
-                    }
+                    let _ = fsm.apply(SysEvent::HwFault(FaultCode::CommTimeout));
                 }
                 SupervisorEvent::CommTimeout => {
                     let _ = fsm.apply(SysEvent::HwFault(FaultCode::CommTimeout));
                 }
                 SupervisorEvent::Healthy | SupervisorEvent::Latched(_) => {}
+            }
+            #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+            {
+                if SAFETY_INTERLOCK.is_latched() && fsm.fault_code().is_none() {
+                    let reason =
+                        TripReason::from_u8(SAFETY_REASON_ATOMIC.load(Ordering::Relaxed) as u8);
+                    let code = reason.map_or(FaultCode::HardFault, fault_code_for);
+                    let _ = fsm.apply(SysEvent::HwFault(code));
+                }
+                fsm.set_record_valid(CALIB_BANK.snapshot().is_some());
+                note_fsm_fault(fsm);
+                process_cmd_queue(fsm, supervisor, now);
+                complete_rearm(fsm, supervisor, now);
+                note_fsm_fault(fsm);
             }
             let mode = if SAFETY_INTERLOCK.is_latched() {
                 Mode::Fault
@@ -1661,16 +2241,124 @@ mod app {
                     }
                 }
             }
-            Mono::delay(1.millis()).await;
+            next += 1.millis();
+            Mono::delay_until(next).await;
         }
     }
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn can_send(can: &mut Can, std_id: u16, data: [u8; CLASSIC_CAN_MAX_BYTES]) {
+        let frame = ClassicFrame {
+            std_id,
+            len: CLASSIC_CAN_MAX_BYTES as u8,
+            data,
+        };
+        if let Err(TxError::Busy) = can.try_send(&frame) {
+            CAN_TX_BUSY.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    fn bump_session(session_gen: &mut u32, rx_active: &mut bool) {
+        *session_gen = session_gen.wrapping_add(1).max(1);
+        *rx_active = false;
+        SESSION_EPOCH.store(*session_gen, Ordering::Release);
+        MIN_SESSION.store(*session_gen, Ordering::Release);
+    }
+
+    #[cfg(not(any(feature = "hil-enable-zero", feature = "hil-open-loop")))]
+    #[task(priority = 5, local = [can])]
+    async fn can(cx: can::Context) {
+        let state = cx.local.can;
+        let mut next = Mono::now();
+        loop {
+            next += 1.millis();
+            Mono::delay_until(next).await;
+            let now = service_timebase::now_us();
+            CAN_BEAT_US.store(now, Ordering::Release);
+            let CanState {
+                can,
+                session_gen,
+                rx_active,
+                last_rx_us,
+            } = state;
+            if CAN_SESSION_RESET.swap(0, Ordering::AcqRel) != 0 {
+                bump_session(session_gen, rx_active);
+            }
+            let Some(can) = can.as_mut() else {
+                CAN_STATE.store(2, Ordering::Relaxed);
+                continue;
+            };
+            match can.poll_bus_off_recover() {
+                Recovery::NotBusOff => CAN_STATE.store(1, Ordering::Relaxed),
+                Recovery::Initiated | Recovery::Waiting => {
+                    if *rx_active {
+                        bump_session(session_gen, rx_active);
+                    }
+                    CAN_STATE.store(3, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            for _ in 0..3 {
+                match can.try_recv() {
+                    Ok(frame) => {
+                        if decode_command(&frame.data, frame.len, now, *session_gen).is_err() {
+                            CAN_RX_REJECTED.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let gap = now.wrapping_sub(*last_rx_us);
+                        if !*rx_active || gap > u32::from(CAN_TIMEOUT_MS) * 1_000 {
+                            bump_session(session_gen, rx_active);
+                            *rx_active = true;
+                        }
+                        *last_rx_us = now;
+                        CAN_RX_LAST_US.store(now, Ordering::Relaxed);
+                        CMD_QUEUE.push(QueuedCmd {
+                            raw: frame.data,
+                            rx_us: now,
+                            session_gen: *session_gen,
+                        });
+                    }
+                    Err(RxError::Rejected(_)) => {
+                        CAN_RX_REJECTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(RxError::Empty) => break,
+                }
+            }
+            if now.wrapping_sub(*last_rx_us) > u32::from(CAN_TIMEOUT_MS) * 1_000 {
+                *rx_active = false;
+            }
+            if ACTIVE_SESSION.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let (Some(enc), Some(fast)) = (ENC_SNAPSHOT.read_once(), FAST_SNAPSHOT.read_retry())
+            else {
+                continue;
+            };
+            let word = StatusWord::from_raw(fast.state);
+            let mode = Mode::from_u8(MODE_ATOMIC.load(Ordering::Acquire)).unwrap_or(Mode::Standby);
+            let fault = FaultCode::from_u8(FAULT_CODE_ATOMIC.load(Ordering::Relaxed))
+                .unwrap_or(FaultCode::None);
+            let (fb, diag) = pack_feedback(&FeedbackSnapshot {
+                theta_e_rad: enc.theta_e_rad,
+                omega_e_rad_s: enc.omega_e_rad_s,
+                i_q_amps: fast.i_dq_amps[1],
+                mode,
+                fault,
+                sample_valid: word.sample_valid(),
+                window_ok: word.window_ok(),
+                vbus_v: fast.vbus_v,
+                isr_cycles: fast.isr_cycles as u16,
+            });
+            can_send(can, fb_id(can.node_addr()), fb);
+            can_send(can, fb_diag_id(can.node_addr()), diag);
+        }
+    }
+
     #[task(priority = 4, local = [ctrl])]
     async fn ctrl(cx: ctrl::Context) {
         let state = cx.local.ctrl;
         let mut next_deadline = Mono::now();
         loop {
-            let now = service_timebase::now_us();
-            CTRL_BEAT_US.store(now, Ordering::Release);
             let raw_mode = MODE_ATOMIC.load(Ordering::Acquire);
             let mode = if SAFETY_INTERLOCK.is_latched() {
                 Mode::Fault
@@ -1775,23 +2463,7 @@ mod app {
                 MIT_LIMITS,
             )
             .map_or(0.0, |out| out.iq_ref_amps);
-            let mode_now = if SAFETY_INTERLOCK.is_latched() {
-                Mode::Fault
-            } else {
-                mode
-            };
-            CMD_SNAPSHOT.write(&CmdView {
-                t_us: u64::from(now),
-                i_dq_amps: [0.0, mit_iq],
-                mode: mode_now.as_u8(),
-                seq: state.cmd_seq,
-                flags: 0,
-                rsvd0: 0,
-                ttl_ms: CAN_TIMEOUT_MS,
-                bench_phase: 0xFF,
-                bench_amps_10ma: 0,
-            });
-            state.cmd_seq = state.cmd_seq.wrapping_add(1);
+            let _ = mit_iq;
             next_deadline += 500.micros();
             let now_mono = Mono::now();
             if now_mono >= next_deadline {

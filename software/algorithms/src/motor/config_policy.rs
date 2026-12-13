@@ -1,6 +1,7 @@
 //! 算法策略参数：门限、降额、窗口长度；器件事实在 `contracts::motor::config_hw`。
 
 use contracts::joint::config_budget as budget;
+use contracts::joint::protocol_icd::{NODE_ADDR_MAX, NODE_ADDR_MIN};
 use contracts::motor::config_hw as hw;
 
 pub const CURRENT_BW_RAD_S: f32 = 1_000.0;
@@ -68,6 +69,10 @@ const _: () = assert!(VBUS_OVP_RAW > 0 && VBUS_OVP_RAW < 4095);
 
 /// 故障清除前要求的无故障持续时长。
 pub const FAULT_CLEAR_HOLD_US: u32 = 500_000;
+/// 故障清除期间单相电流绝对上限。
+pub const FAULT_CLEAR_MAX_AMPS: f32 = 1.0;
+/// 本节点 Classic CAN 地址（1..=127）。
+pub const CAN_NODE_ADDR: u8 = 1;
 pub const DO_LSB_HALF_WIDTH: f32 = 0.5;
 pub const DO2_LSB2: f32 = (2.0 * DO_LSB_HALF_WIDTH) * (2.0 * DO_LSB_HALF_WIDTH) / 12.0;
 pub const TLS_WINDOW_SAMPLES: u32 = 256;
@@ -144,6 +149,8 @@ const _: () = assert!(
 );
 const _: () = assert!(DO_LSB_HALF_WIDTH > 0.0);
 const _: () = assert!(FAULT_CLEAR_HOLD_US > budget::CAN_TIMEOUT_MS as u32 * 1_000);
+const _: () = assert!(FAULT_CLEAR_MAX_AMPS > 0.0);
+const _: () = assert!(CAN_NODE_ADDR >= NODE_ADDR_MIN && CAN_NODE_ADDR <= NODE_ADDR_MAX);
 
 // 混叠底线：恢复帧跳变界必须小于半个电周期对应的机械计数。
 const _: () = assert!(
