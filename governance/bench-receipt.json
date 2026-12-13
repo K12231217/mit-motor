@@ -1,9 +1,9 @@
 {
-  "git_head": "a3a72a7c3353c70e81b58be3a8ae61299e70b0b9",
+  "git_head": "8b668dc96ebb7c583368ecd32707d0c785e0469e",
   "mode": "safe-off",
-  "elf_sha256": "72c301d49f2e8e13",
+  "elf_sha256": "fb2b49808d7e008b",
   "pass": true,
-  "timestamp_utc": 1797186278,
+  "timestamp_utc": 1797186484,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
