@@ -1,0 +1,14 @@
+software/xtask/src/hygiene.rs
+  h_e11b342b44f5f6 20,31-99,180,182-192,200-296,300,307,311,317-377,381-390,1094,1176-1217
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8680bf903fe56df4e8e17a25c491264260d2f238",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
