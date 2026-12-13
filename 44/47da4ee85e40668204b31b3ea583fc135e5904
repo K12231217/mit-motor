@@ -1,0 +1,16 @@
+software/sim-replay/tests/twin_replay.rs
+  h_e11b342b44f5f6 169-172
+software/xtask/src/orchestrate.rs
+  h_e11b342b44f5f6 518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4447da4ee85e40668204b31b3ea583fc135e5904",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
