@@ -1,0 +1,14 @@
+software/sim-replay/src/closed_loop.rs
+  h_e11b342b44f5f6 244
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2ab54d591fc032ae02b31f0490830994d4247f0a",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
