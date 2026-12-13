@@ -1,0 +1,22 @@
+software/algorithms/src/motor/service_encoder/tests.rs
+  s_6808bb97a2e114::t_9919a33fa09e96 182-184,186,447,449-450,466,470-509,514-556
+  s_6808bb97a2e114::t_09a910002dceb1 510-513
+docs/software-architecture.md
+  s_6808bb97a2e114::t_09a910002dceb1 99,108,169,372,409,416-417,419-420,423-425
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "19d91d67868b8fff751a6607dbab71b6c6cdc793",
+  "prompts": {},
+  "sessions": {
+    "s_6808bb97a2e114": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2705b-1f88-76d1-8e75-c441ff5fb9c2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
