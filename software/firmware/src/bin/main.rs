@@ -1952,9 +1952,7 @@ mod app {
         let in_fault = fsm.fault_code().is_some();
         let was_fault = FSM_IN_FAULT.swap(u32::from(in_fault), Ordering::AcqRel) != 0;
         FAULT_CODE_ATOMIC.store(
-            fsm.fault_code()
-                .map_or(FaultCode::None, |code| code)
-                .as_u8(),
+            fsm.fault_code().unwrap_or(FaultCode::None).as_u8(),
             Ordering::Relaxed,
         );
         if in_fault && !was_fault {
