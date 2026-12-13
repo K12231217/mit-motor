@@ -1,0 +1,16 @@
+.scratch/handoff.md
+  h_e11b342b44f5f6 133-145
+software/firmware/src/bin/main.rs
+  h_e11b342b44f5f6 37,39,53-55,58-60,62-159,171,176,389,802,807,812,814,817,837-843,885-906,916,918-921,924-925
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "70d17c501d875faf1a95f3641fa54b15d2dff5d6",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
