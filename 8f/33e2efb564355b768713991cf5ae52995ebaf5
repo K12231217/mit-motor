@@ -1,0 +1,14 @@
+docs/software-architecture.md
+  h_e11b342b44f5f6 85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8f33e2efb564355b768713991cf5ae52995ebaf5",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
