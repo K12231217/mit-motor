@@ -35,6 +35,33 @@ mirrored from `software/contracts/src/motor/config_hw.rs`,
 `software/algorithms/src/motor/config_policy.rs` and
 `software/foc-fast-core/src/motor/chain_current.rs`; do not copy from old notes.
 
+## Historical 500 ns operating point
+
+`params/wk4310h.json`, `scripts/`, `models/sim_p0_switch_drive.slx` and both
+`golden/` CSVs encode the **original 500 ns deadtime (2 × 250 ns power-step)**
+switch-level study. The firmware limb now uses
+[`config_hw::PWM_DEADTIME_NS`](../software/contracts/src/motor/config_hw.rs)
+(200 ns per ADR-20); do **not** edit `pwm_deadtime_ns` in the JSON to match it.
+`init_params.m` pins the 250 ns power grid with `deadtime_steps == 2` and
+`pwm_gates_block.m` (hence the compiled `.slx`) hard-codes the two-step turn-on
+delay, so a 200 ns value fails the integer-step assertion and desynchronizes
+the model from its golden traces. Firmware alignment is an in-memory edit, not
+a disk change: see §1.1 of
+[`docs/software-architecture.md`](../docs/software-architecture.md) and
+[`software/sim-replay/tests/tests.rs`](../software/sim-replay/tests/tests.rs)
+(`params_disk_and_profiles`).
+
+## Sampling sign across domains
+
+MATLAB models the low-side shunt with a positive scalar: `sense_block.m` forms
+`SOx = S_k * i_k` and latches `code = adc_mid + y / amps_per_lsb`, while
+`foc_ctrl_block.m` decodes with the same positive slope. Firmware
+[`chain_sense`](../software/foc-fast-core/src/motor/chain_sense.rs) and
+`sim-replay` apply `SOX_CURRENT_SIGN = -1`, i.e. a negative slope: a larger
+code means a more negative phase current. Cross-domain comparisons must flip
+the sign explicitly; never compare raw codes or currents from the two models
+without checking it.
+
 ## Reproduction
 
 Run from the repository root; replace `<MATLAB_BIN>` with the local `matlab`
@@ -137,3 +164,11 @@ relative gains `[0.97200, 1.02665, 1.00145]` against the expected
 - [`golden/trace_switch_nominal.csv`](golden/trace_switch_nominal.csv) and
   [`golden/trace_switch_high_mod.csv`](golden/trace_switch_high_mod.csv):
   12 B-compatible traces for Rust `sim-replay`.
+
+Disk-backed gates:
+
+- [`docs/software-architecture.md`](../docs/software-architecture.md) §1.1:
+  the one-table landing map for new code and the historical-JSON caveat.
+- [`software/sim-replay/tests/tests.rs`](../software/sim-replay/tests/tests.rs):
+  host tests that re-read this directory's JSON and golden CSVs on every run,
+  so parameter or trace drift fails `cargo xtask test`.

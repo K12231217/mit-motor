@@ -515,7 +515,7 @@ impl Ctx {
             handles
                 .into_iter()
                 .filter_map(|handle| match handle.join() {
-                    Ok(Ok((number, r))) if r.success => None,
+                    Ok(Ok((_, r))) if r.success => None,
                     Ok(Ok((number, r))) => Some(format!("explore-{number}: {}", r.log_tail)),
                     Ok(Err(e)) => Some(format!("explorer: {e}")),
                     Err(_) => Some("explorer thread panicked".to_string()),
