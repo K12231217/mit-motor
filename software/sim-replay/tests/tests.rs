@@ -44,13 +44,11 @@ fn params_disk_and_profiles() {
 
 fn packed(frame: &RawTraceFrame) -> [u8; 12] {
     let mut bytes = [0; 12];
-    bytes[..4].copy_from_slice(&frame.tick.to_le_bytes());
-    for (dst, word) in bytes[4..]
-        .chunks_exact_mut(2)
-        .zip(frame.code.into_iter().chain([frame.flags]))
-    {
-        dst.copy_from_slice(&word.to_le_bytes());
-    }
+    bytes[0..4].copy_from_slice(&frame.tick.to_le_bytes());
+    bytes[4..6].copy_from_slice(&frame.code[0].to_le_bytes());
+    bytes[6..8].copy_from_slice(&frame.code[1].to_le_bytes());
+    bytes[8..10].copy_from_slice(&frame.code[2].to_le_bytes());
+    bytes[10..12].copy_from_slice(&frame.flags.to_le_bytes());
     bytes
 }
 
