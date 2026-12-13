@@ -1,0 +1,16 @@
+software/algorithms/src/motor/config_policy.rs
+  h_e11b342b44f5f6 55-57,62,143-171
+software/firmware/src/bin/main.rs
+  h_e11b342b44f5f6 41,929-932,935,937-944,998-1006,1088-1089,1185,1187-1188,1206,1208-1209
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "469e975d1dc803a933988c0ecb477a2cc27aab94",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
