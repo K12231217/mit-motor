@@ -1,0 +1,42 @@
+.scratch/handoff.md
+  h_e11b342b44f5f6 16-17
+docs/INDEX.md
+  h_e11b342b44f5f6 52
+software/algorithms/src/lib.rs
+  h_e11b342b44f5f6 40-41,43
+software/algorithms/src/motor/chain_current.rs
+  h_e11b342b44f5f6 137,152-153,160-161,170-172,174,179,181,190-201
+software/algorithms/src/motor/chain_foc.rs
+  h_e11b342b44f5f6 13,50,58-66,70-75,77-78,85-90,92-93,98-107,110-112
+software/algorithms/src/motor/chain_foc/tests.rs
+  h_e11b342b44f5f6 1-3,98-114
+software/algorithms/src/motor/chain_pid.rs
+  h_e11b342b44f5f6 10-18,52,65-71,76-82,89,102-106
+software/algorithms/src/motor/chain_sense.rs
+  h_e11b342b44f5f6 45
+software/algorithms/src/motor/chain_svpwm.rs
+  h_e11b342b44f5f6 75-77,82,87,92-93,98-99,104-105,111-112,118-119,125-126,149-157,161
+software/algorithms/src/motor/chain_svpwm/tests.rs
+  h_e11b342b44f5f6 3,131-141
+software/algorithms/src/motor/service_encoder/frame.rs
+  h_e11b342b44f5f6 57-78,80-81,107
+software/algorithms/src/motor/service_encoder/tests.rs
+  h_e11b342b44f5f6 329-343
+software/algorithms/src/motor/service_math.rs
+  h_e11b342b44f5f6 18
+software/contracts/src/motor/config_hw.rs
+  h_e11b342b44f5f6 26,43
+software/contracts/src/motor/protocol_types.rs
+  h_e11b342b44f5f6 38,52,103,118,133
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d5660bb9ec53754ca7d47827dd42bdfa60507f89",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
