@@ -2325,7 +2325,7 @@ mod app {
             if now.wrapping_sub(*last_rx_us) > u32::from(CAN_TIMEOUT_MS) * 1_000 {
                 *rx_active = false;
             }
-            if ACTIVE_SESSION.load(Ordering::Acquire) == 0 {
+            if !*rx_active && ACTIVE_SESSION.load(Ordering::Acquire) == 0 {
                 continue;
             }
             let (Some(enc), Some(fast)) = (ENC_SNAPSHOT.read_once(), FAST_SNAPSHOT.read_retry())
