@@ -1,0 +1,18 @@
+software/xtask/src/checks.rs
+  h_e11b342b44f5f6 5,320-325,327-344,348,350,354-656,658-685,688,690-692,825-870,1158-1187,1246-1247,1280-1627
+software/xtask/src/elf_audit.rs
+  h_e11b342b44f5f6 13,24-33,245-251,385-389,511-517,621-625,723-771,1785-1786,1920-1984
+software/xtask/src/hygiene.rs
+  h_e11b342b44f5f6 107,411,456,471-473,476,595-596,605-607,609-625,628,636-638,648-709,1041-1043,1056-1059,1072-1203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4272dc44cf7e8c41de7b781b3451a3bfdf084e83",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
