@@ -1,0 +1,16 @@
+software/xtask/src/elf_audit.rs
+  h_e11b342b44f5f6 13,25-29,759-761,1940,1946,1952-1962,1966-1969,1971-1972,1990,1993,1997-2000,2002-2003
+software/xtask/src/policy.rs
+  h_e11b342b44f5f6 3,226,229,233-271,606-607,637-674
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a7370e4e748e94d8c4a7d22821f7f651d8f0ec0d",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
