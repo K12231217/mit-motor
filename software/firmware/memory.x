@@ -60,13 +60,22 @@ MEMORY
     CCMRAM      : ORIGIN = 0x10000000, LENGTH = 32K
 }
 
+/* BLACKBOX lives in SRAM2 and is never zeroed by the reset handler.
+ *
+ * Anchor is `INSERT BEFORE .uninit`, not `.bss`: cortex-m-rt defines
+ * `__ebss = .` immediately after `.bss`, so inserting after `.bss` makes
+ * `__ebss` span to the SRAM2 end and the Reset loop wipe all 12,320 B.
+ * Before `.uninit` also wins over link.x's `.uninit.*` wildcard; inserting
+ * after `.got` would let that earlier wildcard absorb us back into SRAM1.
+ * `.uninit` (and thus `__sheap`/`_stack_end`) is `> RAM`, so it resumes at
+ * the RAM region cursor instead of this section's SRAM2 end. */
 SECTIONS
 {
     .uninit.blackbox (NOLOAD) : ALIGN(4)
     {
         KEEP(*(.uninit.blackbox .uninit.blackbox.*));
     } > SRAM2
-} INSERT AFTER .bss;
+} INSERT BEFORE .uninit;
 
 /* 20 kHz hot loop in CCM-SRAM (0 wait state, I/D-code bus).
  *

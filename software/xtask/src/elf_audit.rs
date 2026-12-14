@@ -27,6 +27,8 @@ const FLASH_BANK1_START: u64 = 0x0800_0000;
 const FLASH_BANK1_END: u64 = 0x0801_0000;
 const CCMRAM_START: u64 = 0x1000_0000;
 const CCMRAM_END: u64 = 0x1000_8000;
+const SRAM2_START: u64 = 0x2001_4000;
+const SRAM2_END: u64 = 0x2001_8000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FnInfo {
@@ -235,6 +237,13 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
     layout.extend(check_vector_table(
         &vector_table_bytes(&objcopy, &elf)?,
         entry.addr,
+    ));
+    layout.extend(check_blackbox_layout(
+        &capture(
+            &nm,
+            &["-n", "-S", "--defined-only", "--demangle", elf_str(&elf)?],
+        )?,
+        &capture(&objdump, &["-h", elf_str(&elf)?])?,
     ));
 
     if save_baseline {
@@ -1124,6 +1133,117 @@ fn check_memory_placement(
     hits
 }
 
+/// `llvm-objdump -h` row: `Idx Name Size VMA LMA Type`.
+fn parse_section_header(line: &str) -> Option<(&str, u64, u64, u64, &str)> {
+    let mut it = line.split_whitespace();
+    it.next()?;
+    let name = it.next()?;
+    let size = u64::from_str_radix(it.next()?, 16).ok()?;
+    let vma = u64::from_str_radix(it.next()?, 16).ok()?;
+    let lma = u64::from_str_radix(it.next()?, 16).ok()?;
+    let kind = it.next()?;
+    it.next().is_none().then_some((name, size, vma, lma, kind))
+}
+
+/// `llvm-nm -S` row: `addr size kind name`.
+fn parse_nm_sized_line(line: &str) -> Option<(u64, u64, &str, &str)> {
+    let mut it = line.split_whitespace();
+    let addr = u64::from_str_radix(it.next()?, 16).ok()?;
+    let size = u64::from_str_radix(it.next()?, 16).ok()?;
+    let kind = it.next()?;
+    let name = it.next()?;
+    Some((addr, size, kind, name))
+}
+
+fn is_blackbox_symbol(name: &str) -> bool {
+    let mut segments = name.split("::");
+    while let Some(segment) = segments.next() {
+        if segment != "BLACKBOX" {
+            continue;
+        }
+        return segments.next().is_none_or(|hash| {
+            hash.len() > 1
+                && hash.starts_with('h')
+                && hash[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    }
+    false
+}
+
+/// BLACKBOX (`.uninit.blackbox`) must sit in SRAM2, be NOLOAD, and stay outside
+/// both reset-clear intervals; a `memory.x` insertion point that advances `__ebss`
+/// silently wipes the black box on every boot.
+fn check_blackbox_layout(nm_defined: &str, objdump_headers: &str) -> Vec<String> {
+    let symbol = |needle: &str| -> Option<(u64, u64)> {
+        nm_defined.lines().find_map(|line| {
+            let (addr, size, _, name) = parse_nm_sized_line(line)?;
+            (name == needle).then_some((addr, size))
+        })
+    };
+    let blackbox = nm_defined.lines().find_map(|line| {
+        let (addr, size, _, name) = parse_nm_sized_line(line)?;
+        is_blackbox_symbol(name).then_some((addr, size))
+    });
+    let section = objdump_headers.lines().find_map(|line| {
+        let (name, size, vma, lma, kind) = parse_section_header(line)?;
+        (name == ".uninit.blackbox").then_some((size, vma, lma, kind))
+    });
+    let mut hits = Vec::new();
+    let Some((size, vma, lma, kind)) = section else {
+        hits.push("ELF 缺少 `.uninit.blackbox` 段".to_string());
+        return hits;
+    };
+    let end = vma.saturating_add(size);
+    if size == 0 || vma < SRAM2_START || end > SRAM2_END {
+        hits.push(format!(
+            "`.uninit.blackbox` 0x{vma:08x}..0x{end:08x}（{size} B）不在 SRAM2 0x{SRAM2_START:08x}..0x{SRAM2_END:08x}"
+        ));
+    }
+    if kind != "BSS" || lma != vma {
+        hits.push(format!(
+            "`.uninit.blackbox` 必须 NOLOAD（当前 type={kind} LMA=0x{lma:08x} VMA=0x{vma:08x}），否则占用 Flash"
+        ));
+    }
+    match blackbox {
+        None => hits.push("ELF 缺少 `trace::BLACKBOX` 符号".to_string()),
+        Some((addr, symbol_size)) => {
+            if symbol_size != size {
+                hits.push(format!(
+                    "`trace::BLACKBOX` 符号大小 {symbol_size} B 与 `.uninit.blackbox` 段大小 {size} B 不一致"
+                ));
+            }
+            if addr != vma {
+                hits.push(format!(
+                    "`trace::BLACKBOX` @ 0x{addr:08x} 与 `.uninit.blackbox` VMA 0x{vma:08x} 不一致（必须同址）"
+                ));
+            }
+        }
+    }
+    for (start_sym, end_sym) in [("__sbss", "__ebss"), ("__sdata", "__edata")] {
+        match (symbol(start_sym), symbol(end_sym)) {
+            (Some((start, _)), Some((clear_end, _))) if start <= clear_end => {
+                if start < clear_end && start < end && vma < clear_end {
+                    hits.push(format!(
+                        "[{start_sym}, {end_sym}) = 0x{start:08x}..0x{clear_end:08x} 与 BLACKBOX 0x{vma:08x}..0x{end:08x} 重叠"
+                    ));
+                }
+            }
+            (Some(_), Some(_)) => {
+                hits.push(format!("`{start_sym}` 地址大于 `{end_sym}`，清零区间反向"))
+            }
+            _ => hits.push(format!("ELF 缺少有效的 `{start_sym}`/`{end_sym}` 区间符号")),
+        }
+    }
+    if let Some((clear_end, _)) = symbol("__ebss") {
+        if clear_end > SRAM2_START {
+            hits.push(format!(
+                "__ebss = 0x{clear_end:08x} 越过 SRAM2 起点 0x{SRAM2_START:08x}：Reset 清零循环会擦掉 BLACKBOX"
+            ));
+        }
+    }
+    hits
+}
+
 fn check_vector_table(vec_bytes: &[u8], expected_isr_addr: u64) -> Vec<String> {
     const SYSTEM_SLOTS: [(usize, &str); 9] = [
         (1, "Reset"),
@@ -1579,12 +1699,82 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        banned_symbol_reason, check_memory_placement, check_sincos_before_adc,
-        check_symbol_audit_quota, check_symbol_stack_quota, check_vector_table,
-        parse_objdump_functions, parse_objdump_object, parse_stack_sizes, reachable_paths,
-        sha256_hex, unresolved_veneers, worst_case_stack,
+        banned_symbol_reason, check_blackbox_layout, check_memory_placement,
+        check_sincos_before_adc, check_symbol_audit_quota, check_symbol_stack_quota,
+        check_vector_table, parse_objdump_functions, parse_objdump_object, parse_stack_sizes,
+        reachable_paths, sha256_hex, unresolved_veneers, worst_case_stack,
     };
     use crate::policy::Quotas;
+
+    const BLACKBOX_NM: &str = "\
+20000000 00000000 D __sdata
+20000040 00000000 D __edata
+20000040 00000000 B __sbss
+200007b0 00000000 B __ebss
+20014000 00003020 b main::trace::BLACKBOX::h553df1df3e4fd382
+";
+    const BLACKBOX_HEADERS: &str = "\
+Sections:
+Idx Name             Size     VMA      LMA      Type
+  6 .bss             00000738 20000078 20000078 BSS
+  7 .uninit.blackbox 00003020 20014000 20014000 BSS
+  8 .uninit          00000758 200007b0 200007b0 BSS
+";
+
+    #[test]
+    fn blackbox_layout_rejects_reset_clear_overlap_and_non_noload() {
+        assert!(check_blackbox_layout(BLACKBOX_NM, BLACKBOX_HEADERS).is_empty());
+
+        let wiped = BLACKBOX_NM.replace("200007b0 00000000 B __ebss", "20017020 00000000 B __ebss");
+        assert!(!check_blackbox_layout(&wiped, BLACKBOX_HEADERS).is_empty());
+
+        let data_overlap =
+            BLACKBOX_NM.replace("20000040 00000000 D __edata", "20015000 00000000 D __edata");
+        assert!(!check_blackbox_layout(&data_overlap, BLACKBOX_HEADERS).is_empty());
+
+        let loaded = BLACKBOX_HEADERS.replace("20014000 20014000 BSS", "20014000 0800cfa0 DATA");
+        assert!(!check_blackbox_layout(BLACKBOX_NM, &loaded).is_empty());
+
+        let outside = BLACKBOX_HEADERS.replace("20014000 20014000", "2001f000 2001f000");
+        assert!(!check_blackbox_layout(BLACKBOX_NM, &outside).is_empty());
+
+        assert!(
+            !check_blackbox_layout("20000040 00000000 B __sbss\n", BLACKBOX_HEADERS).is_empty()
+        );
+    }
+
+    #[test]
+    fn blackbox_layout_requires_exact_symbol_and_matching_size() {
+        let backup =
+            BLACKBOX_NM.replace("main::trace::BLACKBOX::", "main::trace::BLACKBOX_BACKUP::");
+        assert!(check_blackbox_layout(&backup, BLACKBOX_HEADERS)
+            .iter()
+            .any(|h| h.contains("缺少 `trace::BLACKBOX`")));
+
+        let sized = BLACKBOX_NM.replace(
+            "00003020 b main::trace::BLACKBOX",
+            "00003000 b main::trace::BLACKBOX",
+        );
+        assert!(check_blackbox_layout(&sized, BLACKBOX_HEADERS)
+            .iter()
+            .any(|h| h.contains("大小")));
+
+        let shifted = BLACKBOX_NM.replace(
+            "20014000 00003020 b main::trace::BLACKBOX",
+            "20014004 00003020 b main::trace::BLACKBOX",
+        );
+        assert!(check_blackbox_layout(&shifted, BLACKBOX_HEADERS)
+            .iter()
+            .any(|h| h.contains("必须同址")));
+    }
+
+    #[test]
+    fn blackbox_layout_allows_empty_data_and_bss() {
+        let empty = BLACKBOX_NM
+            .replace("20000040 00000000 D __edata", "20000000 00000000 D __edata")
+            .replace("20000040 00000000 B __sbss", "200007b0 00000000 B __sbss");
+        assert!(check_blackbox_layout(&empty, BLACKBOX_HEADERS).is_empty());
+    }
 
     #[test]
     fn sha256_matches_nist_abc_vector() {

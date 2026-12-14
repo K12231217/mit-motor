@@ -16,4 +16,4 @@ path = "src/lib.rs"
 [dependencies]
 contracts = { path = "../contracts" }
 cortex-m = "0.7.6"
-embassy-stm32 = { version = "0.1.0", features = ["stm32g474rb", "unstable-pac", "exti"] }
+embassy-stm32 = { version = "0.1.0", features = ["stm32g474rb", "unstable-pac"] }
