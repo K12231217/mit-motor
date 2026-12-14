@@ -1,5 +1,6 @@
 //! Governance manifests and the zero-dependency JSON parser.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -222,11 +223,50 @@ impl Quotas {
 
     /// Match a demangled symbol against configured prefix quotas.
     pub fn find_symbol(&self, demangled: &str) -> Option<&SymbolQuota> {
-        let normalized = strip_rust_hash(demangled);
+        let normalized = normalize_demangled_symbol(demangled);
         self.symbols
             .iter()
-            .find(|q| normalized == q.prefix || demangled == q.prefix)
+            .find(|q| normalized.as_ref() == q.prefix.as_str())
     }
+}
+
+/// Canonical quota name for both legacy and Rust v0 demangler output. Strips the legacy
+/// `::h<16 hex>` hash, then rewrites v0 inherent methods `<path::Type>::method` to
+/// `path::Type::method`. Trait impls `<T as Trait>::method` stay as-is because their ` as ` marker
+/// means the prefix is not an inherent type path.
+pub fn normalize_demangled_symbol(sym: &str) -> Cow<'_, str> {
+    let sym = strip_rust_hash(sym);
+    if !sym.starts_with('<') {
+        return Cow::Borrowed(sym);
+    }
+    let mut depth = 0usize;
+    let mut close = None;
+    let mut prev = '\0';
+    for (idx, ch) in sym.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' if prev != '-' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    let Some(close) = close else {
+        return Cow::Borrowed(sym);
+    };
+    let Some(method) = sym[close + 1..].strip_prefix("::") else {
+        return Cow::Borrowed(sym);
+    };
+    let self_type = &sym[1..close];
+    if self_type.contains(" as ") {
+        return Cow::Borrowed(sym);
+    }
+    Cow::Owned(format!("{self_type}::{method}"))
 }
 
 /// Strip the trailing Rust disambiguator (`::h<16 hex>`).
@@ -563,8 +603,8 @@ pub(crate) fn load_repo_quotas() -> Quotas {
 #[cfg(test)]
 mod tests {
     use super::{
-        load_repo_policy, load_repo_quotas, parse_json, parse_path_list, resolve_allow_paths,
-        resolve_role, strip_rust_hash, SandboxRole,
+        load_repo_policy, load_repo_quotas, normalize_demangled_symbol, parse_json,
+        parse_path_list, resolve_allow_paths, resolve_role, strip_rust_hash, SandboxRole,
     };
 
     #[test]
@@ -592,6 +632,44 @@ mod tests {
             strip_rust_hash("foc_fast_core::motor::chain_pid::Pi::update::h7e06a17950c5903a"),
             "foc_fast_core::motor::chain_pid::Pi::update"
         );
+    }
+
+    #[test]
+    fn normalize_handles_v0_and_legacy_inherent_methods() {
+        assert_eq!(
+            normalize_demangled_symbol("<bsp::motor::bus_adc::Adc>::take_sample").as_ref(),
+            "bsp::motor::bus_adc::Adc::take_sample"
+        );
+        assert_eq!(
+            normalize_demangled_symbol(
+                "<algorithms::motor::service_gate::GainGate>::step::h0123456789abcdef"
+            )
+            .as_ref(),
+            "algorithms::motor::service_gate::GainGate::step"
+        );
+        assert_eq!(
+            normalize_demangled_symbol("<T as Trait>::method").as_ref(),
+            "<T as Trait>::method",
+            "trait impl paths must not be flattened into an inherent type path"
+        );
+        assert_eq!(
+            normalize_demangled_symbol(
+                "foc_fast_core::motor::chain_pid::Pi::update::h7e06a17950c5903a"
+            )
+            .as_ref(),
+            "foc_fast_core::motor::chain_pid::Pi::update"
+        );
+
+        let quotas = load_repo_quotas();
+        assert!(quotas
+            .find_symbol("<bsp::motor::bus_adc::Adc>::take_sample")
+            .is_some());
+        assert!(quotas
+            .find_symbol("<algorithms::motor::service_gate::GainGate>::step")
+            .is_some());
+        assert!(quotas
+            .find_symbol("<algorithms::motor::service_gate::gain::GainGate>::step")
+            .is_none());
     }
 
     #[test]

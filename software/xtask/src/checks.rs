@@ -2,6 +2,7 @@
 //!
 //! Any inability to execute a check (missing artifact, failed command) is FAIL, never N/A.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::SystemTime;
@@ -316,55 +317,379 @@ fn newer_files(elf_mtime: SystemTime, inputs: &[PathBuf]) -> Option<(String, Sys
         .max_by_key(|(_, t)| *t)
 }
 
-/// I4: the 20 kHz TIM1 ISR body has no defmt/await/lock/unwrap/expect.
+const ISR_SOURCE: &str = "software/firmware/src/bin/main.rs";
+const ISR_NEEDLES: [&str; 5] = ["defmt", ".await", ".lock(", "unwrap(", "expect("];
+
+/// I4: the 20 kHz TIM1 ISR and every `.ccmram.text` hot helper have no
+/// defmt/await/lock/unwrap/expect. The ISR anchor stays mandatory; the hot-helper sweep stops a
+/// helper moved out of `fn current` from silently escaping the five forbidden constructs.
 fn check_isr_purity() -> CheckResult {
-    const SOURCE: &str = "software/firmware/src/bin/main.rs";
-    const NEEDLES: [&str; 5] = ["defmt", ".await", ".lock(", "unwrap(", "expect("];
-    let text = std::fs::read_to_string(SOURCE)
-        .map_err(|e| fail(format!("无法读取 {SOURCE}"), vec![e.to_string()]))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let Some((start, end)) = isr_body(&lines) else {
-        let anchored = lines
-            .iter()
-            .any(|line| line.contains("#[task(binds = TIM1_UP"));
-        return Err(fail(
-            if anchored {
-                format!("{SOURCE}：TIM1 ISR 的花括号不配对，无法确定扫描区间")
-            } else {
-                format!("{SOURCE} 里找不到 `#[task(binds = TIM1_UP…)] fn current`")
-            },
-            vec!["锚点改名或函数体失衡时，本检查必须 FAIL，不能降级成 N/A".to_string()],
-        ));
-    };
-    let hits = lines[start..=end]
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| NEEDLES.iter().any(|needle| line.contains(needle)))
-        .map(|(offset, line)| format!("{SOURCE}:{}:{}", start + offset + 1, line.trim_end()))
-        .collect();
+    let main_src = std::fs::read_to_string(ISR_SOURCE)
+        .map_err(|e| fail(format!("无法读取 {ISR_SOURCE}"), vec![e.to_string()]))?;
+    let mut paths = Vec::new();
+    collect_rs(Path::new("software/firmware/src"), &mut paths)
+        .map_err(|e| fail("无法枚举 software/firmware/src", vec![e.to_string()]))?;
+    paths.sort();
+    let mut sources = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| fail(format!("无法读取 {}", rel(path)), vec![e.to_string()]))?;
+        sources.push((rel(path), text));
+    }
+    let (hits, hot_fns) = isr_purity_hits(ISR_SOURCE, &main_src, &sources).map_err(|reason| {
+        fail(
+            reason,
+            vec!["锚点改名、重复入口或热函数缺标注时必须 FAIL，不能降级成 N/A".to_string()],
+        )
+    })?;
     done(
         hits,
         format!(
-            "{SOURCE}:{}–{} 的 TIM1 更新 ISR 无 defmt/await/锁/解包",
-            start + 1,
-            end + 1
+            "{ISR_SOURCE} 的 TIM1 ISR 与 {hot_fns} 个 `.ccmram.text` 热函数无 defmt/await/锁/解包"
         ),
-        "20 kHz ISR 体内出现禁用构造：",
+        "20 kHz 热路径体内出现禁用构造：",
     )
 }
 
-fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
-    let anchor = lines
+fn isr_purity_hits(
+    main_path: &str,
+    main_src: &str,
+    sources: &[(String, String)],
+) -> Result<(Vec<String>, usize), String> {
+    let main_lines: Vec<&str> = main_src.lines().collect();
+    let (isr_start, isr_end) = isr_entry(&main_lines).map_err(|e| format!("{main_path}：{e}"))?;
+    let mut hits = BTreeSet::new();
+    scan_needles(main_path, &main_lines, isr_start, isr_end, &mut hits);
+
+    let mut hot_fns = 0usize;
+    for (path, src) in sources {
+        let lines: Vec<&str> = src.lines().collect();
+        for (start, end) in ccmram_function_bodies(path, &lines)? {
+            hot_fns += 1;
+            scan_needles(path, &lines, start, end, &mut hits);
+        }
+    }
+    if hot_fns == 0 {
+        return Err(
+            "software/firmware/src/**/*.rs 中没有任何 `link_section = \".ccmram.text\"` 函数（热路径会静默失守）".to_string(),
+        );
+    }
+    Ok((hits.into_iter().collect(), hot_fns))
+}
+
+fn scan_needles(path: &str, lines: &[&str], start: usize, end: usize, hits: &mut BTreeSet<String>) {
+    for (offset, line) in lines[start..=end].iter().enumerate() {
+        if ISR_NEEDLES.iter().any(|needle| line.contains(needle)) {
+            hits.insert(format!("{path}:{}:{}", start + offset + 1, line.trim_end()));
+        }
+    }
+}
+
+/// Every function carrying a `.ccmram.text` link-section attribute, as balanced body ranges.
+/// Attributes are matched across lines by bracket depth, so a multi-line `#[cfg_attr(...)]` is not
+/// missed.
+fn ccmram_function_bodies(path: &str, lines: &[&str]) -> Result<Vec<(usize, usize)>, String> {
+    let mut ranges = Vec::new();
+    for close in ccmram_attribute_closes(lines) {
+        let Some(fn_idx) = next_function_line(lines, close) else {
+            return Err(format!(
+                "{path}:{}：`.ccmram.text` 标注之后找不到函数定义",
+                close + 1
+            ));
+        };
+        let Some(range) = balanced_body(lines, fn_idx) else {
+            return Err(format!(
+                "{path}:{}：`.ccmram.text` 函数体花括号不配对",
+                fn_idx + 1
+            ));
+        };
+        ranges.push(range);
+    }
+    Ok(ranges)
+}
+
+/// Closing line index of every outer attribute whose text (comments excluded, literals included)
+/// carries a `.ccmram.text` link section.
+fn ccmram_attribute_closes(lines: &[&str]) -> Vec<usize> {
+    let mut closes = Vec::new();
+    let mut lex = LexState::default();
+    let (mut active, mut depth) = (false, 0i32);
+    let mut text = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if !active
+            && (lex.block_depth > 0 || lex.in_literal() || !line.trim_start().starts_with("#["))
+        {
+            scan_rust_line(line, &mut lex, &mut String::new(), &mut String::new());
+            continue;
+        }
+        if !active {
+            active = true;
+            depth = 0;
+            text.clear();
+        }
+        let (mut code, mut line_text) = (String::new(), String::new());
+        scan_rust_line(line, &mut lex, &mut code, &mut line_text);
+        text.push_str(&line_text);
+        for ch in code.chars() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth <= 0 {
+            active = false;
+            if text.contains("link_section") && text.contains(".ccmram.text") {
+                closes.push(idx);
+            }
+        }
+    }
+    closes
+}
+
+/// The first item line after an attribute must be a function; skipping to a later `fn` would
+/// attribute an unrelated cold body to `.ccmram.text`.
+fn next_function_line(lines: &[&str], attribute: usize) -> Option<usize> {
+    let mut idx = attribute + 1;
+    let mut lex = LexState::default();
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with("///")
+            || trimmed.starts_with("//!")
+            || trimmed.starts_with("//")
+        {
+            let (mut code, mut text) = (String::new(), String::new());
+            scan_rust_line(lines[idx], &mut lex, &mut code, &mut text);
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with("#[") {
+            let (mut depth, mut opened) = (0i32, false);
+            while idx < lines.len() {
+                let (mut code, mut text) = (String::new(), String::new());
+                scan_rust_line(lines[idx], &mut lex, &mut code, &mut text);
+                for ch in code.chars() {
+                    match ch {
+                        '[' => {
+                            depth += 1;
+                            opened = true;
+                        }
+                        ']' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                idx += 1;
+                if opened && depth <= 0 {
+                    break;
+                }
+            }
+            continue;
+        }
+        let (mut code, mut text) = (String::new(), String::new());
+        scan_rust_line(lines[idx], &mut lex, &mut code, &mut text);
+        return code.contains("fn ").then_some(idx);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexString {
+    Normal,
+    Raw(usize),
+}
+
+/// Cross-line lexer state. Nested block comments are legal Rust, and both ordinary strings and raw
+/// strings may span lines, so every scanner must carry this between lines.
+struct LexState {
+    block_depth: usize,
+    string: LexString,
+    in_string: bool,
+}
+
+impl Default for LexState {
+    fn default() -> Self {
+        Self {
+            block_depth: 0,
+            string: LexString::Normal,
+            in_string: false,
+        }
+    }
+}
+
+impl LexState {
+    fn in_literal(&self) -> bool {
+        self.in_string || matches!(self.string, LexString::Raw(_))
+    }
+}
+
+/// Split one line into code (comments and literals removed) and text (comments removed, literals
+/// kept). Char literals are parsed so `'{'`/`'}'` never move brace depth; lifetimes stay code.
+/// Raw strings end only at `"` followed by the same number of `#`. Escape state is line-local:
+/// `.lines()` already removed the newline, so a trailing `\` escapes that continuation newline, not
+/// the next line's first character.
+fn scan_rust_line(line: &str, state: &mut LexState, code: &mut String, text: &mut String) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match state.string {
+            LexString::Raw(hashes) => {
+                if chars[i] == '"' && count_hashes(&chars, i + 1) >= hashes {
+                    text.push('"');
+                    for _ in 0..hashes {
+                        text.push('#');
+                    }
+                    i += 1 + hashes;
+                    state.string = LexString::Normal;
+                } else {
+                    text.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            LexString::Normal => {}
+        }
+        if state.in_string {
+            let ch = chars[i];
+            text.push(ch);
+            i += 1;
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                state.in_string = false;
+            }
+            continue;
+        }
+        if state.block_depth > 0 {
+            if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                state.block_depth += 1;
+                i += 2;
+            } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                state.block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = chars[i];
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            break;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            state.block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if let Some((prefix, hashes)) = raw_string_open(&chars, i) {
+            for ch in &chars[i..i + prefix + hashes + 1] {
+                text.push(*ch);
+            }
+            i += prefix + hashes + 1;
+            state.string = LexString::Raw(hashes);
+            continue;
+        }
+        if ch == '"' {
+            state.in_string = true;
+            escaped = false;
+            text.push('"');
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && (chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\'')) {
+            text.push('\'');
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                text.push(c);
+                i += 1;
+                if c == '\\' {
+                    if let Some(&escaped) = chars.get(i) {
+                        text.push(escaped);
+                        i += 1;
+                    }
+                } else if c == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        code.push(ch);
+        text.push(ch);
+        i += 1;
+    }
+}
+
+fn count_hashes(chars: &[char], from: usize) -> usize {
+    chars[from..].iter().take_while(|&&ch| ch == '#').count()
+}
+
+/// `r"…"`, `r#"…"#`, `br##"…"##`, `cr"…"`: returns (prefix chars, hash count).
+fn raw_string_open(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    let prefix = match chars.get(i) {
+        Some('r') => 1,
+        Some('b' | 'c') if chars.get(i + 1) == Some(&'r') => 2,
+        _ => return None,
+    };
+    let hashes = count_hashes(chars, i + prefix);
+    let quote = i + prefix + hashes;
+    (chars.get(quote) == Some(&'"')).then_some((prefix, hashes))
+}
+
+/// Comments and literals removed, newlines preserved: safe for brace/anchor scanning.
+fn code_skeleton(src: &str) -> String {
+    let mut lex = LexState::default();
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let (mut code, mut text) = (String::new(), String::new());
+        scan_rust_line(line, &mut lex, &mut code, &mut text);
+        out.push_str(&code);
+        out.push('\n');
+    }
+    out
+}
+
+fn isr_entry(lines: &[&str]) -> Result<(usize, usize), String> {
+    let anchors: Vec<usize> = lines
         .iter()
-        .position(|line| line.contains("#[task(binds = TIM1_UP"))?;
-    let start = anchor
-        + lines[anchor..]
-            .iter()
-            .position(|l| l.contains("fn current("))?;
+        .enumerate()
+        .filter(|(_, line)| line.contains("#[task(binds = TIM1_UP"))
+        .map(|(idx, _)| idx)
+        .collect();
+    match anchors.as_slice() {
+        [] => Err("找不到 `#[task(binds = TIM1_UP…)] fn current`".to_string()),
+        [anchor] => {
+            let start = anchor
+                + lines[*anchor..]
+                    .iter()
+                    .position(|l| l.contains("fn current("))
+                    .ok_or_else(|| "TIM1 入口后找不到 `fn current(`".to_string())?;
+            balanced_body(lines, start)
+                .ok_or_else(|| "TIM1 ISR 的花括号不配对，无法确定扫描区间".to_string())
+        }
+        _ => Err(format!(
+            "找到 {} 个 `#[task(binds = TIM1_UP` 入口（20 kHz ISR 必须唯一）",
+            anchors.len()
+        )),
+    }
+}
+
+#[cfg(test)]
+fn isr_body(lines: &[&str]) -> Option<(usize, usize)> {
+    isr_entry(lines).ok()
+}
+
+fn balanced_body(lines: &[&str], start: usize) -> Option<(usize, usize)> {
     let mut depth = 0i32;
     let mut opened = false;
+    let mut lex = LexState::default();
     for (offset, line) in lines[start..].iter().enumerate() {
-        for ch in code_only(line).chars() {
+        let (mut code, mut text) = (String::new(), String::new());
+        scan_rust_line(line, &mut lex, &mut code, &mut text);
+        for ch in code.chars() {
             match ch {
                 '{' => {
                     depth += 1;
@@ -495,6 +820,52 @@ fn check_rt_silicon_guards() -> CheckResult {
 
 fn strip_comments_source(src: &str) -> String {
     src.lines().map(code_only).collect::<Vec<_>>().join("\n")
+}
+
+/// Balanced-brace body of the first function whose signature contains `signature`.
+fn extract_fn_body(source: &str, signature: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| code_only(line).contains(signature))?;
+    let (start, end) = balanced_body(&lines, start)?;
+    Some(lines[start..=end].join("\n"))
+}
+
+/// Every needle must exist inside the extracted body, and their first occurrences must be strictly
+/// increasing. A missing call can never be satisfied by a same-named call outside the body. Anchors
+/// need an identifier boundary so `other_init_ccmram()` cannot stand in for `init_ccmram()`.
+fn init_order_hits(body: &str, needles: &[&str], rule: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut positions = Vec::with_capacity(needles.len());
+    for needle in needles {
+        match find_anchor(body, needle) {
+            Some(pos) => positions.push(pos),
+            None => hits.push(format!(
+                "software/firmware/src/bin/main.rs: `init()` 体内缺少必需调用 `{needle}`"
+            )),
+        }
+    }
+    if hits.is_empty() && positions.windows(2).any(|window| window[0] >= window[1]) {
+        hits.push(format!("software/firmware/src/bin/main.rs: {rule}"));
+    }
+    hits
+}
+
+fn find_anchor(body: &str, needle: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(relative) = body[from..].find(needle) {
+        let pos = from + relative;
+        let bounded = body[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !(prev.is_alphanumeric() || prev == '_'));
+        if bounded {
+            return Some(pos);
+        }
+        from = pos + needle.len();
+    }
+    None
 }
 
 /// Extract pure integer cycle literals from `cortex_m::asm::delay(<expr>)`.
@@ -784,25 +1155,36 @@ fn evaluate_rt_silicon_guards(
         hits.push("software/bsp/src/motor/service_clock.rs: 必须设置 `set_prften(true)` + `dsb`/`isb` 并在 `verify()` 回读 `.prften()`".to_string());
     }
 
-    let main_code = strip_comments_source(main_rs);
-    let init_slice = main_code.split("fn init(").nth(1).unwrap_or("");
-    let pos = |needle: &str| init_slice.find(needle);
-    let ordered = |seq: &[Option<usize>]| seq.windows(2).all(|w| w[0] < w[1]);
-    if !ordered(&[
-        pos("emergency_moe_off()"),
-        pos("init_ccmram()"),
-        pos("take_sample_init()").or(pos("FastLoop::new(")),
-        pos("FastLoop::new("),
-        pos("enable_update_irq()"),
-    ]) {
-        hits.push("software/firmware/src/bin/main.rs: `init()` 必须保证 `emergency_moe_off() < init_ccmram() < {take_sample_init, FastLoop::new, enable_update_irq}`".to_string());
-    }
-    if !ordered(&[
-        pos("embassy_stm32::init("),
-        pos("enable_flash_prefetch()"),
-        pos("service_clock::verify()"),
-    ]) {
-        hits.push("software/firmware/src/bin/main.rs: `init()` 必须保证 `embassy_stm32::init < enable_flash_prefetch < service_clock::verify`".to_string());
+    let main_code = code_skeleton(main_rs);
+    match extract_fn_body(&main_code, "fn init(") {
+        None => hits.push(
+            "software/firmware/src/bin/main.rs: 无法提取 `fn init(` 的平衡函数体（函数缺失或花括号不配对）"
+                .to_string(),
+        ),
+        Some(init_body) => {
+            for (needles, rule) in [
+                (
+                    &[
+                        "emergency_moe_off()",
+                        "init_ccmram()",
+                        "take_sample_init()",
+                        "FastLoop::new(",
+                        "enable_update_irq()",
+                    ][..],
+                    "`init()` 必须保证 `emergency_moe_off() < init_ccmram() < take_sample_init() < FastLoop::new() < enable_update_irq()`",
+                ),
+                (
+                    &[
+                        "embassy_stm32::init(",
+                        "enable_flash_prefetch()",
+                        "service_clock::verify()",
+                    ][..],
+                    "`init()` 必须保证 `embassy_stm32::init < enable_flash_prefetch < service_clock::verify`",
+                ),
+            ] {
+                hits.extend(init_order_hits(&init_body, needles, rule));
+            }
+        }
     }
 
     let comp_code = strip_comments_source(bus_comp);
@@ -861,7 +1243,8 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{
-        evaluate_dep_rule, evaluate_rt_silicon_guards, isr_body, line_has_allow_attr,
+        ccmram_function_bodies, evaluate_dep_rule, evaluate_rt_silicon_guards, extract_fn_body,
+        init_order_hits, isr_body, isr_purity_hits, line_has_allow_attr,
         line_has_static_mut_or_dyn, newer_files, release_profile_value, DEP_RULES,
     };
 
@@ -894,6 +1277,354 @@ mod tests {
             "    fn current(cx: current::Context) {"
         ])
         .is_none());
+        assert!(isr_body(&[
+            "    #[task(binds = TIM1_UP_TIM16)]",
+            "    fn current(cx: current::Context) {}",
+            "    #[task(binds = TIM1_UP_TIM16)]",
+            "    fn current(cx: current::Context) {}",
+        ])
+        .is_none());
+    }
+
+    const ISR_HEAD: &str = "\
+    #[cfg_attr(target_arch = \"arm\", link_section = \".ccmram.text\")]
+    #[task(binds = TIM1_UP_TIM16, priority = 8, local = [current])]
+    fn current(cx: current::Context) {
+";
+    const ISR_TAIL: &str = "\
+    }
+
+    #[task(priority = 1)]
+    async fn monitor(_cx: monitor::Context) {
+        defmt::info!(\"cold\");
+        let _ = rx.await;
+    }
+";
+
+    fn isr_source(body: &str) -> String {
+        format!("{ISR_HEAD}{body}{ISR_TAIL}")
+    }
+
+    fn main_sources(src: &str) -> Vec<(String, String)> {
+        vec![(
+            "software/firmware/src/bin/main.rs".to_string(),
+            src.to_string(),
+        )]
+    }
+
+    #[test]
+    fn isr_purity_scans_isr_body_and_cold_tasks_stay_allowed() {
+        let clean = isr_source("        let _ = cx.local.current.samples;\n");
+        let (hits, hot_fns) = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &clean,
+            &main_sources(&clean),
+        )
+        .expect("clean hot path");
+        assert!(hits.is_empty(), "cold defmt/await must not hit: {hits:?}");
+        assert_eq!(hot_fns, 1);
+
+        let dirty = isr_source("        let v = cx.local.current.sample.unwrap();\n");
+        let (hits, _) = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &dirty,
+            &main_sources(&dirty),
+        )
+        .expect("dirty ISR");
+        assert!(hits.iter().any(|h| h.contains("unwrap(")), "{hits:?}");
+    }
+
+    #[test]
+    fn isr_purity_scans_ccmram_helpers_in_same_file_and_submodules() {
+        let helper = isr_source(
+            "        let _ = cx.local.current.samples;\n    }\n\
+    #[cfg_attr(target_arch = \"arm\", link_section = \".ccmram.text\")]\n\
+    #[inline(never)]\n\
+    fn hot_helper(x: Option<u32>) -> u32 {\n\
+        x.expect(\"hot\")\n",
+        );
+        let (hits, hot_fns) = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &helper,
+            &main_sources(&helper),
+        )
+        .expect("same-file hot helper");
+        assert_eq!(hot_fns, 2);
+        assert!(hits.iter().any(|h| h.contains("expect(")), "{hits:?}");
+
+        let main = isr_source("        let _ = cx.local.current.samples;\n");
+        let sub = "\
+    #[cfg_attr(target_arch = \"arm\", link_section = \".ccmram.text\")]\n\
+    #[inline(never)]\n\
+    fn hot_sub() {\n\
+        let _ = SHARED.lock();\n\
+    }\n";
+        let sources = vec![
+            (
+                "software/firmware/src/bin/main.rs".to_string(),
+                main.clone(),
+            ),
+            (
+                "software/firmware/src/bin/hot/mod.rs".to_string(),
+                sub.to_string(),
+            ),
+        ];
+        let (hits, hot_fns) = isr_purity_hits("software/firmware/src/bin/main.rs", &main, &sources)
+            .expect("submodule hot helper");
+        assert_eq!(hot_fns, 2);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("bin/hot/mod.rs") && h.contains(".lock(")),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn isr_purity_scans_multiline_ccmram_attribute() {
+        let multiline = "\
+    #[cfg_attr(\n\
+        target_arch = \"arm\",\n\
+        link_section = \".ccmram.text\",\n\
+    )]\n\
+    #[inline(never)]\n\
+    fn hot_multiline(x: Option<u32>) -> u32 {\n\
+        x.expect(\"multiline\")\n\
+    }\n";
+        let main = isr_source("        let _ = cx.local.current.samples;\n");
+        let sources = vec![
+            (
+                "software/firmware/src/bin/main.rs".to_string(),
+                main.clone(),
+            ),
+            (
+                "software/firmware/src/bin/hot/mod.rs".to_string(),
+                multiline.to_string(),
+            ),
+        ];
+        let (hits, hot_fns) = isr_purity_hits("software/firmware/src/bin/main.rs", &main, &sources)
+            .expect("multi-line cfg_attr hot helper");
+        assert_eq!(hot_fns, 2);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("bin/hot/mod.rs") && h.contains("expect(")),
+            "a multi-line #[cfg_attr(... link_section = \".ccmram.text\")] must be scanned: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn isr_purity_char_brace_keeps_isr_body_open() {
+        let char_brace =
+            isr_source("        let _close = '}';\n        defmt::info!(\"after char\");\n");
+        let (hits, _) = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &char_brace,
+            &main_sources(&char_brace),
+        )
+        .expect("char literal must not close the ISR body");
+        assert!(
+            hits.iter().any(|h| h.contains("defmt")),
+            "the defmt line after a char '}}' must still be scanned: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn isr_purity_raw_string_keeps_isr_body_open() {
+        let raw = isr_source(
+            "        let _raw = r#\"a\" } b\\\"#;\n        defmt::info!(\"after raw\");\n",
+        );
+        let (hits, _) = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &raw,
+            &main_sources(&raw),
+        )
+        .expect("raw string must not close the ISR body");
+        assert!(
+            hits.iter().any(|h| h.contains("defmt")),
+            "the defmt line after a raw string with quotes and '}}' must be scanned: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn isr_purity_multiline_string_keeps_isr_body_open() {
+        let multiline = isr_source(
+            "        let _s = b\"start\n}\nend\";\n        defmt::info!(\"after multi\");\n",
+        );
+        let (hits, _) = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &multiline,
+            &main_sources(&multiline),
+        )
+        .expect("multi-line string must not close the ISR body");
+        assert!(
+            hits.iter().any(|h| h.contains("defmt")),
+            "the defmt line after a string with an isolated '}}' line must be scanned: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn isr_purity_line_continuation_escape_stays_line_local() {
+        let continuation = isr_source(
+            "        let _s = \"text\\\n\\\" } still\";\n        defmt::info!(\"after continuation\");\n",
+        );
+        let (hits, _) = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &continuation,
+            &main_sources(&continuation),
+        )
+        .expect("line continuation must not leak an escape into the next line");
+        assert!(
+            hits.iter().any(|h| h.contains("defmt")),
+            "the defmt line after a continued string and escaped quote + '}}' must be scanned: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn isr_purity_rejects_duplicate_entry_and_missing_hot_annotations() {
+        let one = isr_source("        let _ = cx.local.current.samples;\n");
+        let duplicated = format!("{one}{one}");
+        let err = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &duplicated,
+            &main_sources(&duplicated),
+        )
+        .expect_err("duplicate TIM1 entry must fail");
+        assert!(err.contains("2 个"), "{err}");
+
+        let plain = "    fn cold() { let _ = 1; }\n";
+        let err = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            plain,
+            &main_sources(plain),
+        )
+        .expect_err("missing ISR anchor must fail");
+        assert!(err.contains("找不到"), "{err}");
+
+        let unannotated = "    #[task(priority = 1)]\n    fn cold() { let _ = 1; }\n";
+        let err = isr_purity_hits(
+            "software/firmware/src/bin/main.rs",
+            &format!("{ISR_HEAD}        let _ = 1;\n{ISR_TAIL}"),
+            &[(
+                "software/firmware/src/bin/cold.rs".to_string(),
+                unannotated.to_string(),
+            )],
+        )
+        .expect_err("zero hot functions must fail");
+        assert!(err.contains("没有任何"), "{err}");
+    }
+
+    const I10_CARGO: &str = "[profile.release]\nlto = \"thin\"\ncodegen-units = 1\n";
+    const I10_CLOCK: &str = "pub fn enable_flash_prefetch(){ FLASH.acr().modify(|w| w.set_prften(true)); dsb(); isb(); }\npub fn verify() -> bool { FLASH.acr().read().prften() }\n";
+    const I10_ADC: &str = "RCC.ahb2enr().modify(|w| w.set_adc12en(true)); let _ = RCC.ahb2enr().read();\nfn configure_adc() { cortex_m::asm::delay(6_800); cortex_m::asm::delay(340); }\n";
+    const I10_COMP: &str = "fn init_ovp() { RCC.ahb2enr().modify(|w| w.0 |= 1); let _ = RCC.ahb2enr().read(); cortex_m::asm::delay(16); cortex_m::asm::delay(6_800); cortex_m::asm::delay(2_000); }\n";
+    const I10_ENC: &str = "cortex_m::asm::delay(60); cortex_m::asm::delay(60);\n";
+    const I10_PWM: &str = "pub fn enable() { cortex_m::asm::delay(SYS_CLK_HZ / 500); }\n";
+    const I10_BASE_INIT: &str = "fn init() { emergency_moe_off(); service_ccmram::init_ccmram(); adc.take_sample_init(); FastLoop::new(); pwm.enable_update_irq(); embassy_stm32::init(c); service_clock::enable_flash_prefetch(); service_clock::verify(); }\n";
+
+    fn i10_guards(main_rs: &str) -> Vec<String> {
+        evaluate_rt_silicon_guards(
+            I10_CARGO, I10_CLOCK, main_rs, I10_ADC, I10_COMP, I10_ENC, I10_PWM,
+        )
+    }
+
+    #[test]
+    fn init_order_requires_anchors_inside_the_balanced_body() {
+        let base = I10_BASE_INIT;
+        assert!(i10_guards(base).is_empty());
+
+        let missing_first = base.replace("emergency_moe_off(); ", "");
+        assert!(
+            i10_guards(&missing_first)
+                .iter()
+                .any(|h| h.contains("emergency_moe_off")),
+            "missing first anchor must FAIL (None < Some was silently true)"
+        );
+
+        let decoy = format!("{missing_first}fn other() {{ emergency_moe_off(); }}\n");
+        assert!(
+            i10_guards(&decoy)
+                .iter()
+                .any(|h| h.contains("emergency_moe_off")),
+            "a same-named call outside init() must not satisfy the anchor"
+        );
+
+        let truncated = format!(
+            "{}fn other() {{ pwm.enable_update_irq(); }}\n",
+            base.replace("pwm.enable_update_irq(); ", "")
+        );
+        assert!(
+            i10_guards(&truncated)
+                .iter()
+                .any(|h| h.contains("enable_update_irq")),
+            "calls after the balanced init() body must not be scanned"
+        );
+
+        let reordered = base.replace(
+            "emergency_moe_off(); service_ccmram::init_ccmram();",
+            "service_ccmram::init_ccmram(); emergency_moe_off();",
+        );
+        assert!(
+            i10_guards(&reordered)
+                .iter()
+                .any(|h| h.contains("emergency_moe_off() < init_ccmram()")),
+            "reversed boot order must FAIL"
+        );
+
+        assert!(extract_fn_body(base, "fn init(")
+            .is_some_and(|body| body.contains("take_sample_init()")));
+        assert!(init_order_hits(
+            "fn init() { emergency_moe_off(); }",
+            &["emergency_moe_off()", "init_ccmram()"],
+            "rule"
+        )
+        .iter()
+        .any(|h| h.contains("init_ccmram")));
+        assert_eq!(
+            ccmram_function_bodies(
+                "demo.rs",
+                &[
+                    "#[link_section = \".ccmram.text\"]",
+                    "fn hot() {",
+                    "    // }",
+                    "}",
+                ]
+            )
+            .expect("balanced"),
+            vec![(1, 3)]
+        );
+    }
+
+    #[test]
+    fn init_order_rejects_prefixed_identifier() {
+        let prefixed = I10_BASE_INIT.replace("init_ccmram();", "other_init_ccmram();");
+        assert!(
+            i10_guards(&prefixed)
+                .iter()
+                .any(|h| h.contains("`init_ccmram()`")),
+            "a prefixed identifier must not satisfy the init_ccmram anchor"
+        );
+    }
+
+    #[test]
+    fn init_order_rejects_nested_block_comment_anchor() {
+        let nested =
+            I10_BASE_INIT.replace("init_ccmram();", "/* outer /* inner */ init_ccmram(); */");
+        assert!(
+            i10_guards(&nested)
+                .iter()
+                .any(|h| h.contains("`init_ccmram()`")),
+            "a nested block comment must not expose a fake init_ccmram anchor"
+        );
+    }
+
+    #[test]
+    fn init_order_rejects_block_comment_anchor() {
+        let commented = I10_BASE_INIT.replace("init_ccmram();", "/* init_ccmram(); */");
+        assert!(
+            i10_guards(&commented)
+                .iter()
+                .any(|h| h.contains("`init_ccmram()`")),
+            "a block comment must not satisfy the init_ccmram anchor"
+        );
     }
 
     #[test]
