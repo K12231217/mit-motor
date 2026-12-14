@@ -1,22 +1,22 @@
 {
-  "git_head": "8b668dc96ebb7c583368ecd32707d0c785e0469e",
+  "git_head": "19a8c3c51d7f944103aa607de081e30c791e8265",
   "mode": "safe-off",
-  "elf_sha256": "fb2b49808d7e008b",
+  "elf_sha256": "7ec5398727f12032",
   "pass": true,
-  "timestamp_utc": 1797186484,
+  "timestamp_utc": 1797227571,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-  "isr_last": 1164,
-  "isr_max": 1463,
+  "isr_last": 1154,
+  "isr_max": 1389,
   "isr_overruns": 0,
   "isr_budget": 4250,
-  "isr_count": 20005,
+  "isr_count": 20004,
   "adc_errors": 0,
   "ovp": 0,
-  "calib_steps": 19995,
+  "calib_steps": 19994,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/can-fsm-closedloop/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/fix-p1-flash-slim/.scratch/hil/bench.log"
 }
