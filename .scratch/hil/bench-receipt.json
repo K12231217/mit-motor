@@ -1,14 +1,14 @@
 {
-  "git_head": "ff60c2fe4c59191526c48fc503240daf1977e066",
+  "git_head": "85e12c010778316e16fb2b1527fe6f2825b75a4e",
   "mode": "safe-off",
-  "elf_sha256": "ab1a1c3e3393251e",
+  "elf_sha256": "b588b79e345e265b",
   "pass": true,
-  "timestamp_utc": 1797234890,
+  "timestamp_utc": 1797239555,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-  "isr_last": 1154,
+  "isr_last": 1153,
   "isr_max": 1389,
   "isr_overruns": 0,
   "isr_budget": 4250,
@@ -18,5 +18,5 @@
   "calib_steps": 19994,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/fix-can-standby-fb/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/fix-rww-defect-b/.scratch/hil/bench.log"
 }
