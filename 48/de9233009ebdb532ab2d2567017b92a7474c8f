@@ -1,0 +1,14 @@
+.scratch/hil/bench-receipt.json
+  h_e11b342b44f5f6 2,4,6,11-12,15,18,21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "48de9233009ebdb532ab2d2567017b92a7474c8f",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
