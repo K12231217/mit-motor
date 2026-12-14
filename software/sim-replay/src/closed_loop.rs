@@ -12,6 +12,7 @@ use contracts::motor::protocol_safety::{
 };
 use contracts::motor::protocol_types::DqTarget;
 use foc_fast_core::motor::chain_fast::FastLoop;
+use foc_fast_core::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits};
 use foc_fast_core::motor::chain_sampling::{SampleClass, WindowMask};
 use foc_fast_core::motor::chain_sense::SenseParams;
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
@@ -26,6 +27,8 @@ pub const SIL_SUBSTEPS: u8 = 4;
 pub const CONVERGENCE_PPM: f64 = 800.0;
 const DEADTIME_SMOOTH_WIDTH_A: f64 = 0.015;
 const COAST_SNAP_A: f64 = 0.07;
+const MIT_CTRL_DIV: u32 = 10;
+const MT6701_OMEGA_ALPHA: f64 = 0.25;
 
 fn rpm_to_rad_s(rpm: f64) -> f64 {
     rpm * TAU / 60.0
@@ -45,6 +48,139 @@ pub enum SpeedMode {
 pub struct GainStep {
     pub at_tick: u32,
     pub delta: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MitGains {
+    pub kp_nm_per_rad: f64,
+    pub kd_nm_s_per_rad: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MitTrajectory {
+    Constant {
+        theta_rad: f64,
+        omega_rad_s: f64,
+    },
+    Sine {
+        theta0_rad: f64,
+        omega_rad_s: f64,
+        amplitude_rad: f64,
+        freq_hz: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MitReference {
+    pub trajectory: MitTrajectory,
+    pub tau_ff_nm: f64,
+}
+
+impl MitReference {
+    /// 返回 `(theta_des_rad, omega_des_rad_s)`；正弦轨迹对时间求导得到速度前馈。
+    pub fn sample(&self, seconds: f64) -> (f64, f64) {
+        match self.trajectory {
+            MitTrajectory::Constant {
+                theta_rad,
+                omega_rad_s,
+            } => (theta_rad, omega_rad_s),
+            MitTrajectory::Sine {
+                theta0_rad,
+                omega_rad_s,
+                amplitude_rad,
+                freq_hz,
+            } => {
+                let phase = TAU * freq_hz * seconds;
+                (
+                    theta0_rad + omega_rad_s * seconds + amplitude_rad * phase.sin(),
+                    omega_rad_s + TAU * freq_hz * amplitude_rad * phase.cos(),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MitLoop {
+    pub gains: MitGains,
+    pub limits: MitLimits,
+    pub reference: MitReference,
+}
+
+impl MitLoop {
+    fn validate(&self) -> Result<(), String> {
+        let values = [
+            self.gains.kp_nm_per_rad,
+            self.gains.kd_nm_s_per_rad,
+            f64::from(self.limits.max_torque_nm),
+            f64::from(self.limits.kt_nm_per_a),
+            f64::from(self.limits.max_iq_amps),
+            self.reference.tau_ff_nm,
+        ];
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err("MIT 参数含非有限值".to_string());
+        }
+        if self.gains.kp_nm_per_rad < 0.0
+            || self.gains.kd_nm_s_per_rad < 0.0
+            || self.limits.max_torque_nm < 0.0
+            || self.limits.max_iq_amps < 0.0
+            || self.limits.kt_nm_per_a <= 0.0
+        {
+            return Err("MIT 增益/限幅非法".to_string());
+        }
+        match self.reference.trajectory {
+            MitTrajectory::Constant {
+                theta_rad,
+                omega_rad_s,
+            } if theta_rad.is_finite() && omega_rad_s.is_finite() => Ok(()),
+            MitTrajectory::Sine {
+                theta0_rad,
+                omega_rad_s,
+                amplitude_rad,
+                freq_hz,
+            } if theta0_rad.is_finite()
+                && omega_rad_s.is_finite()
+                && amplitude_rad.is_finite()
+                && freq_hz.is_finite()
+                && freq_hz >= 0.0 =>
+            {
+                Ok(())
+            }
+            MitTrajectory::Constant { .. } | MitTrajectory::Sine { .. } => {
+                Err("MIT 轨迹含非有限值".to_string())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TargetMode {
+    Dq,
+    Mit(MitLoop),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderModel {
+    Ideal,
+    Mt6701,
+}
+
+/// 逐拍波形：`t_ms = tick·T_PWM` 为积分前状态，`vq_v/duty_peak` 是该拍施加的命令。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaveSample {
+    pub tick: u32,
+    pub t_ms: f64,
+    pub theta_ref: f64,
+    pub theta_mech: f64,
+    pub omega_mech_rpm: f64,
+    pub iq_ref: f64,
+    pub iq: f64,
+    pub id: f64,
+    pub tau_nm: f64,
+    pub vq_v: f64,
+    pub duty_peak: f64,
+    pub tls_ready: bool,
+    pub gain_err_ppm: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +206,10 @@ pub struct ClosedLoopConfig {
     pub substeps: u8,
     pub metrics_window_ticks: u32,
     pub preloaded_calibration: bool,
+    pub target_mode: TargetMode,
+    pub encoder_model: EncoderModel,
+    pub record_waveform: bool,
+    pub current_bw_rad_s: f64,
 }
 
 impl ClosedLoopConfig {
@@ -96,6 +236,10 @@ impl ClosedLoopConfig {
             substeps: SIL_SUBSTEPS,
             metrics_window_ticks: 1_000,
             preloaded_calibration: false,
+            target_mode: TargetMode::Dq,
+            encoder_model: EncoderModel::Ideal,
+            record_waveform: false,
+            current_bw_rad_s: f64::from(policy::CURRENT_BW_RAD_S),
         }
     }
 
@@ -133,6 +277,12 @@ impl ClosedLoopConfig {
         }
         if !self.deadtime_s.is_finite() || self.deadtime_s < 0.0 {
             return Err(format!("deadtime_s 非法：{}", self.deadtime_s));
+        }
+        if !self.current_bw_rad_s.is_finite() || self.current_bw_rad_s <= 0.0 {
+            return Err(format!("current_bw_rad_s 非法：{}", self.current_bw_rad_s));
+        }
+        if let TargetMode::Mit(mit) = self.target_mode {
+            mit.validate()?;
         }
         match self.speed {
             SpeedMode::FixedMechRpm(rpm) if rpm.is_finite() => Ok(()),
@@ -183,7 +333,10 @@ pub struct ClosedLoopReport {
     pub trip_tick: Option<u32>,
     pub trip_reason: Option<TripReason>,
     pub final_speed_mech_rpm: f64,
+    pub mit_torque_sat_ticks: u32,
+    pub mit_iq_sat_ticks: u32,
     pub frames: Vec<RawTraceFrame>,
+    pub waveform: Vec<WaveSample>,
 }
 
 impl ClosedLoopReport {
@@ -540,6 +693,7 @@ struct SteadyMetrics {
 fn steady_metrics(
     config: &ClosedLoopConfig,
     iq: &[f64],
+    iq_ref: &[f64],
     phase_a: &[f64],
     omega_e: &[f64],
     convergence_tick: Option<u32>,
@@ -559,9 +713,10 @@ fn steady_metrics(
     let f_before = mean_of(omega_e, before_start, centre) / TAU;
     let squared_error: f64 = iq
         .iter()
+        .zip(iq_ref.iter())
         .skip(after_start)
         .take(window)
-        .map(|value| (value - config.iq_ref_a).powi(2))
+        .map(|(value, reference)| (value - reference).powi(2))
         .sum();
     SteadyMetrics {
         iq_mean_a: mean_of(iq, after_start, after_end),
@@ -637,14 +792,119 @@ impl PromotionBook {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct MitLoopState {
+    iq_ref_a: f64,
+    theta_ref_rad: f64,
+    torque_sat_ticks: u32,
+    iq_sat_ticks: u32,
+}
+
+fn quantize_mech_angle(theta_rad: f64) -> f64 {
+    let counts = f64::from(hw::ENC_COUNTS_PER_REV);
+    (theta_rad * counts / TAU).round() * TAU / counts
+}
+
+fn clamp_encoder_omega(omega_rad_s: f64) -> f64 {
+    let limit = rpm_to_rad_s(f64::from(policy::ENC_MECH_RPM_MAX));
+    omega_rad_s.clamp(-limit, limit)
+}
+
+struct EncoderFeedback {
+    model: EncoderModel,
+    last_theta: f64,
+    filtered_omega: f64,
+    pending_theta: f64,
+    pending_omega: f64,
+    have_last: bool,
+    have_pending: bool,
+}
+
+impl EncoderFeedback {
+    fn new(model: EncoderModel) -> Self {
+        Self {
+            model,
+            last_theta: 0.0,
+            filtered_omega: 0.0,
+            pending_theta: 0.0,
+            pending_omega: 0.0,
+            have_last: false,
+            have_pending: false,
+        }
+    }
+
+    /// MT6701：14 bit 量化 + 2 kHz 采样 ZOH + 一帧延迟 + 一阶速度滤波 + rpm 钳位。
+    fn sample(&mut self, theta_rad: f64, omega_rad_s: f64) -> (f64, f64) {
+        if self.model == EncoderModel::Ideal {
+            return (theta_rad, omega_rad_s);
+        }
+        let dt = T_PWM_S * f64::from(MIT_CTRL_DIV);
+        let quantized = quantize_mech_angle(theta_rad);
+        let raw_omega = if self.have_last {
+            (quantized - self.last_theta) / dt
+        } else {
+            0.0
+        };
+        self.last_theta = quantized;
+        self.have_last = true;
+        self.filtered_omega += MT6701_OMEGA_ALPHA * (raw_omega - self.filtered_omega);
+        let omega = clamp_encoder_omega(self.filtered_omega);
+        let output = if self.have_pending {
+            (self.pending_theta, self.pending_omega)
+        } else {
+            (quantized, omega)
+        };
+        self.pending_theta = quantized;
+        self.pending_omega = omega;
+        self.have_pending = true;
+        output
+    }
+}
+
+fn mit_tick(mit: &MitLoop, tick: u32, feedback: (f64, f64), state: &mut MitLoopState) {
+    let seconds = f64::from(tick) * T_PWM_S;
+    let (theta_des, omega_des) = mit.reference.sample(seconds);
+    let cmd = MitCommand {
+        theta_des_rad: theta_des as f32,
+        omega_des_rad_s: omega_des as f32,
+        kp_nm_per_rad: mit.gains.kp_nm_per_rad as f32,
+        kd_nm_s_per_rad: mit.gains.kd_nm_s_per_rad as f32,
+        tau_ff_nm: mit.reference.tau_ff_nm as f32,
+    };
+    let fb = MitFeedback {
+        theta_rad: feedback.0 as f32,
+        omega_rad_s: feedback.1 as f32,
+    };
+    let tau_raw = cmd.kp_nm_per_rad * (cmd.theta_des_rad - fb.theta_rad)
+        + cmd.kd_nm_s_per_rad * (cmd.omega_des_rad_s - fb.omega_rad_s)
+        + cmd.tau_ff_nm;
+    if mit.limits.max_torque_nm > 0.0 && tau_raw.abs() >= mit.limits.max_torque_nm {
+        state.torque_sat_ticks = state.torque_sat_ticks.saturating_add(1);
+    }
+    let tau_clamped = tau_raw.clamp(-mit.limits.max_torque_nm, mit.limits.max_torque_nm);
+    if mit.limits.max_iq_amps > 0.0
+        && (tau_clamped / mit.limits.kt_nm_per_a).abs() >= mit.limits.max_iq_amps
+    {
+        state.iq_sat_ticks = state.iq_sat_ticks.saturating_add(1);
+    }
+    match mit_impedance(cmd, fb, mit.limits) {
+        Some(output) => state.iq_ref_a = f64::from(output.iq_ref_amps),
+        None => state.iq_ref_a = 0.0,
+    }
+    state.theta_ref_rad = theta_des;
+}
+
 pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, String> {
     config.validate()?;
     let truth = truth_correction(config.gains);
     let [boot_a, boot_b, boot_c] = config.boot_offset_code;
     let boot_f32 = [f32::from(boot_a), f32::from(boot_b), f32::from(boot_c)];
     let initial_calibration = ActiveCalibration::new(0, [1.0; 3], boot_f32);
-    let Some(mut fast) = FastLoop::new(SenseParams::nominal(), WK4310H, policy::CURRENT_BW_RAD_S)
-    else {
+    let Some(mut fast) = FastLoop::new(
+        SenseParams::nominal(),
+        WK4310H,
+        config.current_bw_rad_s as f32,
+    ) else {
         return Err("FastLoop 构造失败".to_string());
     };
     fast.set_calibration(&initial_calibration);
@@ -689,9 +949,13 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
 
     let capacity = usize::try_from(config.ticks).unwrap_or(0);
     let mut iq_samples = Vec::with_capacity(capacity);
+    let mut iq_ref_samples = Vec::with_capacity(capacity);
     let mut phase_a_samples = Vec::with_capacity(capacity);
     let mut omega_samples = Vec::with_capacity(capacity);
     let mut frames = Vec::with_capacity(if config.record_frames { capacity } else { 0 });
+    let mut waveform = Vec::with_capacity(if config.record_waveform { capacity } else { 0 });
+    let mut encoder = EncoderFeedback::new(config.encoder_model);
+    let mut mit_state = MitLoopState::default();
 
     let mut status_counts = [0_u32; 7];
     let (mut three_of_three, mut two_of_three, mut invalid_window) = (0_u32, 0_u32, 0_u32);
@@ -705,6 +969,17 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
         iq_samples.push(plant.i_q);
         phase_a_samples.push(phase_true_a.raw());
         omega_samples.push(f64::from(POLE_PAIRS) * plant.omega_m);
+        let iq_ref = if let TargetMode::Mit(mit) = config.target_mode {
+            if tick % MIT_CTRL_DIV == 0 {
+                let theta_mech = plant.theta_e / f64::from(POLE_PAIRS);
+                let feedback = encoder.sample(theta_mech, plant.omega_m);
+                mit_tick(&mit, tick, feedback, &mut mit_state);
+            }
+            mit_state.iq_ref_a
+        } else {
+            config.iq_ref_a
+        };
+        iq_ref_samples.push(iq_ref);
 
         let [filtered_a, filtered_b, filtered_c] = frontend;
         let [sense_a, sense_b, sense_c] = sensitivity_at(config, tick);
@@ -774,6 +1049,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
             }
         }
         let armed = !verdict.is_tripped();
+        let mut tls_ready = false;
 
         if armed && config.enable_tls {
             let status = tls.step(TlsSampleInput {
@@ -786,11 +1062,13 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
                 *slot = slot.saturating_add(1);
             }
             if status == TlsGateStatus::Ready {
+                tls_ready = true;
                 book.promote(&mut chain, &mut tls, truth, tick);
             }
         }
 
         let mut next_drive = BridgeState::HiZCoast;
+        let mut vq_v = 0.0_f64;
         if armed {
             let input = fast_input(
                 code,
@@ -798,7 +1076,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
                 f64::from(POLE_PAIRS) * plant.omega_m,
                 DqTarget {
                     d_amps: config.id_ref_a as f32,
-                    q_amps: config.iq_ref_a as f32,
+                    q_amps: iq_ref as f32,
                 },
             );
             let output = if config.deadtime_comp {
@@ -808,6 +1086,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
             };
             if let Some(result) = output {
                 let (d_v, q_v) = (f64::from(result.v_dq.d_v), f64::from(result.v_dq.q_v));
+                vq_v = q_v;
                 let saturation_margin = (max_volts - 1.0e-3).max(0.0);
                 if d_v * d_v + q_v * q_v >= saturation_margin * saturation_margin {
                     saturated_ticks = saturated_ticks.saturating_add(1);
@@ -826,6 +1105,11 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
         } else {
             queued = BridgeState::HiZCoast;
         }
+
+        let duty_peak_tick = match next_drive {
+            BridgeState::Drive([duty_a, duty_b, duty_c]) => duty_a.max(duty_b).max(duty_c),
+            BridgeState::HiZCoast | BridgeState::ActiveBrake => 0.0,
+        };
 
         if config.record_frames {
             let [valid_a, valid_b, valid_c] = window.valid;
@@ -846,6 +1130,29 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
                 flags |= FLAG_TRIPPED | FLAG_FROZEN;
             }
             frames.push(RawTraceFrame { tick, code, flags });
+        }
+
+        if config.record_waveform {
+            let theta_mech = plant.theta_e / f64::from(POLE_PAIRS);
+            let gain_err_ppm = match truth {
+                Some(expected) => gain_error_ppm(chain.active.gain, expected),
+                None => 0.0,
+            };
+            waveform.push(WaveSample {
+                tick,
+                t_ms: f64::from(tick) * T_PWM_S * 1.0e3,
+                theta_ref: mit_state.theta_ref_rad,
+                theta_mech,
+                omega_mech_rpm: plant.omega_m * 60.0 / TAU,
+                iq_ref,
+                iq: plant.i_q,
+                id: plant.i_d,
+                tau_nm: electromagnetic_torque_nm(Amps::new(plant.i_q)),
+                vq_v,
+                duty_peak: duty_peak_tick,
+                tls_ready,
+                gain_err_ppm,
+            });
         }
 
         for _ in 0..config.substeps {
@@ -875,6 +1182,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
     let metrics = steady_metrics(
         config,
         &iq_samples,
+        &iq_ref_samples,
         &phase_a_samples,
         &omega_samples,
         book.convergence_tick,
@@ -918,7 +1226,10 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
         trip_tick,
         trip_reason,
         final_speed_mech_rpm: plant.omega_m * 60.0 / TAU,
+        mit_torque_sat_ticks: mit_state.torque_sat_ticks,
+        mit_iq_sat_ticks: mit_state.iq_sat_ticks,
         frames,
+        waveform,
     })
 }
 

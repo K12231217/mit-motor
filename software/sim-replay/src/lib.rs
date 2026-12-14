@@ -18,7 +18,7 @@ use contracts::motor::protocol_safety::{
 };
 use contracts::motor::protocol_types::{DqTarget, PhaseCurrent, RawSample3};
 use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
-use foc_fast_core::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits};
+use foc_fast_core::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback};
 use foc_fast_core::motor::chain_sampling::{reconstruct_ctl, SampleClass, WindowMask};
 use foc_fast_core::motor::chain_sense::SenseParams;
 use foc_fast_core::motor::chain_svpwm::DeadtimeCompConfig;
@@ -33,10 +33,12 @@ pub mod units;
 pub use closed_loop::{
     classify_operating_regime, deadtime_phase_volts, electromagnetic_torque_nm,
     inverter_voltage_dq, phase_currents, plant_derivative, quantize, rc_update, rc_update_checked,
-    rk4_step, run_closed_loop, snap_coast, ClosedLoopConfig, ClosedLoopReport, GainStep,
-    OperatingRegime, PlantDeriv, PlantState, SpeedMode, CONVERGENCE_PPM, SIL_SUBSTEPS,
+    rk4_step, run_closed_loop, snap_coast, ClosedLoopConfig, ClosedLoopReport, EncoderModel,
+    GainStep, MitGains, MitLoop, MitReference, MitTrajectory, OperatingRegime, PlantDeriv,
+    PlantState, SpeedMode, TargetMode, WaveSample, CONVERGENCE_PPM, SIL_SUBSTEPS,
 };
 pub use csv_bridge::{frames_from_csv, frames_to_csv, RAW_TRACE_CSV_HEADER};
+pub use foc_fast_core::motor::chain_mit::MitLimits;
 pub use params::{render_sim_params_json, verify_sim_params_json, GEAR_RATIO};
 pub use units::{
     assert_rc_resolution, Amps, AmpsPerLsb, BridgeState, FirstOrderGuard, Lsb, Ohms, Seconds, Volts,
