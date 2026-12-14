@@ -72,7 +72,7 @@ bsp = { path = "../bsp" }
 algorithms = { path = "../algorithms" }
 foc-fast-core = { path = "../foc-fast-core" }
 motor-safety = { path = "../motor-safety" }
-embassy-stm32 = { version = "0.1.0", features = [ "defmt", "time-driver-any", "stm32g474rb", "unstable-pac", "exti"]  }
+embassy-stm32 = { version = "0.1.0", features = ["defmt", "stm32g474rb", "unstable-pac"] }
 
 defmt = "0.3"
 contracts = { path = "../contracts" }
@@ -92,3 +92,12 @@ debug = 2
 # 防止互斥的栈帧被合并后顶穿 `cargo xtask stack` 的 256 B 上限。
 lto = "thin"
 codegen-units = 1
+
+[profile.release.package.embassy-stm32]
+opt-level = "s"
+
+[profile.release.package.algorithms]
+opt-level = "s"
+
+[profile.release.package.defmt-rtt]
+opt-level = "s"

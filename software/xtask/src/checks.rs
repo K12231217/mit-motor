@@ -513,6 +513,212 @@ fn extract_literal_delays(code: &str) -> Vec<u32> {
     out
 }
 
+fn unquote(s: &str) -> &str {
+    s.trim().trim_matches(|c| c == '"' || c == '\'')
+}
+
+/// Split a dotted TOML key path on `.` outside quotes and normalize each segment.
+fn split_key_path(raw: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if let Some(q) = quote {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '.' => {
+                segments.push(unquote(&current).to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    segments.push(unquote(&current).to_string());
+    Some(segments)
+}
+
+const COLD_PACKAGES: [&str; 3] = ["embassy-stm32", "algorithms", "defmt-rtt"];
+
+/// Strip a TOML comment: `#` starts one only outside quoted strings.
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '#' => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+struct PackageOverride {
+    spec: String,
+    keys: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct ReleaseProfile {
+    keys: Vec<(String, String)>,
+    packages: Vec<PackageOverride>,
+    violations: Vec<String>,
+}
+
+impl ReleaseProfile {
+    fn value(&self, key: &str) -> Option<&str> {
+        self.keys
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn header_involves_profile_release(path: Option<&[String]>, raw_inner: &str) -> bool {
+    let exact = path.is_some_and(|segments| {
+        segments.iter().any(|segment| segment.as_str() == "profile")
+            && segments.iter().any(|segment| segment.as_str() == "release")
+    });
+    exact || (raw_inner.contains("profile") && raw_inner.contains("release"))
+}
+
+fn release_profile(cargo_toml: &str) -> ReleaseProfile {
+    let mut profile = ReleaseProfile::default();
+    let mut table: Vec<String> = Vec::new();
+    for line in cargo_toml.lines() {
+        let code = strip_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if let Some(bracket_body) = code.strip_prefix('[') {
+            let inner = bracket_body.strip_suffix(']');
+            let path = inner.and_then(split_key_path);
+            let raw_inner = inner.unwrap_or(bracket_body);
+            if header_involves_profile_release(path.as_deref(), raw_inner) {
+                let allowed = match path.as_deref() {
+                    Some([a, b]) if a.as_str() == "profile" && b.as_str() == "release" => true,
+                    Some([a, b, c, spec])
+                        if a.as_str() == "profile"
+                            && b.as_str() == "release"
+                            && c.as_str() == "package"
+                            && COLD_PACKAGES.contains(&spec.as_str()) =>
+                    {
+                        let spec = spec.clone();
+                        if !profile.packages.iter().any(|package| package.spec == spec) {
+                            profile.packages.push(PackageOverride {
+                                spec,
+                                keys: Vec::new(),
+                            });
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if allowed {
+                    table = path.unwrap_or_default();
+                } else {
+                    profile.violations.push(format!(
+                        "software/firmware/Cargo.toml: 非法表头 `{code}`：只允许 [profile.release] 与冷包 [profile.release.package.<embassy-stm32|algorithms|defmt-rtt>]"
+                    ));
+                    table = Vec::new();
+                }
+            } else {
+                table = path.unwrap_or_default();
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = code.split_once('=') else {
+            continue;
+        };
+        let Some(key) = split_key_path(lhs) else {
+            continue;
+        };
+        let Some(first) = key.first().map(String::as_str) else {
+            continue;
+        };
+        if table.is_empty() && first == "profile" {
+            profile.violations.push(format!(
+                "software/firmware/Cargo.toml: 根级不允许 `{}`（profile 必须写在表头内）",
+                key.join(".")
+            ));
+            continue;
+        }
+        if table.len() == 1 && table[0] == "profile" && first == "release" {
+            profile.violations.push(format!(
+                "software/firmware/Cargo.toml: `[profile]` 下不允许 `{}`（禁止 release 内联表/点键）",
+                key.join(".")
+            ));
+            continue;
+        }
+        if table.len() == 2
+            && table[0] == "profile"
+            && table[1] == "release"
+            && matches!(first, "package" | "build-override")
+        {
+            profile.violations.push(format!(
+                "software/firmware/Cargo.toml: `[profile.release]` 下不允许 `{}`（表/内联表/点键一律禁止）",
+                key.join(".")
+            ));
+            continue;
+        }
+        let mut path = table.clone();
+        path.extend(key);
+        let value = unquote(rhs).to_string();
+        let mut it = path.iter().map(String::as_str);
+        if it.next() != Some("profile") || it.next() != Some("release") {
+            continue;
+        }
+        let rest: Vec<&str> = it.collect();
+        if let [key] = rest.as_slice() {
+            profile.keys.push(((*key).to_string(), value));
+        } else if let ["package", spec, keys @ ..] = rest.as_slice() {
+            let key = keys.join(".");
+            match profile.packages.iter_mut().find(|p| p.spec == *spec) {
+                Some(package) => package.keys.push((key, value)),
+                None => profile.packages.push(PackageOverride {
+                    spec: (*spec).to_string(),
+                    keys: vec![(key, value)],
+                }),
+            }
+        }
+    }
+    profile
+}
+
+/// Exact `key = value` lookup inside `[profile.release]`, ignoring comments.
+#[cfg(test)]
+fn release_profile_value(cargo_toml: &str, key: &str) -> Option<String> {
+    release_profile(cargo_toml).value(key).map(str::to_string)
+}
+
 fn evaluate_rt_silicon_guards(
     cargo_toml: &str,
     service_clock: &str,
@@ -523,24 +729,52 @@ fn evaluate_rt_silicon_guards(
     bus_pwm: &str,
 ) -> Vec<String> {
     let mut hits = Vec::new();
-    let rel_section = cargo_toml.split("[profile.release]").nth(1).unwrap_or("");
-    let rel_code: String = rel_section
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !(rel_code.contains("lto = \"thin\"") || rel_code.contains("lto = \"fat\"")) {
-        hits.push(
+    let profile = release_profile(cargo_toml);
+    match profile.value("lto") {
+        Some("thin" | "fat") => {}
+        Some(other) => hits.push(format!(
+            "software/firmware/Cargo.toml: `[profile.release]` 的 `lto = {other}` 破坏跨 crate 内联（期望 thin/fat）"
+        )),
+        None => hits.push(
             "software/firmware/Cargo.toml: `[profile.release]` 缺少 `lto = \"thin\"`（或 `fat`）"
                 .to_string(),
-        );
+        ),
     }
-    if !rel_code.contains("codegen-units = 1") {
-        hits.push(
+    match profile.value("codegen-units") {
+        Some("1") => {}
+        Some(other) => hits.push(format!(
+            "software/firmware/Cargo.toml: `[profile.release]` 的 `codegen-units = {other}` 必须为 1"
+        )),
+        None => hits.push(
             "software/firmware/Cargo.toml: `[profile.release]` 缺少 `codegen-units = 1`"
                 .to_string(),
-        );
+        ),
     }
+    if let Some(level) = profile.value("opt-level") {
+        if level != "3" {
+            hits.push(format!(
+                "software/firmware/Cargo.toml: `[profile.release]` 的 `opt-level = {level}` 必须为 3"
+            ));
+        }
+    }
+    for package in &profile.packages {
+        if !COLD_PACKAGES.contains(&package.spec.as_str()) {
+            hits.push(format!(
+                "software/firmware/Cargo.toml: `[profile.release.package.{}]` 不在冷包白名单 {COLD_PACKAGES:?} 内（非白名单重载一律禁止，含 opt-level = 3）",
+                package.spec
+            ));
+            continue;
+        }
+        for (key, _) in &package.keys {
+            if key != "opt-level" {
+                hits.push(format!(
+                    "software/firmware/Cargo.toml: `[profile.release.package.{}]` 的 `{key}` 不允许，冷包重载只能设 `opt-level`",
+                    package.spec
+                ));
+            }
+        }
+    }
+    hits.extend(profile.violations);
 
     let clock_code = strip_comments_source(service_clock);
     if !["set_prften(true)", "dsb()", "isb()", ".prften()"]
@@ -628,7 +862,7 @@ mod tests {
 
     use super::{
         evaluate_dep_rule, evaluate_rt_silicon_guards, isr_body, line_has_allow_attr,
-        line_has_static_mut_or_dyn, newer_files, DEP_RULES,
+        line_has_static_mut_or_dyn, newer_files, release_profile_value, DEP_RULES,
     };
 
     const SNIPPET: &[&str] = &[
@@ -732,6 +966,184 @@ mod tests {
         assert!(newer_files(now - Duration::from_secs(60), std::slice::from_ref(&src)).is_some());
         assert!(newer_files(now + Duration::from_secs(60), std::slice::from_ref(&src)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i10_exact_release_profile_keys_and_values() {
+        assert_eq!(
+            release_profile_value("[profile.release]\ncodegen-units = 1\n", "codegen-units"),
+            Some("1".to_string())
+        );
+        assert_eq!(
+            release_profile_value("[profile.release]\ncodegen-units = 16\n", "codegen-units"),
+            Some("16".to_string())
+        );
+        assert_eq!(
+            release_profile_value("[profile.release]\n# codegen-units = 1\n", "codegen-units"),
+            None
+        );
+        assert_eq!(
+            release_profile_value("[profile.dev]\ncodegen-units = 1\n", "codegen-units"),
+            None
+        );
+        assert_eq!(
+            release_profile_value("[profile.release]\n\"opt-level\" = 1\n", "opt-level"),
+            Some("1".to_string())
+        );
+        assert_eq!(
+            release_profile_value("[profile.release]\n'codegen-units' = 2\n", "codegen-units"),
+            Some("2".to_string())
+        );
+        assert_eq!(
+            release_profile_value(
+                "[profile.release]\nlto = \"thi#n\" # trailing comment\n",
+                "lto"
+            ),
+            Some("thi#n".to_string())
+        );
+
+        let clock = "pub fn enable_flash_prefetch(){ FLASH.acr().modify(|w| w.set_prften(true)); dsb(); isb(); }\npub fn verify() -> bool { FLASH.acr().read().prften() }\n";
+        let main_rs = "fn init() { emergency_moe_off(); service_ccm::init_ccmram(); embassy_stm32::init(c); service_clock::enable_flash_prefetch(); service_clock::verify(); adc.take_sample_init(); FastLoop::new(); pwm.enable_update_irq(); }\n";
+        let adc = "RCC.ahb2enr().modify(|w| w.set_adc12en(true)); let _ = RCC.ahb2enr().read();\nfn configure_adc() { cortex_m::asm::delay(6_800); cortex_m::asm::delay(340); }\n";
+        let comp = "fn init_ovp() { RCC.ahb2enr().modify(|w| w.0 |= 1); let _ = RCC.ahb2enr().read(); cortex_m::asm::delay(16); cortex_m::asm::delay(6_800); cortex_m::asm::delay(2_000); }\n";
+        let enc = "cortex_m::asm::delay(60); cortex_m::asm::delay(60);\n";
+        let pwm = "pub fn enable() { cortex_m::asm::delay(SYS_CLK_HZ / 500); }\n";
+        let guards =
+            |cargo: &str| evaluate_rt_silicon_guards(cargo, clock, main_rs, adc, comp, enc, pwm);
+
+        assert!(guards("[profile.release]\nlto = \"thin\"\ncodegen-units = 1\n").is_empty());
+        let bad_cgu = guards("[profile.release]\nlto = \"thin\"\ncodegen-units = 16\n");
+        assert!(bad_cgu.iter().any(|h| h.contains("codegen-units = 16")));
+        let bad_lto = guards("[profile.release]\nlto = \"off\"\ncodegen-units = 1\n");
+        assert!(bad_lto.iter().any(|h| h.contains("lto = off")));
+        let bad_opt =
+            guards("[profile.release]\nlto = \"thin\"\ncodegen-units = 1\nopt-level = 1\n");
+        assert!(bad_opt.iter().any(|h| h.contains("opt-level = 1")));
+        let quoted_opt =
+            guards("[profile.release]\nlto = \"thin\"\ncodegen-units = 1\n\"opt-level\" = 1\n");
+        assert!(quoted_opt.iter().any(|h| h.contains("opt-level = 1")));
+
+        let spaced = guards("[ profile . release ]\nlto = \"thin\"\ncodegen-units = 1\n");
+        assert!(
+            spaced.is_empty(),
+            "spaced [profile.release] header must parse"
+        );
+
+        let base = "[profile.release]\nlto = \"thin\"\ncodegen-units = 1\n";
+        for cold in ["embassy-stm32", "algorithms", "defmt-rtt"] {
+            for spec in [cold.to_string(), format!("\"{cold}\"")] {
+                let allowed = guards(&format!(
+                    "{base}\n[profile.release.package.{spec}]\n\"opt-level\" = \"s\"\n"
+                ));
+                assert!(allowed.is_empty(), "cold package {spec} must pass");
+            }
+            let extra = guards(&format!(
+                "{base}\n[profile.release.package.{cold}]\nopt-level = \"s\"\ncodegen-units = 16\n"
+            ));
+            assert!(
+                extra.iter().any(|h| h.contains("codegen-units")),
+                "cold package {cold} forbids non-opt-level keys"
+            );
+        }
+        let empty_cold = guards(&format!("{base}\n[profile.release.package.algorithms]\n"));
+        assert!(empty_cold.is_empty(), "empty cold subtable must pass");
+        let empty_hot = guards(&format!("{base}\n[profile.release.package.bsp]\n"));
+        assert!(
+            empty_hot.iter().any(|h| h.contains("bsp")),
+            "empty non-whitelist subtable must fail"
+        );
+        for hot in ["mit-motor", "foc-fast-core", "motor-safety", "bsp"] {
+            let plain = guards(&format!(
+                "{base}\n[profile.release.package.{hot}]\nopt-level = 1\n"
+            ));
+            assert!(
+                plain.iter().any(|h| h.contains(hot)),
+                "hot package {hot} override must fail"
+            );
+            let quoted = guards(&format!(
+                "{base}\n[profile.release.package.\"{hot}\"]\n\"opt-level\" = \"s\"\n"
+            ));
+            assert!(
+                quoted.iter().any(|h| h.contains(hot)),
+                "quoted hot package {hot} override must fail"
+            );
+            let full = guards(&format!(
+                "{base}\n[profile.release.package.{hot}]\nopt-level = 3\n"
+            ));
+            assert!(
+                full.iter().any(|h| h.contains(hot)),
+                "non-whitelist {hot} must fail even at opt-level = 3"
+            );
+        }
+        for spec in ["\"bsp@0.1.0\"", "\"*\"", "\"https://github.com/foo/bar\""] {
+            let bad = guards(&format!(
+                "{base}\n[profile.release.package.{spec}]\nopt-level = 1\n"
+            ));
+            assert!(
+                bad.iter().any(|h| h.contains(spec.trim_matches('"'))),
+                "selector {spec} must fail"
+            );
+        }
+        let bsp_extra = guards(&format!(
+            "{base}\n[profile.release.package.bsp]\nopt-level = 3\ncodegen-units = 16\n"
+        ));
+        assert!(bsp_extra.iter().any(|h| h.contains("bsp")));
+        let spaced_pkg = guards(&format!(
+            "{base}\n[ profile.release.package.bsp ]\nopt-level = 1\n"
+        ));
+        assert!(spaced_pkg.iter().any(|h| h.contains("bsp")));
+        let dotted = guards(&format!("{base}package.bsp.opt-level = 1\n"));
+        assert!(dotted.iter().any(|h| h.contains("bsp")));
+        let missing = guards(&format!(
+            "{base}\n[profile.release.package.bsp]\ndebug = true\n"
+        ));
+        assert!(missing.iter().any(|h| h.contains("bsp")));
+
+        let inline_pkg = guards(&format!(
+            "{base}package = {{ bsp = {{ opt-level = 1 }} }}\n"
+        ));
+        assert!(!inline_pkg.is_empty(), "inline package table must fail");
+        let url_hash = guards(&format!(
+            "{base}\n[profile.release.package.path+file:///tmp/bsp#bsp]\nopt-level = 1\n"
+        ));
+        assert!(!url_hash.is_empty(), "unquoted # URL selector must fail");
+        let url_hash_quoted = guards(&format!(
+            "{base}\n[profile.release.package.\"path+file:///tmp/bsp#bsp\"]\nopt-level = 1\n"
+        ));
+        assert!(
+            !url_hash_quoted.is_empty(),
+            "quoted # URL selector must fail"
+        );
+        let profile_inline = guards(&format!(
+            "{base}\n[profile]\nrelease = {{ lto = \"thin\" }}\n"
+        ));
+        assert!(
+            !profile_inline.is_empty(),
+            "[profile] release inline must fail"
+        );
+        let build_override = guards(&format!(
+            "{base}\n[profile.release.build-override]\nopt-level = 1\n"
+        ));
+        assert!(!build_override.is_empty(), "build-override table must fail");
+        let malformed = guards(&format!("{base}\n[profile.release.package.bsp\n"));
+        assert!(
+            !malformed.is_empty(),
+            "malformed profile.release header must fail"
+        );
+        let root_profile = guards(
+            "profile.release.package = { bsp = { opt-level = 1 } }\n[profile.release]\nlto = \"thin\"\ncodegen-units = 1\n",
+        );
+        assert!(
+            !root_profile.is_empty(),
+            "root-level profile.release.package must fail"
+        );
+        let root_inline = guards(
+            "profile = { release = { lto = \"thin\" } }\n[profile.release]\nlto = \"thin\"\ncodegen-units = 1\n",
+        );
+        assert!(
+            !root_inline.is_empty(),
+            "root-level profile inline table must fail"
+        );
     }
 
     #[test]

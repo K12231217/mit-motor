@@ -229,9 +229,20 @@ impl Blackbox {
         };
         let mut hash = FNV_OFFSET_BASIS;
         for slot in self.slots.iter().take(written) {
-            hash = fnv1a_word(hash, slot.w0.load(Ordering::Relaxed));
-            hash = fnv1a_word(hash, slot.w1.load(Ordering::Relaxed));
-            hash = fnv1a_word(hash, slot.w2.load(Ordering::Relaxed));
+            for word in [
+                slot.w0.load(Ordering::Relaxed),
+                slot.w1.load(Ordering::Relaxed),
+                slot.w2.load(Ordering::Relaxed),
+            ] {
+                let mut shift = 0u32;
+                while shift < 32 {
+                    hash ^= (word >> shift) & 0xFF;
+                    hash = hash.wrapping_mul(FNV_PRIME);
+                    shift += 8;
+                }
+            }
+            // 冷路径：屏障阻止 LLVM 展开槽循环（不生成指令），把体积压在 ~0.5 KiB。
+            core::sync::atomic::compiler_fence(Ordering::Acquire);
         }
         hash
     }
