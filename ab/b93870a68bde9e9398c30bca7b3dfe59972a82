@@ -1,0 +1,18 @@
+software/sim-replay/examples/thesis_sim.rs
+  h_e11b342b44f5f6 1-874
+software/sim-replay/src/closed_loop.rs
+  h_e11b342b44f5f6 15,30-31,53-185,209-212,239-242,281-286,336-337,339,696,716,719,795-896,903-907,952,956-958,972-982,1052,1065,1071,1079,1089,1109-1113,1135-1157,1185,1229-1230,1232
+software/sim-replay/src/lib.rs
+  h_e11b342b44f5f6 21,36-38,41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "abb93870a68bde9e9398c30bca7b3dfe59972a82",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
