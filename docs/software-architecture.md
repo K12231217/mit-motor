@@ -417,7 +417,10 @@ RTIC 软件 dispatcher 列表为 `SPI2, SPI3, SPI4, I2C1_EV`。默认构型由 `
 当前固件把 `Supervisor::poll` 放在 `calib @2` 的 1 ms 节拍里：`TaskId::Current`
 心跳取自 `current @8` 发布的 TIM5 时间戳，`TaskId::Can` 心跳取自 `can @5` 的
 `CAN_BEAT_US`。停摆窗口 `SUPERVISOR_TASK_STALL_US = 20 × 50 µs`。
-单拍相位沿由 `calib` 侧新鲜度判据重播种，不当作任务死亡。
+`poll` 对 `TaskId::Current` 与 `TaskId::Can` 都先检查心跳：即使 `require_comm = false`，
+只要 `Current` 新鲜而 `Can` 落后超过 1000 µs（`>= 1001 µs`）仍会锁存 `TaskStalled(Can)`；
+`require_comm` 只门控 `CommTimeout`。因此 `hil-calib-rww` 不启动 `can @5` 时，由
+`calib @2` 在每拍 `poll` 前以本拍时间戳补喂 `TaskId::Can` 心跳，避免无通信误报。
 
 `calib @2` 单写 FSM 与 Supervisor，只有 Run 要求命令持续到达。普通命令须通过 TTL、
 会话下限和 FSM 检查才更新通信时间。Run 选择模式并绑定接受会话，后续 SetTarget
@@ -444,14 +447,17 @@ ACK，锁存路径才需要 `rearm_checked` 与 `SAFETY_INTERLOCK.rearm()`。
 
 默认构型在初始化时 `wake`，保持桥关断。运行期 `coast` 清 MOE、通道使能和 CCR，
 保留 nSLEEP 电平。`sleep` 再拉低 nSLEEP。`enable_outputs` 检查驱动已唤醒、nFAULT 高、
-BIF 和 AOE 均清零，不等待唤醒。互斥的 `hil-enable-zero` 与 `hil-open-loop` 仅在初始化
-检查后尝试 `enable`，不启动 CAN 任务，也不编入 CAN 闭环与恢复路径。
+BIF 和 AOE 均清零，不等待唤醒。互斥的 `hil-enable-zero`、`hil-open-loop` 与
+`hil-calib-rww` 仅在初始化检查后尝试 `enable`（仅前两者），不启动 CAN 任务，也不编入
+CAN 闭环与恢复路径；`hil-calib-rww` 另在编译期排除进入 Run 态的命令入口/授权路径
+（`Mode::Run` 仍作为状态字与比较值被引用）与所有功率桥使能（`enable_outputs` / MOE
+置位）路径，`calib @2` 以本拍时间戳喂 CAN 心跳，避免 `TaskStalled(Can)`。
 
 ### 6.1 启动标定与 bank 2 持久化
 
 `init` 通过 `service_calib` 读取双槽。`service_gate` 逐槽校验 v2 格式、CRC、板 UID、两态零偏和重建后的三相增益，在合格槽中取最大 `seq`，同序取 A。没有合格槽时沿用启动零位。选中槽的使能零偏与启动零位偏差超限时，关桥并锁存 `CalInvalid`。通过时用同一份标定初始化 `FastLoop`，经安全许可发布到 `CALIB_BANK`。`active_gen` 与 `promo_gen` 从 1 起步，首次 TLS 晋升用 2，与 Flash 序号独立。
 
-目前仅 `hil-calib-rww` 向 `monitor @1` 发出一次持久化请求，与两种开桥构型编译期互斥。任务清除并读回 MOE，确认断桥后由 `CalibStore` 规划非活动槽，同载荷跳过。BSP 擦写并校验后，任务再次读回，逐字节匹配计划才确认切槽。失败保留内存中的原活动槽，重启按实际槽内容重新选取。
+目前仅 `hil-calib-rww` 向 `monitor @1` 发出一次持久化请求，与两种开桥构型编译期互斥，且该构型编译期无进入 Run 态的命令入口/授权路径与运行期开桥路径。任务清除并读回 MOE，确认断桥后由 `CalibStore` 规划非活动槽，同载荷跳过。BSP 擦写并校验后，任务再次读回，逐字节匹配计划才确认切槽。失败保留内存中的原活动槽，重启按实际槽内容重新选取。
 
 ## 7. 段与保留区
 
