@@ -22,11 +22,15 @@ const CRATE_AUDIT_TARGET_DIR: &str = "target/audit-crate";
 const CRATE_STACK_TARGET_DIR: &str = "target/stack-crate";
 const ALLOWED_AUDIT_CRATES: [&str; 3] = ["foc-fast-core", "algorithms", "motor-safety"];
 const CRATE_QUOTA_PREFIXES: [&str; 3] = ["algorithms::", "foc_fast_core::", "motor_safety::"];
-/// Measured on fe3a1ee against the final Release ELF: only `Pwm::coast` has DWARF inline evidence;
-/// `Trace::dac_codes` and `Trace::freeze_level` are trimmed because the default firmware never
-/// calls them. All three still define symbols in the rlibs, so their size quotas stay enforced
-/// whenever emitted; requiring standalone presence in the firmware ELF would be a false FAIL.
-const ABSENT_FIRMWARE_QUOTA_PREFIXES: [&str; 3] = [
+/// Framework-dependent emission. `Adc::take_sample` is a one-line wrapper over the
+/// `#[inline(never)] take_sample_bounded` with no `inline(never)` of its own: Windows nightly emitted
+/// a standalone symbol, but Ubuntu stable rustc 1.100.1 inlined it into TIM1_UP_TIM16, whose
+/// 1684 B / 535 insns already include its cost. `Pwm::coast` has DWARF inline evidence;
+/// `Trace::dac_codes`/`Trace::freeze_level` are trimmed because the default firmware never calls
+/// them. All four still define rlib symbols, so their size quotas stay enforced whenever emitted;
+/// requiring standalone presence in the firmware ELF would be a false FAIL.
+const ABSENT_FIRMWARE_QUOTA_PREFIXES: [&str; 4] = [
+    "bsp::motor::bus_adc::Adc::take_sample",
     "bsp::motor::bus_pwm::Pwm::coast",
     "bsp::motor::service_trace::Trace::dac_codes",
     "bsp::motor::service_trace::Trace::freeze_level",
@@ -1950,9 +1954,10 @@ Idx Name             Size     VMA      LMA      Type
         assert_eq!(crate_quota_prefixes(&quotas, "foc-fast-core").len(), 1);
         let firmware = firmware_quota_prefixes(&quotas);
         let names: Vec<&str> = firmware.iter().map(|quota| quota.prefix.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["TIM1_UP_TIM16", "bsp::motor::bus_adc::Adc::take_sample"]
+        assert_eq!(names, vec!["TIM1_UP_TIM16"]);
+        assert!(
+            !names.contains(&"bsp::motor::bus_adc::Adc::take_sample"),
+            "take_sample is inlined into TIM1_UP_TIM16 on Ubuntu stable"
         );
         assert!(
             !names.contains(&"bsp::motor::bus_pwm::Pwm::coast"),
@@ -1976,10 +1981,14 @@ Idx Name             Size     VMA      LMA      Type
         ];
         assert!(firmware_quota_hits("firmware", &quotas, present.iter().copied()).is_empty());
 
-        let trimmed = ["TIM1_UP_TIM16"];
-        let hits = firmware_quota_hits("firmware", &quotas, trimmed.iter().copied());
+        let missing_isr = ["bsp::motor::bus_adc::Adc::take_sample::h0123456789abcdef"];
+        let hits = firmware_quota_hits("firmware", &quotas, missing_isr.iter().copied());
         assert_eq!(hits.len(), 1, "{hits:?}");
-        assert!(hits[0].contains("Adc::take_sample"), "{hits:?}");
+        assert!(hits[0].contains("TIM1_UP_TIM16"), "{hits:?}");
+        assert!(
+            !hits[0].contains("Adc::take_sample"),
+            "an inlined take_sample must not be demanded as a standalone symbol"
+        );
     }
 
     #[test]
