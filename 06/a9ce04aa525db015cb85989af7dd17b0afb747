@@ -1,0 +1,19 @@
+tools/can_host.py
+  s_3a35a8b4a31f8a::t_6f6db36ce8baf4 1-290
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "06a9ce04aa525db015cb85989af7dd17b0afb747",
+  "prompts": {},
+  "sessions": {
+    "s_3a35a8b4a31f8a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a273a5-e5c2-7bc3-ab26-6c01efc45601",
+        "model": "unknown"
+      },
+      "human_author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
