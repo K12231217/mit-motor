@@ -1,0 +1,24 @@
+software/bsp/Cargo.toml
+  h_e11b342b44f5f6 19
+software/firmware/Cargo.toml
+  h_e11b342b44f5f6 75,95-103
+software/firmware/memory.x
+  h_e11b342b44f5f6 63-71,78
+software/firmware/src/bin/trace/mod.rs
+  h_e11b342b44f5f6 232-245
+software/xtask/src/checks.rs
+  h_e11b342b44f5f6 516-721,732-738,741,743-748,751,753-777,865,971-1148
+software/xtask/src/elf_audit.rs
+  h_e11b342b44f5f6 30-31,241-247,1136-1246,1702-1705,1709-1778
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "19a8c3c51d7f944103aa607de081e30c791e8265",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
