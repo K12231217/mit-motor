@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::policy::{strip_rust_hash, Quotas};
+use crate::policy::{strip_rust_hash, Quotas, SymbolQuota};
 use crate::support::{capture, jarray, jobject, jstr};
 use crate::{cargo, elf_path, llvm_bin_dir, rustc_output, tool, FW};
 
@@ -21,6 +21,16 @@ const STACK_TARGET_SUBDIR: &str = "target/stack-sizes";
 const CRATE_AUDIT_TARGET_DIR: &str = "target/audit-crate";
 const CRATE_STACK_TARGET_DIR: &str = "target/stack-crate";
 const ALLOWED_AUDIT_CRATES: [&str; 3] = ["foc-fast-core", "algorithms", "motor-safety"];
+const CRATE_QUOTA_PREFIXES: [&str; 3] = ["algorithms::", "foc_fast_core::", "motor_safety::"];
+/// Measured on fe3a1ee against the final Release ELF: only `Pwm::coast` has DWARF inline evidence;
+/// `Trace::dac_codes` and `Trace::freeze_level` are trimmed because the default firmware never
+/// calls them. All three still define symbols in the rlibs, so their size quotas stay enforced
+/// whenever emitted; requiring standalone presence in the firmware ELF would be a false FAIL.
+const ABSENT_FIRMWARE_QUOTA_PREFIXES: [&str; 3] = [
+    "bsp::motor::bus_pwm::Pwm::coast",
+    "bsp::motor::service_trace::Trace::dac_codes",
+    "bsp::motor::service_trace::Trace::freeze_level",
+];
 const UNRESOLVED_VENEER_PREFIX: &str = "__ccmram_audit_unresolved_veneer_";
 
 const FLASH_BANK1_START: u64 = 0x0800_0000;
@@ -232,6 +242,13 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
             quota.extend(check_symbol_audit_quota(info, &quotas));
         }
     }
+    quota.extend(firmware_quota_hits(
+        "firmware",
+        &quotas,
+        paths
+            .keys()
+            .filter_map(|sym| graph.get(sym).map(|f| f.demangled.as_str())),
+    ));
     let mut layout = check_memory_placement(&graph, &paths);
     layout.extend(check_sincos_before_adc(&entry.disasm));
     layout.extend(check_vector_table(
@@ -365,6 +382,11 @@ fn run_crate_audit(pkg: &str, quotas: &Quotas, json_out: bool) -> Result<(), Str
             }
         }
     }
+    quota.extend(missing_quota_hits(
+        pkg,
+        &crate_quota_prefixes(quotas, pkg),
+        graph.values().map(|f| f.demangled.as_str()),
+    ));
     if !json_out {
         println!("Crate target audit ({pkg}, thumbv7em-none-eabihf --emit=obj)");
         println!("  obj       : {}", obj.display());
@@ -486,7 +508,13 @@ pub fn run_stack(args: &[String]) -> Result<(), String> {
     let paths = reachable_paths(&graph, ISR_ENTRY);
     let worst = worst_case_stack(&graph, &frame_sizes, ISR_ENTRY)?;
     let mut missing_frames = Vec::new();
-    let mut quota_hits = Vec::new();
+    let mut quota_hits = firmware_quota_hits(
+        "firmware",
+        &quotas,
+        paths
+            .keys()
+            .filter_map(|sym| graph.get(sym).map(|f| f.demangled.as_str())),
+    );
     for sym in paths.keys() {
         let label = graph
             .get(sym)
@@ -590,7 +618,11 @@ fn run_crate_stack(pkg: &str, limit: u64, quotas: &Quotas, json_out: bool) -> Re
 
     let mut worst_bytes = 0u64;
     let mut worst_path: Vec<String> = Vec::new();
-    let mut quota_hits = Vec::new();
+    let mut quota_hits = missing_quota_hits(
+        pkg,
+        &crate_quota_prefixes(quotas, pkg),
+        graph.values().map(|f| f.demangled.as_str()),
+    );
     for (sym, info) in &graph {
         if let Some(sz) = frame_sizes.get(sym) {
             quota_hits.extend(check_symbol_stack_quota(&info.demangled, *sz, quotas));
@@ -686,6 +718,55 @@ fn compile_crate_obj(
         return Err(format!("未生成目标对象 {}", obj_path.display()));
     }
     Ok(obj_path)
+}
+
+fn crate_quota_prefixes<'a>(quotas: &'a Quotas, pkg: &str) -> Vec<&'a SymbolQuota> {
+    let module = format!("{}::", pkg.replace('-', "_"));
+    quotas
+        .symbols
+        .iter()
+        .filter(|quota| quota.prefix.starts_with(&module))
+        .collect()
+}
+
+fn firmware_quota_prefixes(quotas: &Quotas) -> Vec<&SymbolQuota> {
+    quotas
+        .symbols
+        .iter()
+        .filter(|quota| {
+            !CRATE_QUOTA_PREFIXES
+                .iter()
+                .any(|prefix| quota.prefix.starts_with(prefix))
+                && !ABSENT_FIRMWARE_QUOTA_PREFIXES.contains(&quota.prefix.as_str())
+        })
+        .collect()
+}
+
+/// A renamed or moved quota symbol must fail the target instead of silently disabling its budget.
+fn firmware_quota_hits<'a>(
+    target: &str,
+    quotas: &Quotas,
+    emitted: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    missing_quota_hits(target, &firmware_quota_prefixes(quotas), emitted)
+}
+
+fn missing_quota_hits<'a>(
+    target: &str,
+    required: &[&SymbolQuota],
+    emitted: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let names: BTreeSet<&str> = emitted.map(strip_rust_hash).collect();
+    required
+        .iter()
+        .filter(|quota| !names.contains(quota.prefix.as_str()))
+        .map(|quota| {
+            format!(
+                "quota symbol `{}` 在 {target} 构建中没有发射符号（改名或移动会让配额静默失效）",
+                quota.prefix
+            )
+        })
+        .collect()
 }
 
 fn check_symbol_audit_quota(info: &FnInfo, quotas: &Quotas) -> Vec<String> {
@@ -1701,7 +1782,8 @@ mod tests {
     use super::{
         banned_symbol_reason, check_blackbox_layout, check_memory_placement,
         check_sincos_before_adc, check_symbol_audit_quota, check_symbol_stack_quota,
-        check_vector_table, parse_objdump_functions, parse_objdump_object, parse_stack_sizes,
+        check_vector_table, crate_quota_prefixes, firmware_quota_hits, firmware_quota_prefixes,
+        missing_quota_hits, parse_objdump_functions, parse_objdump_object, parse_stack_sizes,
         reachable_paths, sha256_hex, unresolved_veneers, worst_case_stack,
     };
     use crate::policy::Quotas;
@@ -1833,6 +1915,71 @@ Idx Name             Size     VMA      LMA      Type
             banned_symbol_reason("__aeabi_memcpy4", "__aeabi_memcpy4"),
             None
         );
+    }
+
+    #[test]
+    fn quota_presence_detects_renamed_or_moved_symbols() {
+        let quotas = Quotas::parse(
+            r#"{"isr_stack_limit_bytes": 256, "symbols": [
+                {"prefix": "algorithms::motor::service_gate::GainGate::step", "max_bytes": 4600},
+                {"prefix": "algorithms::joint::service_fsm::step", "max_bytes": 480},
+                {"prefix": "foc_fast_core::motor::chain_pid::Pi::update", "max_bytes": 160},
+                {"prefix": "TIM1_UP_TIM16", "max_bytes": 1800},
+                {"prefix": "bsp::motor::bus_adc::Adc::take_sample", "max_bytes": 360},
+                {"prefix": "bsp::motor::bus_pwm::Pwm::coast", "max_bytes": 96}
+            ]}"#,
+        )
+        .expect("quotas");
+
+        let algorithms = crate_quota_prefixes(&quotas, "algorithms");
+        assert_eq!(algorithms.len(), 2);
+        let emitted = [
+            "algorithms::joint::service_fsm::step::h0123456789abcdef",
+            "algorithms::motor::service_gate::GainGate::step::hfedcba9876543210",
+        ];
+        assert!(missing_quota_hits("algorithms", &algorithms, emitted.iter().copied()).is_empty());
+
+        let renamed = [
+            "algorithms::motor::service_gate::gain::GainGate::step::hfedcba9876543210",
+            "algorithms::joint::service_fsm::step::h0123456789abcdef",
+        ];
+        let hits = missing_quota_hits("algorithms", &algorithms, renamed.iter().copied());
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].contains("service_gate::GainGate::step"), "{hits:?}");
+
+        assert_eq!(crate_quota_prefixes(&quotas, "foc-fast-core").len(), 1);
+        let firmware = firmware_quota_prefixes(&quotas);
+        let names: Vec<&str> = firmware.iter().map(|quota| quota.prefix.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["TIM1_UP_TIM16", "bsp::motor::bus_adc::Adc::take_sample"]
+        );
+        assert!(
+            !names.contains(&"bsp::motor::bus_pwm::Pwm::coast"),
+            "inlined/trimmed BSP helpers must not be demanded as standalone symbols"
+        );
+    }
+
+    #[test]
+    fn firmware_stack_quota_presence_rejects_trimmed_required_symbol() {
+        let quotas = Quotas::parse(
+            r#"{"isr_stack_limit_bytes": 256, "symbols": [
+                {"prefix": "TIM1_UP_TIM16", "max_bytes": 1800, "max_stack_bytes": 160},
+                {"prefix": "bsp::motor::bus_adc::Adc::take_sample", "max_bytes": 360},
+                {"prefix": "bsp::motor::bus_pwm::Pwm::coast", "max_bytes": 96}
+            ]}"#,
+        )
+        .expect("quotas");
+        let present = [
+            "TIM1_UP_TIM16",
+            "bsp::motor::bus_adc::Adc::take_sample::h0123456789abcdef",
+        ];
+        assert!(firmware_quota_hits("firmware", &quotas, present.iter().copied()).is_empty());
+
+        let trimmed = ["TIM1_UP_TIM16"];
+        let hits = firmware_quota_hits("firmware", &quotas, trimmed.iter().copied());
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].contains("Adc::take_sample"), "{hits:?}");
     }
 
     #[test]

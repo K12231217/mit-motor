@@ -104,10 +104,7 @@ const REQUIRED_AGENTS_REFS: [&str; 5] = [
     ".agents/skills/mit-motor-governance/SKILL.md",
     "governance/policy.json",
 ];
-const BIN_FILES: [&str; 2] = [
-    "software/firmware/src/bin/main.rs",
-    "software/firmware/src/bin/trace/mod.rs",
-];
+const FIRMWARE_CARGO: &str = "software/firmware/Cargo.toml";
 
 pub fn run() -> Result<(), String> {
     report(
@@ -411,6 +408,7 @@ fn check_module_registry() -> CheckResult {
     let doc = read(Path::new(ARCH_DOC))?;
     let rows = parse_module_registry(&doc)?;
     let files = rust_files()?;
+    let autobins_off = autobins_disabled(&read(Path::new(FIRMWARE_CARGO))?);
     let mut hits = Vec::new();
     let mut ids = BTreeSet::new();
 
@@ -455,7 +453,7 @@ fn check_module_registry() -> CheckResult {
                 Err(e) => hits.push(format!("{}：无法扫描 {}：{e}", row.id, row.path)),
             }
         }
-        if !path_matches_id(&row.path, &row.id) {
+        if !path_matches_id(&row.path, &row.id, autobins_off) {
             hits.push(format!(
                 "{}：path 必须按 ID 放在 <crate>/src/<domain>/<role>[_<qualifier>]：{}",
                 row.id, row.path
@@ -470,13 +468,12 @@ fn check_module_registry() -> CheckResult {
             continue;
         }
         scanned += 1;
-        let mut matches = rows.iter().filter(|row| path_covered(&path, &row.path));
-        match (matches.next(), matches.next()) {
-            (Some(_), None) => {}
-            (None, _) => hits.push(format!(
+        match covering_rows(&path, &rows).as_slice() {
+            [_] => {}
+            [] => hits.push(format!(
                 "{path}：没有模块注册项（{ARCH_DOC} 的 module-registry 表）"
             )),
-            (Some(a), Some(b)) => hits.push(format!(
+            [a, b, ..] => hits.push(format!(
                 "{path}：被 {} 与 {} 同时覆盖（一个文件只能属于一个模块）",
                 a.id, b.id
             )),
@@ -595,7 +592,8 @@ fn valid_role_qualifier(part: &str) -> bool {
     })
 }
 
-/// A registry path covers `foo.rs` and `foo/**`.
+/// A registry path covers `foo.rs` and `foo/**`. Directory coverage is exact: `foo/mod.rs` never
+/// covers the sibling `foo.rs`, because Cargo would build both.
 fn path_covered(file: &str, prefix: &str) -> bool {
     match file.strip_prefix(prefix) {
         Some("") | Some(".rs") => true,
@@ -604,20 +602,39 @@ fn path_covered(file: &str, prefix: &str) -> bool {
     }
 }
 
-fn is_module_tree_file(path: &str) -> bool {
-    if path.contains("/src/bin/") {
-        return BIN_FILES.contains(&path);
+fn registry_path_covers(file: &str, row_path: &str) -> bool {
+    if path_covered(file, row_path) {
+        return true;
     }
-    path.ends_with("/src/lib.rs") || path.ends_with("/mod.rs")
+    let Some(dir) = row_path.strip_suffix("/mod.rs") else {
+        return false;
+    };
+    // A mod.rs header owns child modules only: `<name>.rs` and `<name>/main.rs` are separate
+    // Cargo binary targets, so they must be registered (and accepted) on their own.
+    file.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/') && rest != "/main.rs")
 }
 
-fn path_matches_id(path: &str, id: &str) -> bool {
+fn covering_rows<'a>(file: &str, rows: &'a [ModuleRow]) -> Vec<&'a ModuleRow> {
+    rows.iter()
+        .filter(|row| registry_path_covers(file, &row.path))
+        .collect()
+}
+
+fn is_module_tree_file(path: &str) -> bool {
+    !path.contains("/src/bin/") && (path.ends_with("/src/lib.rs") || path.ends_with("/mod.rs"))
+}
+
+fn path_matches_id(path: &str, id: &str, autobins_off: bool) -> bool {
     let parts: Vec<&str> = id.split('.').collect();
     if parts.len() != 3 || !layer_matches(path, parts[0]) {
         return false;
     }
     if is_module_tree_file(path) {
         return true;
+    }
+    if path.starts_with("software/firmware/src/bin/") {
+        return parts[0] == "app" && bin_path_allowed(path, autobins_off);
     }
     let Some((_, after_src)) = path.split_once("/src/") else {
         return false;
@@ -626,6 +643,68 @@ fn path_matches_id(path: &str, id: &str) -> bool {
     after_src == suffix
         || after_src == format!("{suffix}.rs")
         || after_src.starts_with(&format!("{suffix}/"))
+}
+
+/// Standard Rust `src/bin` layouts. `mod.rs` is the module header; the other file forms need
+/// `autobins = false` because Cargo would otherwise auto-discover a second binary and change the
+/// ELF under audit. `main.rs` stays the single firmware entry point: any nested `main.rs` is a
+/// Cargo bin target, and this workspace has no explicit `[[bin]]` configuration for one.
+fn bin_path_allowed(path: &str, autobins_off: bool) -> bool {
+    let Some(rest) = path.strip_prefix("software/firmware/src/bin/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        ["main.rs"] => true,
+        [_dir, "main.rs"] => false,
+        [file] => autobins_off && file.strip_suffix(".rs").is_some_and(module_segment),
+        [dir, "mod.rs"] => module_segment(dir),
+        [dir, rest @ ..] => {
+            autobins_off
+                && !rest.is_empty()
+                && rest
+                    .last()
+                    .is_some_and(|file| file.strip_suffix(".rs").is_some_and(module_segment))
+                && rest.iter().all(|segment| {
+                    segment
+                        .strip_suffix(".rs")
+                        .map_or_else(|| module_segment(segment), module_segment)
+                })
+                && module_segment(dir)
+        }
+        _ => false,
+    }
+}
+
+fn module_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// `autobins = false` inside `[package]` (line-level; Cargo only accepts it there).
+fn autobins_disabled(cargo_toml: &str) -> bool {
+    let mut in_package = false;
+    for raw in cargo_toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            in_package = header.trim() == "package";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "autobins" && value.trim() == "false" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn layer_matches(path: &str, layer: &str) -> bool {
@@ -959,8 +1038,9 @@ fn parse_agents_gate_commands(agents_md: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_md_links, has_drive_path, normalize_rel_path, parse_agents_gate_commands,
-        parse_module_registry, scan_comment_source, todo_state, REGISTRY_END, REGISTRY_START,
+        autobins_disabled, bin_path_allowed, covering_rows, extract_md_links, has_drive_path,
+        normalize_rel_path, parse_agents_gate_commands, parse_module_registry, path_matches_id,
+        scan_comment_source, todo_state, valid_module_id, ModuleRow, REGISTRY_END, REGISTRY_START,
     };
 
     fn doc(rows: &str) -> String {
@@ -973,6 +1053,10 @@ mod tests {
         out
     }
 
+    fn is_bin_tree_file(path: &str) -> bool {
+        super::is_module_tree_file(path)
+    }
+
     #[test]
     fn registry_rows_need_five_columns() {
         let ok = doc("| `lib.motor.chain_pid` | `software/algorithms/src/motor/chain_pid.rs` | `current @8` | impl | PI |");
@@ -983,6 +1067,138 @@ mod tests {
         );
         let bad = doc("| `lib.motor.chain_pid` | `software/algorithms/src/motor/chain_pid.rs` | `current @8` | PI |");
         assert!(parse_module_registry(&bad).is_err());
+    }
+
+    fn row(id: &str, path: &str) -> ModuleRow {
+        ModuleRow {
+            id: id.to_string(),
+            path: path.to_string(),
+            owner: "bringup".to_string(),
+            state: "impl".to_string(),
+            contract: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn bin_module_registry_accepts_standard_rust_layouts() {
+        assert!(valid_module_id("app.motor.service_diagnostics"));
+        assert!(!valid_module_id("app.motor.handler"));
+
+        let mod_rs = "software/firmware/src/bin/diagnostics/mod.rs";
+        assert!(!is_bin_tree_file(mod_rs));
+        assert!(path_matches_id(
+            mod_rs,
+            "app.motor.service_diagnostics",
+            false
+        ));
+        assert!(path_matches_id(
+            "software/firmware/src/bin/main.rs",
+            "app.motor.task_bringup",
+            false
+        ));
+        assert!(path_matches_id(
+            "software/firmware/src/bin/trace/mod.rs",
+            "app.motor.service_trace",
+            false
+        ));
+        assert!(
+            !path_matches_id(mod_rs, "lib.motor.service_diagnostics", false),
+            "bin modules live in the app layer"
+        );
+
+        let flat = "software/firmware/src/bin/diagnostics.rs";
+        assert!(!bin_path_allowed(flat, false));
+        assert!(bin_path_allowed(flat, true));
+        assert!(path_matches_id(flat, "app.motor.service_diagnostics", true));
+        assert!(!path_matches_id(
+            flat,
+            "app.motor.service_diagnostics",
+            false
+        ));
+        assert!(path_matches_id(
+            "software/firmware/src/bin/diagnostics/helper.rs",
+            "app.motor.service_diagnostics",
+            true
+        ));
+        assert!(!path_matches_id(
+            "software/firmware/src/bin/diagnostics/helper.rs",
+            "app.motor.service_diagnostics",
+            false
+        ));
+        assert!(
+            !bin_path_allowed("software/firmware/src/bin/diagnostics/main.rs", false),
+            "a nested main.rs is an extra Cargo bin target"
+        );
+        assert!(
+            !bin_path_allowed("software/firmware/src/bin/diagnostics/main.rs", true),
+            "no explicit [[bin]] configuration exists for a nested main.rs"
+        );
+        assert!(!path_matches_id(
+            "software/firmware/src/bin/diagnostics/main.rs",
+            "app.motor.service_diagnostics",
+            true
+        ));
+        assert!(!bin_path_allowed(
+            "software/firmware/src/bin/Bad-Name.rs",
+            true
+        ));
+        assert!(!bin_path_allowed(
+            "software/contracts/src/bin/diagnostics.rs",
+            true
+        ));
+
+        assert!(autobins_disabled(
+            "[package]\nname = \"mit-motor\"\nautobins = false\n"
+        ));
+        assert!(autobins_disabled("[package]\nautobins=false # off\n"));
+        assert!(!autobins_disabled("[package]\nname = \"mit-motor\"\n"));
+        assert!(!autobins_disabled("[dependencies]\nautobins = false\n"));
+    }
+
+    fn trace_rows() -> Vec<ModuleRow> {
+        vec![row(
+            "app.motor.service_diagnostics",
+            "software/firmware/src/bin/trace/mod.rs",
+        )]
+    }
+
+    #[test]
+    fn bin_module_registry_rejects_unregistered_files() {
+        let rows = trace_rows();
+        assert_eq!(
+            covering_rows("software/firmware/src/bin/trace/mod.rs", &rows).len(),
+            1
+        );
+        assert_eq!(
+            covering_rows("software/firmware/src/bin/trace/helper.rs", &rows).len(),
+            1,
+            "a registered mod.rs header owns its child modules"
+        );
+        assert!(
+            covering_rows("software/firmware/src/bin/rogue.rs", &rows).is_empty(),
+            "any src/bin file without a registration row must FAIL coverage"
+        );
+        assert!(!valid_module_id("app.motor.manager"));
+    }
+
+    #[test]
+    fn bin_module_registry_does_not_cover_sibling_rs_bin() {
+        assert!(
+            covering_rows("software/firmware/src/bin/trace.rs", &trace_rows()).is_empty(),
+            "trace/mod.rs must not cover the sibling trace.rs Cargo bin target"
+        );
+    }
+
+    #[test]
+    fn bin_module_registry_does_not_cover_nested_main_bin() {
+        assert!(
+            covering_rows("software/firmware/src/bin/trace/main.rs", &trace_rows()).is_empty(),
+            "trace/mod.rs must not cover trace/main.rs, an auto-discovered Cargo bin"
+        );
+        assert!(
+            !bin_path_allowed("software/firmware/src/bin/trace/main.rs", true),
+            "a nested main.rs is an extra Cargo bin target even with autobins = false"
+        );
     }
 
     #[test]
