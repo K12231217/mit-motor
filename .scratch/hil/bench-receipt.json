@@ -1,15 +1,15 @@
 {
-  "git_head": "85e12c010778316e16fb2b1527fe6f2825b75a4e",
+  "git_head": "e5fc62e2d7d29858e23c1911efb3573079f452ec",
   "mode": "safe-off",
-  "elf_sha256": "b588b79e345e265b",
+  "elf_sha256": "abd54db2744addb8",
   "pass": true,
-  "timestamp_utc": 1797239555,
+  "timestamp_utc": 1797250645,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-  "isr_last": 1153,
-  "isr_max": 1389,
+  "isr_last": 1135,
+  "isr_max": 1370,
   "isr_overruns": 0,
   "isr_budget": 4250,
   "isr_count": 20004,
@@ -18,5 +18,5 @@
   "calib_steps": 19994,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/fix-rww-defect-b/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/fw-phase1-cold/.scratch/hil/bench.log"
 }
