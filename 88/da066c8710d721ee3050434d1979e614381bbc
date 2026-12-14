@@ -1,0 +1,14 @@
+software/xtask/src/elf_audit.rs
+  h_e11b342b44f5f6 25-33,1957-1960,1984-1985,1987-1991
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "88da066c8710d721ee3050434d1979e614381bbc",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
