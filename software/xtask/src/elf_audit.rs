@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::policy::{strip_rust_hash, Quotas, SymbolQuota};
+use crate::policy::{normalize_demangled_symbol, strip_rust_hash, Quotas, SymbolQuota};
 use crate::support::{capture, jarray, jobject, jstr};
 use crate::{cargo, elf_path, llvm_bin_dir, rustc_output, tool, FW};
 
@@ -22,15 +22,11 @@ const CRATE_AUDIT_TARGET_DIR: &str = "target/audit-crate";
 const CRATE_STACK_TARGET_DIR: &str = "target/stack-crate";
 const ALLOWED_AUDIT_CRATES: [&str; 3] = ["foc-fast-core", "algorithms", "motor-safety"];
 const CRATE_QUOTA_PREFIXES: [&str; 3] = ["algorithms::", "foc_fast_core::", "motor_safety::"];
-/// Framework-dependent emission. `Adc::take_sample` is a one-line wrapper over the
-/// `#[inline(never)] take_sample_bounded` with no `inline(never)` of its own: Windows nightly emitted
-/// a standalone symbol, but Ubuntu stable rustc 1.100.1 inlined it into TIM1_UP_TIM16, whose
-/// 1684 B / 535 insns already include its cost. `Pwm::coast` has DWARF inline evidence;
-/// `Trace::dac_codes`/`Trace::freeze_level` are trimmed because the default firmware never calls
-/// them. All four still define rlib symbols, so their size quotas stay enforced whenever emitted;
-/// requiring standalone presence in the firmware ELF would be a false FAIL.
-const ABSENT_FIRMWARE_QUOTA_PREFIXES: [&str; 4] = [
-    "bsp::motor::bus_adc::Adc::take_sample",
+/// Measured on fe3a1ee against the final Release ELF: only `Pwm::coast` has DWARF inline evidence;
+/// `Trace::dac_codes` and `Trace::freeze_level` are trimmed because the default firmware never
+/// calls them. All three still define symbols in the rlibs, so their size quotas stay enforced
+/// whenever emitted; requiring standalone presence in the firmware ELF would be a false FAIL.
+const ABSENT_FIRMWARE_QUOTA_PREFIXES: [&str; 3] = [
     "bsp::motor::bus_pwm::Pwm::coast",
     "bsp::motor::service_trace::Trace::dac_codes",
     "bsp::motor::service_trace::Trace::freeze_level",
@@ -760,7 +756,9 @@ fn missing_quota_hits<'a>(
     required: &[&SymbolQuota],
     emitted: impl Iterator<Item = &'a str>,
 ) -> Vec<String> {
-    let names: BTreeSet<&str> = emitted.map(strip_rust_hash).collect();
+    let names: BTreeSet<String> = emitted
+        .map(|sym| normalize_demangled_symbol(sym).into_owned())
+        .collect();
     required
         .iter()
         .filter(|quota| !names.contains(quota.prefix.as_str()))
@@ -1939,25 +1937,39 @@ Idx Name             Size     VMA      LMA      Type
         assert_eq!(algorithms.len(), 2);
         let emitted = [
             "algorithms::joint::service_fsm::step::h0123456789abcdef",
-            "algorithms::motor::service_gate::GainGate::step::hfedcba9876543210",
+            "<algorithms::motor::service_gate::GainGate>::step",
         ];
         assert!(missing_quota_hits("algorithms", &algorithms, emitted.iter().copied()).is_empty());
 
         let renamed = [
-            "algorithms::motor::service_gate::gain::GainGate::step::hfedcba9876543210",
             "algorithms::joint::service_fsm::step::h0123456789abcdef",
+            "<algorithms::motor::service_gate::gain::GainGate>::step",
         ];
         let hits = missing_quota_hits("algorithms", &algorithms, renamed.iter().copied());
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].contains("service_gate::GainGate::step"), "{hits:?}");
 
+        let trait_impl = [
+            "algorithms::joint::service_fsm::step",
+            "<algorithms::motor::service_gate::GainGate as core::ops::Deref>::step",
+        ];
+        let hits = missing_quota_hits("algorithms", &algorithms, trait_impl.iter().copied());
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(
+            hits[0].contains("service_gate::GainGate::step"),
+            "a trait impl must not be flattened into the inherent quota name: {hits:?}"
+        );
+
         assert_eq!(crate_quota_prefixes(&quotas, "foc-fast-core").len(), 1);
         let firmware = firmware_quota_prefixes(&quotas);
         let names: Vec<&str> = firmware.iter().map(|quota| quota.prefix.as_str()).collect();
-        assert_eq!(names, vec!["TIM1_UP_TIM16"]);
+        assert_eq!(
+            names,
+            vec!["TIM1_UP_TIM16", "bsp::motor::bus_adc::Adc::take_sample"]
+        );
         assert!(
-            !names.contains(&"bsp::motor::bus_adc::Adc::take_sample"),
-            "take_sample is inlined into TIM1_UP_TIM16 on Ubuntu stable"
+            names.contains(&"bsp::motor::bus_adc::Adc::take_sample"),
+            "take_sample is an emitted inherent method, not an absent helper"
         );
         assert!(
             !names.contains(&"bsp::motor::bus_pwm::Pwm::coast"),
@@ -1975,19 +1987,20 @@ Idx Name             Size     VMA      LMA      Type
             ]}"#,
         )
         .expect("quotas");
-        let present = [
-            "TIM1_UP_TIM16",
-            "bsp::motor::bus_adc::Adc::take_sample::h0123456789abcdef",
-        ];
+        let present = ["TIM1_UP_TIM16", "<bsp::motor::bus_adc::Adc>::take_sample"];
         assert!(firmware_quota_hits("firmware", &quotas, present.iter().copied()).is_empty());
 
-        let missing_isr = ["bsp::motor::bus_adc::Adc::take_sample::h0123456789abcdef"];
+        let missing_isr = ["<bsp::motor::bus_adc::Adc>::take_sample"];
         let hits = firmware_quota_hits("firmware", &quotas, missing_isr.iter().copied());
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].contains("TIM1_UP_TIM16"), "{hits:?}");
+
+        let missing_adc = ["TIM1_UP_TIM16"];
+        let hits = firmware_quota_hits("firmware", &quotas, missing_adc.iter().copied());
+        assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(
-            !hits[0].contains("Adc::take_sample"),
-            "an inlined take_sample must not be demanded as a standalone symbol"
+            hits[0].contains("Adc::take_sample"),
+            "v0 take_sample must satisfy the same required-presence check: {hits:?}"
         );
     }
 
