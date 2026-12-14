@@ -1,9 +1,9 @@
 {
-  "git_head": "19a8c3c51d7f944103aa607de081e30c791e8265",
+  "git_head": "ff60c2fe4c59191526c48fc503240daf1977e066",
   "mode": "safe-off",
-  "elf_sha256": "7ec5398727f12032",
+  "elf_sha256": "ab1a1c3e3393251e",
   "pass": true,
-  "timestamp_utc": 1797227571,
+  "timestamp_utc": 1797234890,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
@@ -18,5 +18,5 @@
   "calib_steps": 19994,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/fix-p1-flash-slim/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/fix-can-standby-fb/.scratch/hil/bench.log"
 }
