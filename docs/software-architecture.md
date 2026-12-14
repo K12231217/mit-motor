@@ -37,6 +37,8 @@
 
 - **唯一 owner**：有可变状态的模块只能有一个写者；其他模块通过 `Snapshot` / 有界队列读，
   或只拿不可变引用。出现第二个写者就拆模块或改 role，不许“两边都写一点”。
+  例外仅限跨任务握手布尔/序号槽（`ipc` 的 `MIN_SESSION`、`REARM_REQ`、`RAW_HEALTH_OK`），
+  其写者与并发契约必须登记在 §1.2 的 contract 列。
 - **一份契约**：公共头/注册表的 `contract` 列写该模块对外承诺的不变量（单写者、输出边界、
   单位、失败语义）。契约不写实现细节。
 - **推导顺序**：先答 layer → domain → role → owner，再拼 ID；ID 已存在就是同一个模块，
@@ -56,6 +58,8 @@ Rust 路径相对 `software/`。先按职责选行，再查 §1.2 的 owner 与 
 | 安全锁存与授权 | `motor-safety/src/motor/service_safety.rs` | `current` 判原始故障，`calib` 持许可发布 | 业务，`audit`、`stack` |
 | 外设与寄存器 | `bsp/src/<domain>/bus_*` | §4 的外设 owner | Tier-1 冻结，交 Owner |
 | RTIC 任务与资源装配 | `firmware/src/bin/main.rs` | `init` 分配，§6 各任务单写 | 业务，`arch`、`tier` |
+| 跨任务槽、队列与握手 | `firmware/src/bin/ipc/mod.rs` | 逐槽单写者；握手槽见 §1.2 | 业务，`arch`、`audit` |
+| 应用层冷路径逻辑 | `firmware/src/bin/{calibration,diagnostics,hil}/mod.rs` | owner 见 §1.2 | 业务，`arch` |
 | Rust 主机仿真 | `sim-replay/src/` | 仿真实例持有状态 | 注册表外，`test` |
 | Oracle 测试 | 模块内 `tests.rs`，跨库回放归 `sim-replay/tests/tests.rs` | Adjudicator | Tier-2，`test`；`physics_anchors.rs` 为 Tier-1 |
 | MATLAB 开关模型 | 仓库根 `simulation/scripts/build_switch_drive.m`，工况归 `run_switch_cases.m` | 模型维护者 | 注册表外，黄金 CSV 用主机回放复核 |
@@ -123,6 +127,10 @@ H6 检查这张表：每个源码文件恰好被一个 path 覆盖、ID 唯一�
 | `lib.joint.service_user` | `software/algorithms/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `app.motor.task_bringup` | `software/firmware/src/bin/main.rs` | `bringup` | impl | RTIC 装配与任务入口；默认关断，HIL 边界见 §6 |
 | `app.motor.service_trace` | `software/firmware/src/bin/trace/mod.rs` | `current @8` | impl | `RawTraceFrame` 黑匣子；`current` 写槽，冻结与封存分工见 §3.4 |
+| `app.joint.protocol_ipc` | `software/firmware/src/bin/ipc/mod.rs` | `current @8 与 calib @2` | impl | 句柄式访问跨任务 seqlock 快照、有界队列与原子槽；`MIN_SESSION` 由 `calib @2` 与 `can @5` 双写，`REARM_REQ`/`RAW_HEALTH_OK` 由 `current @8` 与 `calib @2` 双写，其余槽单写者；队列满即丢并计数 |
+| `app.motor.service_calibration` | `software/firmware/src/bin/calibration/mod.rs` | `monitor @1` | impl | 启动 A/B 槽选择与装载（`init` 调用一次）、bank 2 受控写盘；写前断桥，回读确认；sleep 零偏与故障码只经本模块窄接口 |
+| `app.joint.service_diagnostics` | `software/firmware/src/bin/diagnostics/mod.rs` | `monitor @1` | impl | 每个计数器单写者（`current`/`calib`/`ctrl`/`can` 各自记录），`monitor` 只读汇总与黑匣子播报；不回灌控制 |
+| `app.motor.service_hil` | `software/firmware/src/bin/hil/mod.rs` | `current @8` | impl | 默认构型为空模块；`hil-open-loop` 下 `current` 记极值/尖峰、`calib` 记增益与 TLS 状态、`monitor` 报告 |
 <!-- module-registry:end -->
 
 ## 2. 工作区与文件树
@@ -247,7 +255,11 @@ software/app/                  # 装配（包名 app，bin）[未建]
   src/motor/task_telemetry.rs  #   prio 5：遥测
 
 software/firmware/               # 现有固件（独立 workspace，单 bin main；app 层未建前的宿位）
-  src/bin/main.rs       #   20 kHz current task + 初始化装配 + RTT 监视（HIL 已过）
+  src/bin/main.rs       #   RTIC Composition Root：init 装配 + 五任务入口 + 20 kHz 热核
+  src/bin/ipc/mod.rs    #   跨任务队列、seqlock 快照、原子槽与握手（私有槽 + 访问器）
+  src/bin/calibration/mod.rs # bank 2 启动装载与受控持久化（`monitor @1`）
+  src/bin/diagnostics/mod.rs # 遥测计数与黑匣子播报（`monitor @1`）
+  src/bin/hil/mod.rs    #   `hil-*` 开环统计与报告；默认构型为空的模块
   src/bin/trace/mod.rs  #   RawTraceFrame 黑匣子，布局见 §7
 ```
 
@@ -348,6 +360,9 @@ pub const TRC_Q: usize = 8;
 
 `firmware/src/bin/main.rs` 的 `init` 装配 BSP 资源并按 RTIC 任务移交。`Board` 仍为 scaffold。
 固件调用 BSP 搬运原始数据，向 `algorithms` 传定长值和算法状态。后者仅依赖 `contracts` 与 `foc-fast-core`，不持有板级资源。
+应用层冷路径按职责分模块：`ipc` 持跨任务队列/快照/原子槽并以访问器收口，`calibration` 持
+bank 2 装载与持久化，`diagnostics` 汇总遥测，`hil` 在默认构型为空、只在 `hil-*` 构型有实现；
+RTIC 任务入口与 20 kHz 热核留在 `main.rs`。
 
 ### 3.4 诊断通道（ADR-16）
 
@@ -407,7 +422,7 @@ pub const TRC_Q: usize = 8;
 | 5 | `can` | 软件 dispatcher | 1 ms 绝对定时 | 每拍最多读三帧，活动会话尝试发送 FB 和 FB_DIAG |
 | 4 | `ctrl` | 软件 dispatcher | 500 µs（2 kHz） | SPI1 读帧 + 帧判据 + 速度 + MIT；单写编码器快照，MIT 结果未接入目标 |
 | 2 | `calib` | 软件 dispatcher | 1 ms 绝对定时 | TLS SVD/状态机/监督器；剩余预算 |
-| 1 | `monitor` | 软件 dispatcher | 慢速 | 诊断读取与待封存检查 |
+| 1 | `monitor` | 软件 dispatcher | 慢速 | 委托 `calibration` 持久化与 `diagnostics` 摘要 |
 
 RTIC 软件 dispatcher 列表为 `SPI2, SPI3, SPI4, I2C1_EV`。默认构型由 `can @5` 独占
 `bus_can`，轮询包含 bus-off 恢复。无活动桥会话时静默，发送忙只计数。
