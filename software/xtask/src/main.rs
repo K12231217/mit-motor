@@ -82,7 +82,7 @@ pub(crate) const WORKSPACES: [Workspace; 4] = [
     },
 ];
 
-/// Gate subcommands promised by `AGENTS.md` §2 (H7 compares both sides).
+/// Gate subcommands exposed by `cargo xtask help` (unit-tested against `HELP`).
 pub(crate) const GATE_COMMANDS: [&str; 15] = [
     "verify",
     "sandbox-check",
@@ -223,9 +223,7 @@ fn verify(rest: &[String]) -> Result<(), TaskError> {
     Ok(())
 }
 
-fn help() {
-    println!(
-        "\
+const HELP: &str = "\
 usage: cargo xtask <command> [args]
 
   verify [tier-args]          all gates: fmt-check, check, clippy, rel, size, test, doc, arch,
@@ -246,15 +244,21 @@ usage: cargo xtask <command> [args]
                               banned symbols, indirect calls, quotas (release ELF or crate obj)
   stack [--crate <c>] [--max-bytes <N>] [--json]
                               -Z emit-stack-sizes worst-case chain and per-symbol quotas
-  hygiene                     H2 TODO(owner, trigger), H4 file tree, H5 comments, H6 registry,
-                              H7 control-doc links/command sync, H8 iron plates
+  hygiene                     H2 TODO(owner, trigger), H5 comments, H6 registry, H7 control docs,
+                              H8 iron plates, H9 single pin-table source
   tier [base] [--committed-only]
                               H3 hardware-linked Tier B bound to structured bench-receipt.json
   bench | hil-bench [--enable-zero] [--max-cycles <N>] [--timeout-secs <S>] [--lock-wait-secs <S>]
                               guarded real-board bench -> .scratch/hil/bench-receipt.json
   flash | rtt | recover [--no-reset] | hil [--enable-zero] [--secs <N>] | dac <1|2> <code>
-                              guarded probe-rs hardware access (board mutex + role check)"
-    );
+                              guarded probe-rs hardware access (board mutex + role check)";
+
+fn help() {
+    debug_assert!(GATE_COMMANDS.iter().all(|command| {
+        HELP.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .any(|token| token == *command)
+    }));
+    println!("{HELP}");
 }
 
 pub(crate) fn cargo(args: &[&str]) -> Result<(), String> {
@@ -756,7 +760,7 @@ fn hil(args: &[String]) -> Result<(), TaskError> {
         }
         i += 1;
     }
-    println!("HIL bench card (fixed test points, docs/instrumentation.md):");
+    println!("HIL bench card (fixed test points):");
     println!("  CH1 PA4/TP1  DAC1_OUT1 residual     0 A = 1.25 V (VREF+ = 2.5 V)");
     println!("  CH2 PA5/TP2  DAC1_OUT2 freeze       0 V normal / 2.49 V frozen");
     println!("  CH3 PB6      TP_SYNC_LOOP           20 kHz ISR envelope");
@@ -953,4 +957,20 @@ fn group(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GATE_COMMANDS, HELP};
+
+    #[test]
+    fn help_lists_every_gate_command() {
+        for command in GATE_COMMANDS {
+            assert!(
+                HELP.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .any(|token| token == command),
+                "HELP missing gate command `{command}`"
+            );
+        }
+    }
 }

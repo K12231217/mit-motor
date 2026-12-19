@@ -34,12 +34,12 @@
     {
       "symbol": "PWM_DEADTIME_NS",
       "code_file": "software/contracts/src/motor/config_hw.rs",
-      "value": "500",
+      "value": "200",
       "unit": "ns",
       "source_kind": "DATASHEET",
-      "primary_ref": "MP6540HGU-A-Z datasheet t_d; HR-302 recommends 200-500 ns, upper bound selected (ADR-20)",
+      "primary_ref": "MP6540HGU-A-Z datasheet t_d (t_rise ~73 ns, t_fall ~75 ns); HR-302 recommends 200-500 ns; ADR-20 selects 200 ns",
       "status": "VERIFIED",
-      "notes": "E6 LA measurement deferred by ADR-20; compile-time assert bounds 200..=500 ns."
+      "notes": "E6 large-current switching-edge scope measurement remains open; compile-time assert bounds 200..=500 ns."
     },
     {
       "symbol": "LOW_SIDE_T_SET_NS",
@@ -139,7 +139,7 @@
       "value": "5.16",
       "unit": "ohm",
       "source_kind": "DERIVED",
-      "primary_ref": "WK4310H manufacturer spec phase-to-phase R = 10.32 ohm; star / 2 (docs/motor-wk4310h.md 2)",
+      "primary_ref": "WK4310H manufacturer spec phase-to-phase R = 10.32 ohm; star / 2",
       "status": "VERIFIED",
       "notes": "Per-phase value assumed from star connection with phase-to-phase measurement."
     },
@@ -149,7 +149,7 @@
       "value": "0.00238",
       "unit": "H",
       "source_kind": "DERIVED",
-      "primary_ref": "WK4310H manufacturer spec phase-to-phase L = 4.76 mH; star / 2 (docs/motor-wk4310h.md 2)",
+      "primary_ref": "WK4310H manufacturer spec phase-to-phase L = 4.76 mH; star / 2",
       "status": "VERIFIED",
       "notes": "Mutual inductance ignored; LCR per-phase re-measurement is the documented fallback."
     },
@@ -159,7 +159,7 @@
       "value": "14",
       "unit": "pairs",
       "source_kind": "DATASHEET",
-      "primary_ref": "WK4310H manufacturer spec: 14 pole pairs (docs/motor-wk4310h.md 2)",
+      "primary_ref": "WK4310H manufacturer spec: 14 pole pairs",
       "status": "VERIFIED",
       "notes": "Drives electrical angle and blind-push bounds in config_policy.rs."
     },
@@ -169,7 +169,7 @@
       "value": "0.010952",
       "unit": "Wb",
       "source_kind": "DERIVED",
-      "primary_ref": "psi = Kt / (1.5 * p) = 0.23 / (1.5 * 14) from WK4310H nameplate Kt (docs/motor-wk4310h.md 4)",
+      "primary_ref": "psi = Kt / (1.5 * p) = 0.23 / (1.5 * 14) from WK4310H nameplate Kt",
       "status": "VERIFIED",
       "notes": "Nameplate Kt chosen over 60/(2*pi*Kv) which differs by about 3.5 %."
     },
@@ -179,7 +179,7 @@
       "value": "0.0000161",
       "unit": "kg*m^2",
       "source_kind": "DATASHEET",
-      "primary_ref": "WK4310H manufacturer spec rotor inertia 161 g*cm^2 = 1.61e-5 kg*m^2 (docs/motor-wk4310h.md 3)",
+      "primary_ref": "WK4310H manufacturer spec rotor inertia 161 g*cm^2 = 1.61e-5 kg*m^2",
       "status": "VERIFIED",
       "notes": "Unit conversion only."
     },

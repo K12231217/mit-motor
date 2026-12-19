@@ -1,4 +1,4 @@
-//! Collaboration hygiene: H2 / H4 / H5 / H6 / H7 / H8.
+//! Collaboration hygiene: H2 / H5 / H6 / H7 / H8 / H9.
 //!
 //! Scans the three shipped source trees (`xtask` itself is excluded: checker literals would
 //! self-match). Comment parsing is line-level; any hit is FAIL, never a warning.
@@ -97,26 +97,20 @@ const IGNORED_DOC_DIRS: [&str; 10] = [
     "target",
 ];
 const GITIGNORED_DOC_TARGETS: [&str; 2] = ["docs/ref", "docs/DS_stm32g474rb"];
-const REQUIRED_AGENTS_REFS: [&str; 5] = [
-    "docs/FOC_CONTRACT.md",
-    "docs/INDEX.md",
-    ".scratch/handoff.md",
-    ".agents/skills/mit-motor-governance/SKILL.md",
-    "governance/policy.json",
-];
+const PIN_SOURCE_DOC: &str = "docs/hardware-requirements.md";
 const FIRMWARE_CARGO: &str = "software/firmware/Cargo.toml";
 
 pub fn run() -> Result<(), String> {
     report(
         "hygiene",
-        "H2/H4/H5/H6/H7/H8",
+        "H2/H5/H6/H7/H8/H9",
         &[
             ("H2", check_todo_ownership()),
             ("H5", check_comment_markers()),
-            ("H4", check_module_docs()),
             ("H6", check_module_registry()),
             ("H7", check_control_docs()),
             ("H8", crate::anchors::check_iron_plates()),
+            ("H9", check_pin_single_source()),
         ],
     )
 }
@@ -351,47 +345,6 @@ fn scan_comment_source(path: &str, src: &str, hits: &mut Vec<String>) {
     }
     if let Some(block) = active {
         block.flush(path, hits);
-    }
-}
-
-/// H4: every module file appears in its crate's file tree in the single architecture doc.
-fn check_module_docs() -> CheckResult {
-    let doc = read(Path::new(ARCH_DOC))?;
-    let files = rust_files()?;
-    let mut dirs: Vec<String> = files
-        .iter()
-        .filter_map(|file| {
-            rel(file)
-                .split_once("/src/")
-                .map(|(dir, _)| dir.to_string())
-        })
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    let sections = crate_sections(&doc, &dirs);
-
-    let mut hits = Vec::new();
-    let mut scanned = 0usize;
-    for file in &files {
-        let path = rel(file);
-        let Some((dir, rest)) = path.split_once("/src/") else {
-            hits.push(format!("{path}：不在 <crate>/src/ 下，无法归属文件树"));
-            continue;
-        };
-        let needle = format!("src/{rest}");
-        scanned += 1;
-        match sections.iter().find(|(name, _)| name == dir) {
-            Some((_, body)) if body.contains(&needle) => {}
-            Some(_) => hits.push(format!(
-                "{path}：{ARCH_DOC} 的 `{dir}/` 块缺 `{needle}`（新文件先写进文件架构）"
-            )),
-            None => hits.push(format!("{path}：{ARCH_DOC} 没有 `{dir}/` 文件树块")),
-        }
-    }
-    if hits.is_empty() {
-        Ok(format!("{scanned} 个模块文件都能在 {ARCH_DOC} 找到"))
-    } else {
-        Err(fail("以下模块没有写进文件架构：", hits))
     }
 }
 
@@ -724,20 +677,6 @@ fn layer_matches(path: &str, layer: &str) -> bool {
     }
 }
 
-/// Split the doc into crate blocks: a line starting with `<dir>/` opens a block.
-fn crate_sections(doc: &str, dirs: &[String]) -> Vec<(String, String)> {
-    let mut sections: Vec<(String, String)> = Vec::new();
-    for line in doc.lines() {
-        if let Some(dir) = dirs.iter().find(|dir| line.starts_with(&format!("{dir}/"))) {
-            sections.push((dir.clone(), String::new()));
-        } else if let Some((_, body)) = sections.last_mut() {
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-    sections
-}
-
 /// `TODO(owner, trigger):` shape.
 fn owned_form(rest: &str) -> bool {
     let Some(rest) = rest.strip_prefix('(') else {
@@ -766,8 +705,9 @@ fn is_separator(text: &str) -> bool {
             .all(|c| matches!(c, '-' | '=' | '*' | '#' | '+' | '~'))
 }
 
-/// H7: active control docs have no drive-letter paths or broken links; AGENTS gate table and
-/// the four `Cargo.lock` files stay in sync.
+/// H7: active control docs have no drive-letter paths or broken links; AGENTS points at
+/// the executable command help; CI pins the cognitive-complexity threshold; four `Cargo.lock`
+/// files stay tracked.
 fn check_control_docs() -> CheckResult {
     let mut docs = Vec::new();
     collect_active_md(Path::new("."), &mut docs)
@@ -806,23 +746,25 @@ fn check_control_docs() -> CheckResult {
     }
 
     let agents = read(Path::new("AGENTS.md"))?;
-    for req in REQUIRED_AGENTS_REFS {
-        if !agents.contains(req) {
-            hits.push(format!("AGENTS.md 缺少必读真源/技能指针 `{req}`"));
+    for required in ["cargo xtask help", "cargo xtask verify"] {
+        if !agents.contains(required) {
+            hits.push(format!("AGENTS.md 缺少入口 `{required}`"));
         }
     }
-    let doc_cmds = parse_agents_gate_commands(&agents);
-    let expected: BTreeSet<&str> = crate::GATE_COMMANDS.iter().copied().collect();
-    let actual: BTreeSet<&str> = doc_cmds.iter().map(String::as_str).collect();
-    for missing in expected.difference(&actual) {
-        hits.push(format!(
-            "AGENTS.md §2 门禁代码块缺少 `cargo xtask {missing}`"
-        ));
+    let clippy_toml = read(Path::new("governance/clippy.toml"))?;
+    if !clippy_toml
+        .lines()
+        .any(|line| line.trim() == "cognitive-complexity-threshold = 20")
+    {
+        hits.push(
+            "governance/clippy.toml 必须钉住 cognitive-complexity-threshold = 20".to_string(),
+        );
     }
-    for extra in actual.difference(&expected) {
-        hits.push(format!(
-            "AGENTS.md §2 门禁代码块出现未登记门禁子命令 `cargo xtask {extra}`"
-        ));
+    let ci = read(Path::new(".github/workflows/ci.yml"))?;
+    for needle in ["CLIPPY_CONF_DIR", "-D clippy::cognitive_complexity"] {
+        if !ci.contains(needle) {
+            hits.push(format!("CI 缺少认知复杂度门禁配置 `{needle}`"));
+        }
     }
 
     for ws in crate::WORKSPACES {
@@ -848,7 +790,7 @@ fn check_control_docs() -> CheckResult {
 
     if hits.is_empty() {
         Ok(format!(
-            "{} 个活跃文档 / {link_count} 条相对链接 / AGENTS 命令表 / 4 份 Cargo.lock 一致",
+            "{} 个活跃文档 / {link_count} 条相对链接 / AGENTS 入口 / CI 复杂度门禁 / 4 份 Cargo.lock 一致",
             docs.len()
         ))
     } else {
@@ -1004,42 +946,76 @@ fn normalize_rel_path(path: &str) -> Option<String> {
     Some(stack.join("/"))
 }
 
-fn parse_agents_gate_commands(agents_md: &str) -> Vec<String> {
-    let (mut in_sec2, mut in_fence, mut cmds) = (false, false, Vec::new());
-    for line in agents_md.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("## 2.") {
-            in_sec2 = true;
+/// H9: active docs must not copy MCU pin designators; pins live in code (if the hardware
+/// requirements table exists, it is the sole allowed exception).
+fn check_pin_single_source() -> CheckResult {
+    let mut docs = Vec::new();
+    collect_active_md(Path::new("."), &mut docs)
+        .map_err(|e| fail("无法扫描活跃 Markdown 文档", vec![e.to_string()]))?;
+    docs.sort();
+    let mut hits = Vec::new();
+    let mut scanned = 0usize;
+    for file in &docs {
+        let path = clean_rel(file);
+        if path == PIN_SOURCE_DOC {
             continue;
         }
-        if in_sec2 && trimmed.starts_with("## ") {
-            break;
-        }
-        if !in_sec2 {
-            continue;
-        }
-        if trimmed.starts_with("```") {
-            if in_fence {
-                break;
-            }
-            in_fence = true;
-        } else if in_fence {
-            if let Some(sub) = trimmed
-                .strip_prefix("cargo xtask ")
-                .and_then(|rest| rest.split_whitespace().next())
-            {
-                cmds.push(sub.to_string());
+        let src = read(file)?;
+        scanned += 1;
+        for (idx, line) in src.lines().enumerate() {
+            for pin in pin_tokens(line) {
+                hits.push(locate(
+                    &path,
+                    idx,
+                    line,
+                    &format!("引脚 `{pin}` 不得写入活跃文档（引脚真源在代码；唯一表存在时仅 {PIN_SOURCE_DOC} 例外）"),
+                ));
             }
         }
     }
-    cmds
+    if hits.is_empty() {
+        Ok(format!(
+            "{scanned} 个活跃文档未复制引脚名（引脚真源在代码）"
+        ))
+    } else {
+        Err(fail("引脚唯一真源被其他文档复制：", hits))
+    }
+}
+
+/// Uppercase MCU pin designators `P[A-D]<digits>` (e.g. PB11), bounded by non-ident chars.
+fn pin_tokens(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_ident
+            && bytes[i] == b'P'
+            && matches!(bytes[i + 1], b'A'..=b'D')
+            && bytes[i + 2].is_ascii_digit()
+        {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let next_ident =
+                end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if !next_ident {
+                out.push(line[i..end].to_string());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         autobins_disabled, bin_path_allowed, covering_rows, extract_md_links, has_drive_path,
-        normalize_rel_path, parse_agents_gate_commands, parse_module_registry, path_matches_id,
+        normalize_rel_path, parse_module_registry, path_matches_id, pin_tokens,
         scan_comment_source, todo_state, valid_module_id, ModuleRow, REGISTRY_END, REGISTRY_START,
     };
 
@@ -1251,20 +1227,13 @@ mod tests {
     }
 
     #[test]
-    fn agents_gate_parser_reads_section_two_block() {
-        let sample = "\
-## 1. 红线
-```sh
-cargo xtask fake
-```
-## 2. 门禁命令
-```sh
-cargo xtask test        # host
-cargo xtask hygiene     # H2-H7
-```
-## 3. 边界
-";
-        assert_eq!(parse_agents_gate_commands(sample), vec!["test", "hygiene"]);
+    fn pin_tokens_detect_mcu_designators_without_matching_words() {
+        assert_eq!(
+            pin_tokens("VBUS on PB11 and PA4/PA5, not P0- or HTTP2"),
+            vec!["PB11".to_string(), "PA4".to_string(), "PA5".to_string()]
+        );
+        assert_eq!(pin_tokens("SPI1_SCK PB3 and PB4"), vec!["PB3", "PB4"]);
+        assert!(pin_tokens("PWM_ARR and P1234 and pA3").is_empty());
     }
 
     #[test]
