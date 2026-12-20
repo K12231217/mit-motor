@@ -7,13 +7,35 @@ use contracts::motor::config_hw as hw;
 use contracts::motor::protocol_safety::ActiveCalibration;
 use contracts::motor::protocol_types::{DqTarget, PhaseCurrent};
 
-use super::{AngleLeadConfig, FastInput, FastLoop, FastOutput};
+use super::{FastInput, FastLoop, FastOutput};
 use crate::motor::chain_current::{CurrentLoop, MotorParams};
 use crate::motor::chain_foc::{clarke, inverse_park_with, park_with, sin_cos, Dq, SinCos};
 use crate::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits};
 use crate::motor::chain_sampling::{classify_windows, reconstruct_ctl, SampleClass};
-use crate::motor::chain_sense::SenseParams;
-use crate::motor::chain_svpwm::{normalize_volts_with_inv, space_vector_pwm, DeadtimeCompConfig};
+use crate::motor::chain_sense::{currents, SenseParams};
+use crate::motor::chain_svpwm::{
+    apply_deadtime_comp, normalize_volts_with_inv, space_vector_pwm, DeadtimeCompConfig,
+    DeadtimeCompState,
+};
+use crate::motor::service_math::clamp_symmetric;
+
+/// 输出角超前补偿：逆 Park 使用 `theta_e + omega_e·delay_s`。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct AngleLeadConfig {
+    enabled: bool,
+    delay_s: f32,
+}
+
+impl AngleLeadConfig {
+    const DISABLED: Self = Self {
+        enabled: false,
+        delay_s: 0.0,
+    };
+}
+
+fn calibration_converged(cal: &ActiveCalibration) -> bool {
+    cal.generation > 0 && cal.is_valid()
+}
 
 const MOTOR: MotorParams = MotorParams {
     r_ohm: 0.1,
@@ -43,12 +65,6 @@ const LEAD_50US: AngleLeadConfig = AngleLeadConfig {
     delay_s: 50e-6,
 };
 
-fn lead_loop(cfg: AngleLeadConfig) -> FastLoop {
-    let mut loop_ = fast_loop();
-    loop_.set_angle_lead(cfg);
-    loop_
-}
-
 fn fast_loop() -> FastLoop {
     let Some(loop_) = FastLoop::new(SenseParams::nominal(), MOTOR, BW) else {
         panic!("valid motor params rejected");
@@ -76,6 +92,67 @@ fn step_bits(loop_: &mut FastLoop, input: FastInput, frame: SinCos) -> FastOutpu
         panic!("finite input rejected by fast loop");
     };
     out
+}
+
+fn step_bits_with_lead(
+    loop_: &mut FastLoop,
+    input: FastInput,
+    frame: SinCos,
+    cfg: AngleLeadConfig,
+) -> FastOutput {
+    let Some(out) = step_with_angle_lead(loop_, input, frame, cfg) else {
+        panic!("finite input rejected by fast loop");
+    };
+    out
+}
+
+fn lead_rotation(v_d_v: f32, v_q_v: f32, delta: f32) -> (f32, f32) {
+    let d2 = delta * delta;
+    let sin_delta = delta * (1.0 + d2 * (-1.0 / 6.0 + d2 * (1.0 / 120.0 - d2 / 5040.0)));
+    let cos_delta = 1.0 + d2 * (-0.5 + d2 * (1.0 / 24.0 - d2 / 720.0));
+    (
+        v_d_v * cos_delta - v_q_v * sin_delta,
+        v_d_v * sin_delta + v_q_v * cos_delta,
+    )
+}
+
+fn step_with_angle_lead(
+    fast: &mut FastLoop,
+    input: FastInput,
+    frame: SinCos,
+    cfg: AngleLeadConfig,
+) -> Option<FastOutput> {
+    let mut output = fast.step_with_frame(input, frame)?;
+    let delay_s = cfg.delay_s;
+    if !(cfg.enabled && delay_s.is_finite() && delay_s > 0.0 && input.omega_e_rad_s.is_finite()) {
+        return Some(output);
+    }
+    let delta = clamp_symmetric(input.omega_e_rad_s * delay_s, FRAC_PI_2);
+    let (vd_rot, vq_rot) = lead_rotation(output.v_dq.d_v, output.v_dq.q_v, delta);
+    let v_ab = inverse_park_with(frame, vd_rot, vq_rot);
+    let Some((m_alpha, m_beta)) =
+        normalize_volts_with_inv(v_ab.alpha_v, v_ab.beta_v, input.inv_vbus)
+    else {
+        fast.reset();
+        return None;
+    };
+    output.duty = space_vector_pwm(m_alpha, m_beta);
+    Some(output)
+}
+
+fn step_with_deadtime(
+    fast: &mut FastLoop,
+    input: FastInput,
+    lead: AngleLeadConfig,
+    dt_cfg: DeadtimeCompConfig,
+    deadtime: &mut DeadtimeCompState,
+    calib_converged: bool,
+) -> Option<FastOutput> {
+    let (sin, cos) = sin_cos(input.theta_e_rad);
+    let mut output = step_with_angle_lead(fast, input, SinCos { sin, cos }, lead)?;
+    let phase_i = currents(&fast.sense(), input.code);
+    output.duty = apply_deadtime_comp(output.duty, phase_i, dt_cfg, deadtime, calib_converged);
+    Some(output)
 }
 
 fn assert_same_bits(left: &FastOutput, right: &FastOutput) {
@@ -139,41 +216,88 @@ impl Rng {
 }
 
 #[test]
-fn fresh_loop_is_unconverged_and_keeps_nominal_sense() {
+fn fresh_loop_keeps_nominal_sense() {
     let loop_ = fast_loop();
-    assert!(!loop_.calib_converged());
     assert_eq!(loop_.sense(), SenseParams::nominal());
 }
 
 #[test]
-fn calibration_convergence_requires_generation_and_valid_crc() {
+fn set_calibration_updates_sense_from_snapshot() {
     let mut loop_ = fast_loop();
     let generation_zero = ActiveCalibration::new(0, [1.0, 1.0, 1.0], [2_048.0; 3]);
     loop_.set_calibration(&generation_zero);
-    assert!(!loop_.calib_converged());
+    assert_eq!(loop_.sense(), SenseParams::nominal());
     let published = ActiveCalibration::new(7, [1.02, 0.99, 0.99], [2_050.0, 2_046.0, 2_048.0]);
     loop_.set_calibration(&published);
-    assert!(loop_.calib_converged());
     let sense = loop_.sense();
     assert_eq!(sense.offset_code, published.offset_lsb);
     assert_eq!(sense.gain, published.gain);
-    let mut tampered = published;
+    let mut tampered = ActiveCalibration::new(9, [1.03, 0.98, 0.99], [2_051.0, 2_045.0, 2_047.0]);
     tampered.crc ^= 1;
     loop_.set_calibration(&tampered);
-    assert!(!loop_.calib_converged());
+    let sense = loop_.sense();
+    assert_eq!(sense.offset_code, tampered.offset_lsb);
+    assert_eq!(sense.gain, tampered.gain);
 }
 
 #[test]
 fn deadtime_gate_holds_until_calibration_converges() {
     let mut plain = fast_loop();
     let mut compensated = fast_loop();
+    let mut dt_state = DeadtimeCompState::default();
     let baseline = plain.step(input(0.3, 1.0));
-    let gated = compensated.step_with_deadtime(input(0.3, 1.0), CFG);
+    let gated = step_with_deadtime(
+        &mut compensated,
+        input(0.3, 1.0),
+        AngleLeadConfig::DISABLED,
+        CFG,
+        &mut dt_state,
+        false,
+    );
     assert_eq!(baseline, gated);
-    compensated.set_calibration(&ActiveCalibration::new(1, [1.0; 3], [2_048.0; 3]));
-    let compensated_out = compensated.step_with_deadtime(input(0.3, 1.0), CFG);
+
+    let generation_zero = ActiveCalibration::new(0, [1.0; 3], [2_048.0; 3]);
+    assert!(!calibration_converged(&generation_zero));
+    compensated.set_calibration(&generation_zero);
+    let gated_zero = step_with_deadtime(
+        &mut compensated,
+        input(0.3, 1.0),
+        AngleLeadConfig::DISABLED,
+        CFG,
+        &mut dt_state,
+        calibration_converged(&generation_zero),
+    );
+    let plain_zero = plain.step(input(0.3, 1.0));
+    assert_eq!(plain_zero, gated_zero);
+
+    let valid = ActiveCalibration::new(1, [1.0; 3], [2_048.0; 3]);
+    assert!(calibration_converged(&valid));
+    compensated.set_calibration(&valid);
+    let compensated_out = step_with_deadtime(
+        &mut compensated,
+        input(0.3, 1.0),
+        AngleLeadConfig::DISABLED,
+        CFG,
+        &mut dt_state,
+        calibration_converged(&valid),
+    );
     let plain_out = plain.step(input(0.3, 1.0));
     assert_ne!(compensated_out, plain_out);
+
+    let mut tampered = valid;
+    tampered.crc ^= 1;
+    assert!(!calibration_converged(&tampered));
+    compensated.set_calibration(&tampered);
+    let gated_tampered = step_with_deadtime(
+        &mut compensated,
+        input(0.3, 1.0),
+        AngleLeadConfig::DISABLED,
+        CFG,
+        &mut dt_state,
+        calibration_converged(&tampered),
+    );
+    let plain_tampered = plain.step(input(0.3, 1.0));
+    assert_eq!(plain_tampered, gated_tampered);
 }
 
 #[test]
@@ -210,27 +334,43 @@ fn default_is_disabled_and_reuses_the_measured_frame() {
     };
     let input = input(0.3, 2_500.0);
     let mut default_loop = fast_loop();
-    assert_eq!(default_loop.angle_lead(), AngleLeadConfig::DISABLED);
     assert_eq!(AngleLeadConfig::default(), AngleLeadConfig::DISABLED);
     let mut explicit_off = fast_loop();
-    explicit_off.set_angle_lead(AngleLeadConfig {
-        enabled: false,
-        delay_s: 50e-6,
-    });
-    let mut zero_delay = lead_loop(AngleLeadConfig {
-        enabled: true,
-        delay_s: 0.0,
-    });
-    let mut negative_delay = lead_loop(AngleLeadConfig {
-        enabled: true,
-        delay_s: -50e-6,
-    });
+    let mut zero_delay = fast_loop();
+    let mut negative_delay = fast_loop();
     let base = step_bits(&mut default_loop, input, bogus);
-    for other in [&mut explicit_off, &mut zero_delay, &mut negative_delay] {
-        assert_same_bits(&base, &step_bits(other, input, bogus));
-    }
-    let mut lead = lead_loop(LEAD_50US);
-    let lead_out = step_bits(&mut lead, input, bogus);
+    let off_out = step_bits_with_lead(
+        &mut explicit_off,
+        input,
+        bogus,
+        AngleLeadConfig {
+            enabled: false,
+            delay_s: 50e-6,
+        },
+    );
+    let zero_out = step_bits_with_lead(
+        &mut zero_delay,
+        input,
+        bogus,
+        AngleLeadConfig {
+            enabled: true,
+            delay_s: 0.0,
+        },
+    );
+    let negative_out = step_bits_with_lead(
+        &mut negative_delay,
+        input,
+        bogus,
+        AngleLeadConfig {
+            enabled: true,
+            delay_s: -50e-6,
+        },
+    );
+    assert_same_bits(&base, &off_out);
+    assert_same_bits(&base, &zero_out);
+    assert_same_bits(&base, &negative_out);
+    let mut lead = fast_loop();
+    let lead_out = step_bits_with_lead(&mut lead, input, bogus, LEAD_50US);
     assert!(duty_differs(&base, &lead_out));
     assert_finite(&lead_out);
 }
@@ -244,7 +384,7 @@ fn oracle_f64_rotation_matches_polynomial_and_end_to_end() {
     let mut checked = 0usize;
     let mut max_err = 0.0_f64;
     let mut check = |delta: f32, d_v: f32, q_v: f32| {
-        let (alpha_v, beta_v) = FastLoop::lead_rotation(d_v, q_v, delta);
+        let (alpha_v, beta_v) = lead_rotation(d_v, q_v, delta);
         let (alpha_ref, beta_ref) = oracle_rotate(d_v, q_v, delta);
         let tolerance = 1.1e-3 * (f64::from(d_v.abs()) + f64::from(q_v.abs())) + 1e-6;
         let err = (f64::from(alpha_v) - alpha_ref)
@@ -276,11 +416,16 @@ fn oracle_f64_rotation_matches_polynomial_and_end_to_end() {
         let input = input(0.3, 2_000.0);
         let mut off_loop = fast_loop();
         let off_out = step_bits(&mut off_loop, input, frame);
-        let mut on_loop = lead_loop(AngleLeadConfig {
-            enabled: true,
-            delay_s,
-        });
-        let on_out = step_bits(&mut on_loop, input, frame);
+        let mut on_loop = fast_loop();
+        let on_out = step_bits_with_lead(
+            &mut on_loop,
+            input,
+            frame,
+            AngleLeadConfig {
+                enabled: true,
+                delay_s,
+            },
+        );
         assert_eq!(off_out.i_dq.d_amps.to_bits(), on_out.i_dq.d_amps.to_bits());
         assert_eq!(off_out.i_dq.q_amps.to_bits(), on_out.i_dq.q_amps.to_bits());
         assert_eq!(off_out.v_dq.d_v.to_bits(), on_out.v_dq.d_v.to_bits());
@@ -308,31 +453,36 @@ fn adversarial_delay_and_omega_stay_finite_and_clamp_at_quarter_pi() {
     let (sin, cos) = sin_cos(theta);
     let frame = SinCos { sin, cos };
     for &delay_s in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -50e-6, 0.0] {
-        let mut compensated = lead_loop(AngleLeadConfig {
-            enabled: true,
-            delay_s,
-        });
-        let out = step_bits(&mut compensated, input(theta, 1_234.0), frame);
+        let mut compensated = fast_loop();
+        let out = step_bits_with_lead(
+            &mut compensated,
+            input(theta, 1_234.0),
+            frame,
+            AngleLeadConfig {
+                enabled: true,
+                delay_s,
+            },
+        );
         assert_finite(&out);
         let mut baseline = fast_loop();
         let plain = step_bits(&mut baseline, input(theta, 1_234.0), frame);
         assert_same_bits(&plain, &out);
     }
-    let mut compensated = lead_loop(LEAD_50US);
+    let mut compensated = fast_loop();
     for &omega in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let out = step_bits(&mut compensated, input(theta, omega), frame);
+        let out = step_bits_with_lead(&mut compensated, input(theta, omega), frame, LEAD_50US);
         assert_finite(&out);
         let mut baseline = fast_loop();
         let plain = step_bits(&mut baseline, input(theta, omega), frame);
         assert_same_bits(&plain, &out);
     }
     for &omega in &[1e8f32, -1e8] {
-        let out = step_bits(&mut compensated, input(theta, omega), frame);
+        let out = step_bits_with_lead(&mut compensated, input(theta, omega), frame, LEAD_50US);
         assert_finite(&out);
     }
     for &(omega, delta) in &[(1e8f32, FRAC_PI_2), (-1e8f32, -FRAC_PI_2)] {
         assert_eq!(clamped_delta(omega, 50e-6), delta);
-        let (alpha_v, beta_v) = FastLoop::lead_rotation(12.5, -7.75, delta);
+        let (alpha_v, beta_v) = lead_rotation(12.5, -7.75, delta);
         let (alpha_ref, beta_ref) = oracle_rotate(12.5, -7.75, delta);
         assert!((f64::from(alpha_v) - alpha_ref).abs() <= 1.1e-3 * 20.25 + 1e-6);
         assert!((f64::from(beta_v) - beta_ref).abs() <= 1.1e-3 * 20.25 + 1e-6);
@@ -344,12 +494,17 @@ fn theta_e_is_decoupled_from_angle_lead() {
     let (sin, cos) = sin_cos(0.9);
     let frame = SinCos { sin, cos };
     let reference = input(0.9, 2_000.0);
-    let mut base_loop = lead_loop(LEAD_50US);
-    let base_out = step_bits(&mut base_loop, reference, frame);
+    let mut base_loop = fast_loop();
+    let base_out = step_bits_with_lead(&mut base_loop, reference, frame, LEAD_50US);
     assert_finite(&base_out);
     for &theta in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e8, 2e10, -2e10] {
-        let mut loop_ = lead_loop(LEAD_50US);
-        let out = step_bits(&mut loop_, input(theta, reference.omega_e_rad_s), frame);
+        let mut loop_ = fast_loop();
+        let out = step_bits_with_lead(
+            &mut loop_,
+            input(theta, reference.omega_e_rad_s),
+            frame,
+            LEAD_50US,
+        );
         assert_finite(&out);
         assert_same_bits(&base_out, &out);
     }
@@ -360,33 +515,42 @@ fn normalize_failure_resets_pi_integrators() {
     let (sin, cos) = sin_cos(0.4);
     let frame = SinCos { sin, cos };
     let valid = input(0.4, 1_500.0);
-    let mut after_failure = lead_loop(LEAD_50US);
+    let mut after_failure = fast_loop();
     for _ in 0..5 {
-        step_bits(&mut after_failure, valid, frame);
+        step_bits_with_lead(&mut after_failure, valid, frame, LEAD_50US);
     }
     let mut bad = valid;
     bad.inv_vbus = f32::NAN;
-    assert!(after_failure.step_with_frame(bad, frame).is_none());
-    let resumed = step_bits(&mut after_failure, valid, frame);
-    let mut fresh = lead_loop(LEAD_50US);
-    let expected = step_bits(&mut fresh, valid, frame);
+    assert!(step_with_angle_lead(&mut after_failure, bad, frame, LEAD_50US).is_none());
+    let resumed = step_bits_with_lead(&mut after_failure, valid, frame, LEAD_50US);
+    let mut fresh = fast_loop();
+    let expected = step_bits_with_lead(&mut fresh, valid, frame, LEAD_50US);
     assert_same_bits(&expected, &resumed);
 }
 
 #[test]
 fn step_with_deadtime_inherits_angle_lead() {
     let input = input(1.1, -2_400.0);
-    let mut inherited = lead_loop(LEAD_50US);
-    let mut direct = lead_loop(LEAD_50US);
-    let Some(via_deadtime) = inherited.step_with_deadtime(input, CFG) else {
+    let mut inherited = fast_loop();
+    let mut direct = fast_loop();
+    let mut dt_state = DeadtimeCompState::default();
+    let Some(via_deadtime) =
+        step_with_deadtime(&mut inherited, input, LEAD_50US, CFG, &mut dt_state, false)
+    else {
         panic!("finite input rejected by fast loop");
     };
-    let Some(via_step) = direct.step(input) else {
-        panic!("finite input rejected by fast loop");
-    };
+    let (sin, cos) = sin_cos(input.theta_e_rad);
+    let via_step = step_bits_with_lead(&mut direct, input, SinCos { sin, cos }, LEAD_50US);
     assert_same_bits(&via_deadtime, &via_step);
     let mut baseline = fast_loop();
-    let Some(uncompensated) = baseline.step_with_deadtime(input, CFG) else {
+    let Some(uncompensated) = step_with_deadtime(
+        &mut baseline,
+        input,
+        AngleLeadConfig::DISABLED,
+        CFG,
+        &mut DeadtimeCompState::default(),
+        false,
+    ) else {
         panic!("finite input rejected by fast loop");
     };
     assert!(duty_differs(&uncompensated, &via_deadtime));

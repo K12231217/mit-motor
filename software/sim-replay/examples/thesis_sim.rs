@@ -231,7 +231,7 @@ fn run_e1(out_dir: &Path, summary: &mut String) -> Result<(), String> {
     write_text(&out_dir.join("e1_summary.csv"), &csv)?;
     let _ = writeln!(
         summary,
-        "\nTLS 关闭且 `preload=false` 时标定代次为 0，`FastLoop::calib_converged` 为假，死区补偿不会激活；\
+        "\nTLS 关闭且 `preload=false` 时标定代次为 0，标定未收敛，死区补偿不会激活；\
          因此补偿本体用 `preload=true` 对照行验证，而不是重复的 `TLS=false/comp=true` 行。"
     );
     let _ = writeln!(summary);

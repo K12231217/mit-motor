@@ -17,11 +17,14 @@ use contracts::motor::protocol_safety::{
     FLAG_WINDOW_A, FLAG_WINDOW_B, FLAG_WINDOW_C,
 };
 use contracts::motor::protocol_types::{DqTarget, PhaseCurrent, RawSample3};
-use foc_fast_core::motor::chain_fast::{FastInput, FastLoop};
+use foc_fast_core::motor::chain_fast::{FastInput, FastLoop, FastOutput};
 use foc_fast_core::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback};
 use foc_fast_core::motor::chain_sampling::{reconstruct_ctl, SampleClass, WindowMask};
+use foc_fast_core::motor::chain_sense::currents;
 use foc_fast_core::motor::chain_sense::SenseParams;
-use foc_fast_core::motor::chain_svpwm::DeadtimeCompConfig;
+use foc_fast_core::motor::chain_svpwm::{
+    apply_deadtime_comp, DeadtimeCompConfig, DeadtimeCompState,
+};
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
 
 pub mod closed_loop;
@@ -102,6 +105,23 @@ pub(crate) fn fast_input(
 
 pub(crate) fn deadtime_config(deadtime_s: f32) -> DeadtimeCompConfig {
     DeadtimeCompConfig::from_timing(deadtime_s, T_PWM_S as f32, DEADTIME_HYST_A)
+}
+
+pub(crate) fn calibration_converged(cal: &ActiveCalibration) -> bool {
+    cal.generation > 0 && cal.is_valid()
+}
+
+pub(crate) fn step_with_deadtime(
+    fast: &mut FastLoop,
+    input: FastInput,
+    dt_cfg: DeadtimeCompConfig,
+    deadtime: &mut DeadtimeCompState,
+    calib_converged: bool,
+) -> Option<FastOutput> {
+    let mut output = fast.step(input)?;
+    let phase_i = currents(&fast.sense(), input.code);
+    output.duty = apply_deadtime_comp(output.duty, phase_i, dt_cfg, deadtime, calib_converged);
+    Some(output)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,6 +547,8 @@ pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
     let zero_ok = ols.set_zero_lsb(boot);
     let mut fast = FastLoop::new(SenseParams::nominal(), WK4310H, CURRENT_BW_RAD_S);
     let dt_config = deadtime_config((hw::PWM_DEADTIME_NS as f32) * 1.0e-9);
+    let mut deadtime_state = DeadtimeCompState::default();
+    let mut fast_calib_converged = false;
     let omega = TAU * TRACE_ELECTRICAL_HZ;
 
     let mut tls_gain = None;
@@ -588,6 +610,7 @@ pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
                             promotions_authorized = promotions_authorized.saturating_add(1);
                             if let Some(fast_loop) = fast.as_mut() {
                                 fast_loop.set_calibration(&calibration);
+                                fast_calib_converged = calibration_converged(&calibration);
                             }
                         }
                     }
@@ -609,7 +632,13 @@ pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
         if let Some(fast_loop) = fast.as_mut() {
             let theta = omega * f64::from(frame.tick) * T_PWM_S;
             let input = fast_input(frame.code, theta, omega, DqTarget::default());
-            let _ = fast_loop.step_with_deadtime(input, dt_config);
+            let _ = step_with_deadtime(
+                fast_loop,
+                input,
+                dt_config,
+                &mut deadtime_state,
+                fast_calib_converged,
+            );
         }
     }
 
@@ -620,7 +649,7 @@ pub fn replay_trace(frames: &[RawTraceFrame]) -> ReplaySummary {
         .iter()
         .all(|calibration| probe.authorize_promotion(calibration).is_none());
     let byzantine_blocked = all_blocked && bank.snapshot() == before_probe;
-    let fast_calib_converged = fast.as_ref().is_some_and(|loop_| loop_.calib_converged());
+    let fast_calib_converged = fast.is_some() && fast_calib_converged;
 
     ReplaySummary {
         tls_gain,
