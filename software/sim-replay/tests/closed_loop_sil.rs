@@ -38,7 +38,7 @@ fn nominal_closed_loop_converges_and_suppresses_second_harmonic() {
     assert!(with_tls.convergence_tick.is_some());
     assert_eq!(with_tls.trip_count, 0);
     assert!(
-        with_tls.iq_h2_after_a < 0.35 * without_tls.iq_h2_after_a,
+        with_tls.iq_h2_after_a < 0.006 && with_tls.iq_h2_after_a < 0.4 * without_tls.iq_h2_after_a,
         "on={} off={}",
         with_tls.iq_h2_after_a,
         without_tls.iq_h2_after_a

@@ -1,0 +1,318 @@
+{
+  "voltage": 24.0,
+  "current": 0.5,
+  "elf": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw\\software\\firmware\\target\\thumbv7em-none-eabihf\\release\\main",
+  "pre_off": {
+    "status": "ok",
+    "action": "output",
+    "summary": "\u8f93\u51fa OFF\uff08CC\uff09\uff0c\u5b9e\u6d4b 0.0 V / 0.0 A",
+    "details": {
+      "commands": [
+        "OUT0"
+      ],
+      "before": {
+        "output_on": false
+      },
+      "after": {
+        "output_on": false,
+        "mode": "CC",
+        "protection_enabled": true,
+        "vout": 0.0,
+        "iout": 0.0
+      },
+      "raw_after": {
+        "idn": "KORAD KA3005P V5.9 SN:02738219",
+        "vset": "24.00",
+        "iset": "0.500",
+        "vout": "00.00",
+        "iout": "0.000"
+      }
+    },
+    "context": {
+      "provider": "ka3005p",
+      "workspace": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw",
+      "parameter_sources": {
+        "port": "cli",
+        "baud": "config:baud",
+        "operation_mode": "default"
+      },
+      "config_path": "C:\\Users\\33696\\.agents\\skills\\ka3005p\\config.json"
+    },
+    "timing": {
+      "started_at": "2026-12-20T19:58:10+08:00",
+      "finished_at": "2026-12-20T19:58:11+08:00",
+      "elapsed_ms": 1143
+    }
+  },
+  "set": {
+    "status": "ok",
+    "action": "set",
+    "summary": "\u5df2\u5199\u5165 VSET1:24.00, ISET1:0.500\uff1b\u56de\u8bfb 24.0 V / 0.5 A",
+    "details": {
+      "commands": [
+        "VSET1:24.00",
+        "ISET1:0.500"
+      ],
+      "before": {
+        "vset": 24.0,
+        "iset": 0.5,
+        "vout": 0.0,
+        "iout": 0.0
+      },
+      "after": {
+        "vset": 24.0,
+        "iset": 0.5,
+        "vout": 0.0,
+        "iout": 0.0,
+        "output_on": false
+      },
+      "raw_after": {
+        "idn": "KORAD KA3005P V5.9 SN:02738219",
+        "vset": "24.00",
+        "iset": "0.500",
+        "vout": "00.00",
+        "iout": "0.000"
+      }
+    },
+    "context": {
+      "provider": "ka3005p",
+      "workspace": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw",
+      "parameter_sources": {
+        "port": "cli",
+        "baud": "config:baud",
+        "operation_mode": "default"
+      },
+      "config_path": "C:\\Users\\33696\\.agents\\skills\\ka3005p\\config.json"
+    },
+    "timing": {
+      "started_at": "2026-12-20T19:58:11+08:00",
+      "finished_at": "2026-12-20T19:58:12+08:00",
+      "elapsed_ms": 1183
+    }
+  },
+  "on": {
+    "status": "ok",
+    "action": "output",
+    "summary": "\u8f93\u51fa ON\uff08CV\uff09\uff0c\u5b9e\u6d4b 24.0 V / 0.008 A",
+    "details": {
+      "commands": [
+        "OUT1",
+        "OVP1",
+        "OCP1"
+      ],
+      "before": {
+        "output_on": false
+      },
+      "after": {
+        "output_on": true,
+        "mode": "CV",
+        "protection_enabled": true,
+        "vout": 24.0,
+        "iout": 0.008
+      },
+      "raw_after": {
+        "idn": "KORAD KA3005P V5.9 SN:02738219",
+        "vset": "24.00",
+        "iset": "0.500",
+        "vout": "24.00",
+        "iout": "0.008"
+      }
+    },
+    "context": {
+      "provider": "ka3005p",
+      "workspace": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw",
+      "parameter_sources": {
+        "port": "cli",
+        "baud": "config:baud",
+        "operation_mode": "default"
+      },
+      "config_path": "C:\\Users\\33696\\.agents\\skills\\ka3005p\\config.json"
+    },
+    "timing": {
+      "started_at": "2026-12-20T19:58:13+08:00",
+      "finished_at": "2026-12-20T19:58:14+08:00",
+      "elapsed_ms": 1235
+    }
+  },
+  "status_on": {
+    "status": "ok",
+    "action": "status",
+    "summary": "KORAD KA3005P V5.9 SN:02738219 @ COM13\uff1a\u8f93\u51fa ON\uff0cCV\uff0c\u5b9e\u6d4b 24.0 V / 0.008 A\uff0c\u8bbe\u5b9a 24.0 V / 0.5 A",
+    "details": {
+      "idn": "KORAD KA3005P V5.9 SN:02738219",
+      "vset": 24.0,
+      "iset": 0.5,
+      "vout": 24.0,
+      "iout": 0.008,
+      "output_on": true,
+      "mode": "CV",
+      "protection_enabled": true,
+      "status_byte": "0xF3",
+      "raw": {
+        "idn": "KORAD KA3005P V5.9 SN:02738219",
+        "vset": "24.00",
+        "iset": "0.500",
+        "vout": "24.00",
+        "iout": "0.008"
+      }
+    },
+    "context": {
+      "provider": "ka3005p",
+      "workspace": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw",
+      "parameter_sources": {
+        "port": "cli",
+        "baud": "config:baud",
+        "timeout": "default"
+      },
+      "config_path": "C:\\Users\\33696\\.agents\\skills\\ka3005p\\config.json"
+    },
+    "metrics": {
+      "vout": 24.0,
+      "iout": 0.008
+    },
+    "timing": {
+      "started_at": "2026-12-20T19:58:14+08:00",
+      "finished_at": "2026-12-20T19:58:15+08:00",
+      "elapsed_ms": 573
+    }
+  },
+  "probe_rc": 1,
+  "saw_token": true,
+  "probe_stderr": "Finished in 2.26s",
+  "status_post_run": {
+    "status": "ok",
+    "action": "status",
+    "summary": "KORAD KA3005P V5.9 SN:02738219 @ COM13\uff1a\u8f93\u51fa ON\uff0cCV\uff0c\u5b9e\u6d4b 24.0 V / 0.007 A\uff0c\u8bbe\u5b9a 24.0 V / 0.5 A",
+    "details": {
+      "idn": "KORAD KA3005P V5.9 SN:02738219",
+      "vset": 24.0,
+      "iset": 0.5,
+      "vout": 24.0,
+      "iout": 0.007,
+      "output_on": true,
+      "mode": "CV",
+      "protection_enabled": true,
+      "status_byte": "0xF3",
+      "raw": {
+        "idn": "KORAD KA3005P V5.9 SN:02738219",
+        "vset": "24.00",
+        "iset": "0.500",
+        "vout": "24.00",
+        "iout": "0.007"
+      }
+    },
+    "context": {
+      "provider": "ka3005p",
+      "workspace": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw",
+      "parameter_sources": {
+        "port": "cli",
+        "baud": "config:baud",
+        "timeout": "default"
+      },
+      "config_path": "C:\\Users\\33696\\.agents\\skills\\ka3005p\\config.json"
+    },
+    "metrics": {
+      "vout": 24.0,
+      "iout": 0.007
+    },
+    "timing": {
+      "started_at": "2026-12-20T19:58:19+08:00",
+      "finished_at": "2026-12-20T19:58:20+08:00",
+      "elapsed_ms": 561
+    }
+  },
+  "dump_rc": 0,
+  "dump_bytes": 12320,
+  "export_rc": 0,
+  "export_stdout": "layout=header-first head=960 total=960 frozen=2 fault=0 frames=960 tick=[65..1024] gaps=0\nwrote D:\\AI\\ocra\\mit-motor\\sim2real-current-aw\\simulation\\matlab_current_loop\\real_data\\g3_noise_s2.csv (960 rows)",
+  "export_stderr": "",
+  "vd_addr": "0x20000160",
+  "vd_rc": 0,
+  "vd_bytes": 2048,
+  "final_off": {
+    "off": {
+      "status": "ok",
+      "action": "output",
+      "summary": "\u8f93\u51fa OFF\uff08CC\uff09\uff0c\u5b9e\u6d4b 0.0 V / 0.0 A",
+      "details": {
+        "commands": [
+          "OUT0"
+        ],
+        "before": {
+          "output_on": true
+        },
+        "after": {
+          "output_on": false,
+          "mode": "CC",
+          "protection_enabled": true,
+          "vout": 0.0,
+          "iout": 0.0
+        },
+        "raw_after": {
+          "idn": "KORAD KA3005P V5.9 SN:02738219",
+          "vset": "24.00",
+          "iset": "0.500",
+          "vout": "00.00",
+          "iout": "0.000"
+        }
+      },
+      "context": {
+        "provider": "ka3005p",
+        "workspace": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw",
+        "parameter_sources": {
+          "port": "cli",
+          "baud": "config:baud",
+          "operation_mode": "default"
+        },
+        "config_path": "C:\\Users\\33696\\.agents\\skills\\ka3005p\\config.json"
+      },
+      "timing": {
+        "started_at": "2026-12-20T19:58:22+08:00",
+        "finished_at": "2026-12-20T19:58:23+08:00",
+        "elapsed_ms": 1134
+      }
+    },
+    "status": {
+      "status": "ok",
+      "action": "status",
+      "summary": "KORAD KA3005P V5.9 SN:02738219 @ COM13\uff1a\u8f93\u51fa OFF\uff0cCC\uff0c\u5b9e\u6d4b 0.0 V / 0.0 A\uff0c\u8bbe\u5b9a 24.0 V / 0.5 A",
+      "details": {
+        "idn": "KORAD KA3005P V5.9 SN:02738219",
+        "vset": 24.0,
+        "iset": 0.5,
+        "vout": 0.0,
+        "iout": 0.0,
+        "output_on": false,
+        "mode": "CC",
+        "protection_enabled": true,
+        "status_byte": "0xB2",
+        "raw": {
+          "idn": "KORAD KA3005P V5.9 SN:02738219",
+          "vset": "24.00",
+          "iset": "0.500",
+          "vout": "00.00",
+          "iout": "0.000"
+        }
+      },
+      "context": {
+        "provider": "ka3005p",
+        "workspace": "D:\\AI\\ocra\\mit-motor\\sim2real-current-aw",
+        "parameter_sources": {
+          "port": "cli",
+          "baud": "config:baud",
+          "timeout": "default"
+        },
+        "config_path": "C:\\Users\\33696\\.agents\\skills\\ka3005p\\config.json"
+      },
+      "metrics": {
+        "vout": 0.0,
+        "iout": 0.0
+      },
+      "timing": {
+        "started_at": "2026-12-20T19:58:23+08:00",
+        "finished_at": "2026-12-20T19:58:24+08:00",
+        "elapsed_ms": 572
+      }
+    }
+  }
+}

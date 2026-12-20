@@ -46,6 +46,38 @@ impl Pi {
     pub fn back_calculate_integral_from_p(&mut self, output_v: f32, proportional_v: f32) {
         self.preload_v(output_v - proportional_v);
     }
+    /// 饱和时单向钳位反算：大 P 不能让积分器反向越过 0 或比上一拍更反。
+    /// 未饱和保留既有反算归一化，维持既有闭环回归逐位一致。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
+    #[inline(always)]
+    pub fn clamp_back_calc(
+        &mut self,
+        v_clamped: f32,
+        v_unclamped: f32,
+        u_pi: f32,
+        p_v: f32,
+        prev_i: f32,
+    ) {
+        let back = u_pi - p_v;
+        let next = if v_clamped < v_unclamped {
+            let floor = if prev_i < 0.0 { prev_i } else { 0.0 };
+            if back > floor {
+                back
+            } else {
+                floor
+            }
+        } else if v_clamped > v_unclamped {
+            let ceil = if prev_i > 0.0 { prev_i } else { 0.0 };
+            if back < ceil {
+                back
+            } else {
+                ceil
+            }
+        } else {
+            back
+        };
+        self.preload_v(next);
+    }
     #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
     pub fn update(&mut self, setpoint_a: f32, measurement_a: f32, dt_s: f32) -> f32 {
         self.update_with_p(setpoint_a, measurement_a, dt_s)

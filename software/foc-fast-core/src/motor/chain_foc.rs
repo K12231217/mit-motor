@@ -6,6 +6,8 @@ use contracts::motor::protocol_types::PhaseCurrent;
 
 use crate::motor::service_math::INV_SQRT3;
 
+const INV_3: f32 = 1.0 / 3.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AlphaBeta {
     pub alpha_amps: f32,
@@ -24,13 +26,14 @@ pub struct AlphaBetaVolts {
     pub beta_v: f32,
 }
 
-/// `i_α = i_a`，`i_β = (i_a + 2·i_b)/√3`；依赖 `Σi = 0`，共模由闸门判定。
+/// 三相零和 Clarke 投影：`i_α = (2·i_a − i_b − i_c)/3`，`i_β = (i_b − i_c)/√3`；
+/// 平衡三相下与 2 相公式代数等价，任意三相共模偏置 `(+c, +c, +c)` 精确零泄漏。
 #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
 #[inline]
 pub fn clarke(currents: PhaseCurrent) -> AlphaBeta {
     AlphaBeta {
-        alpha_amps: currents.a_amps,
-        beta_amps: INV_SQRT3 * (currents.a_amps + 2.0 * currents.b_amps),
+        alpha_amps: (2.0 * currents.a_amps - currents.b_amps - currents.c_amps) * INV_3,
+        beta_amps: (currents.b_amps - currents.c_amps) * INV_SQRT3,
     }
 }
 
