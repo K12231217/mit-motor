@@ -1,0 +1,26 @@
+software/foc-fast-core/src/lib.rs
+  h_e11b342b44f5f6 18
+software/foc-fast-core/src/motor/chain_fast.rs
+  h_e11b342b44f5f6 9,41,74
+software/foc-fast-core/src/motor/chain_fast/tests.rs
+  h_e11b342b44f5f6 10,15-38,97-157,219,225,229,235,238-240,247,249-256,258-283,286-300,339-340,342-373,387,419-428,456-465,471,473,480,485,497-498,501-507,518,520,524-527,534-539,542-543,546-553
+software/sim-replay/examples/thesis_sim.rs
+  h_e11b342b44f5f6 234
+software/sim-replay/src/closed_loop.rs
+  h_e11b342b44f5f6 18,23-25,935,1086-1092
+software/sim-replay/src/lib.rs
+  h_e11b342b44f5f6 20,23,25-27,110-126,550-551,613,635-641,652
+software/sim-replay/tests/tests.rs
+  h_e11b342b44f5f6 749
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "91774d45568f4a4279593f07bdaf30fca7a53c0c",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
