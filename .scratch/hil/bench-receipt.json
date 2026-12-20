@@ -1,15 +1,15 @@
 {
-  "git_head": "e5fc62e2d7d29858e23c1911efb3573079f452ec",
+  "git_head": "91774d45568f4a4279593f07bdaf30fca7a53c0c",
   "mode": "safe-off",
-  "elf_sha256": "abd54db2744addb8",
+  "elf_sha256": "d6cf88989251ac38",
   "pass": true,
-  "timestamp_utc": 1797250645,
+  "timestamp_utc": 1797747714,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-  "isr_last": 1135,
-  "isr_max": 1370,
+  "isr_last": 1134,
+  "isr_max": 1366,
   "isr_overruns": 0,
   "isr_budget": 4250,
   "isr_count": 20004,
@@ -18,5 +18,5 @@
   "calib_steps": 19994,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/fw-phase1-cold/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/b1-fastloop-trim/.scratch/hil/bench.log"
 }
