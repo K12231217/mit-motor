@@ -1,0 +1,26 @@
+simulation/matlab_current_loop/REPORT.md
+  h_e11b342b44f5f6 1-58
+simulation/matlab_current_loop/build_current_loop_model.m
+  h_e11b342b44f5f6 1-640
+simulation/matlab_current_loop/metrics_summary.json
+  h_e11b342b44f5f6 1
+simulation/matlab_current_loop/params_wk4310h.m
+  h_e11b342b44f5f6 1-106
+simulation/matlab_current_loop/run_bandwidth_study.m
+  h_e11b342b44f5f6 1-911
+simulation/matlab_current_loop/verify_inputs.py
+  h_e11b342b44f5f6 1-219
+simulation/matlab_current_loop/verify_sim_results.py
+  h_e11b342b44f5f6 1-355
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d1e2080a77c2f26ce9a40e116be6f00de23b62e0",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
