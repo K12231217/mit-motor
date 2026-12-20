@@ -61,7 +61,7 @@ pub struct EncoderPins {
 
 /// SPI1 总线的唯一所有者：持有外设与两片片选，不解释帧内容。
 pub struct Encoder {
-    spi: Spi<'static, SPI1, NoDma, NoDma>,
+    _spi: Spi<'static, SPI1, NoDma, NoDma>,
     cs1: Output<'static, PC12>,
     cs2: Output<'static, PC10>,
 }
@@ -78,15 +78,14 @@ impl Encoder {
         let spi = Spi::new_rxonly(pins.spi, pins.sck, pins.miso, NoDma, NoDma, config);
         // PB4 (SPI1_MISO) 内部上拉：防止编码器断线或未选中时浮空读成全 0。
         GPIOB.pupdr().modify(|w| w.set_pupdr(4, Pupdr::PULLUP));
-        // 显式锁定 8-bit 帧长与 8-bit RXNE 阈值：避免 `read_raw_bounded` 隐式依赖
-        // `read_raw` 先调 `set_word_size`，否则冷启动直调会卡死在 16-bit FRXTH。
+        // 显式锁定 8-bit 帧长与 8-bit RXNE 阈值，否则冷启动读到 16-bit FRXTH。
         SPI1_REGS.cr1().modify(|w| w.set_spe(false));
         SPI1_REGS.cr2().modify(|w| {
             w.set_ds(Ds::EIGHTBIT);
             w.set_frxth(Frxth::QUARTER);
         });
         Self {
-            spi,
+            _spi: spi,
             cs1: Output::new(pins.cs1, Level::High, Speed::Medium),
             cs2: Output::new(pins.cs2, Level::High, Speed::Medium),
         }
@@ -94,41 +93,15 @@ impl Encoder {
 
     /// 读一帧（3 字节，MSB 先出）。
     ///
-    /// SPI 外设报错（模式故障等）时返回 `None`，由调用方计丢帧；不重试、不 panic。
+    /// 每次状态轮询消耗自旋预算；`SPI_READ_SPIN_BUDGET` 耗尽后关断再重建 SPE、
+    /// 拉高片选并返回 `None`，由调用方按丢帧处理。SPI 外设报错（模式故障等）时
+    /// 同样返回 `None`，不重试、不 panic。
     pub fn read_raw(&mut self, id: EncoderId) -> Option<[u8; 3]> {
-        match id {
-            EncoderId::E1 => read_with(&mut self.spi, &mut self.cs1),
-            EncoderId::E2 => read_with(&mut self.spi, &mut self.cs2),
-        }
-    }
-
-    /// 同 [`Self::read_raw`]，但每次状态轮询消耗一份自旋预算；预算耗尽即放弃。
-    ///
-    /// `calib @2` 不能停在无界等待里：SCK 停摆、外设锁死或 CS/MISO 断线时，
-    /// `blocking_read` 会永久循环，1 kHz 任务停摆并连带命令/心跳。本入口在
-    /// `SPI_READ_SPIN_BUDGET` 次 SR 轮询后关断再重建 SPE、拉高片选并返回 `None`，
-    /// 由调用方按丢帧处理（`cortex_m::asm::delay` 的 CS 建立时间与
-    /// [`Self::read_raw`] 一致）。
-    pub fn read_raw_bounded(&mut self, id: EncoderId) -> Option<[u8; 3]> {
         match id {
             EncoderId::E1 => read_with_bounded(&mut self.cs1),
             EncoderId::E2 => read_with_bounded(&mut self.cs2),
         }
     }
-}
-
-/// 拉低片选 → 等 TH → 读 3 字节 → 拉高；两片编码器共用这一段时序。
-fn read_with(
-    spi: &mut Spi<'static, SPI1, NoDma, NoDma>,
-    cs: &mut Output<'static, impl embassy_stm32::gpio::Pin>,
-) -> Option<[u8; 3]> {
-    cs.set_low();
-    // TH ≥ 100 ns（17 cyc @ 170 MHz）；开启 PRFTEN 后 `asm::delay(60)` ≥ 350 ns（3.5× 余量）。
-    cortex_m::asm::delay(60);
-    let mut raw = [0u8; 3];
-    let ok = spi.blocking_read(&mut raw).is_ok();
-    cs.set_high();
-    ok.then_some(raw)
 }
 
 /// 一次 3 字节读允许的 SR 轮询次数上限。
@@ -138,10 +111,10 @@ fn read_with(
 /// 全程可被 20 kHz `current @8` 抢占，不占中断预算。
 const SPI_READ_SPIN_BUDGET: u32 = 1024;
 
-/// 有界版 [`read_with`]：寄存器序列与 embassy 的 `transfer_word` 相同，只把
-/// 无界 `while` 换成计数轮询；预算耗尽时关断 SPE、丢弃半字、重建 SPE。
+/// 拉低片选 → 等 TH → 收发 3 字节 → 等 BSY 清零 → 拉高；两片编码器共用这一段时序。
 ///
-/// 与 [`read_with`] 共用同一套 CS 建立时间，因此帧边沿行为不变。
+/// 寄存器序列与 embassy 的 `transfer_word` 相同，状态轮询受 `SPI_READ_SPIN_BUDGET`
+/// 约束；预算耗尽时关断 SPE、丢弃半字、重建 SPE 并返回 `None`。
 fn read_with_bounded(cs: &mut Output<'static, impl embassy_stm32::gpio::Pin>) -> Option<[u8; 3]> {
     cs.set_low();
     // TH ≥ 100 ns（17 cyc @ 170 MHz）；开启 PRFTEN 后 `asm::delay(60)` ≥ 350 ns（3.5× 余量）。

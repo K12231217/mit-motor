@@ -60,14 +60,9 @@ pub enum CalibFlashError {
     Erase,
     /// 编程阶段报错。
     Program,
-    /// 写路径尚未启用。
-    Disabled,
     /// 当前映射是单 bank，`0x0804_0000` 不是合法 flash。
     SingleBank,
 }
-
-/// 写路径总开关。
-pub const CALIB_WRITE_ENABLED: bool = true;
 
 /// 读一槽记录原始字节（不做 CRC，交给 `CalibRecord::decode`）。
 pub fn read(slot: CalibSlot) -> Result<[u8; CALIB_RECORD_BYTES], CalibFlashError> {
@@ -101,9 +96,6 @@ pub fn uid96() -> [u8; 12] {
 
 /// 擦除槽所在的两页并写入一条记录；内容已相同则跳过擦写，写入后回读校验。
 pub fn write(slot: CalibSlot, raw: &[u8; CALIB_RECORD_BYTES]) -> Result<(), CalibFlashError> {
-    if !CALIB_WRITE_ENABLED {
-        return Err(CalibFlashError::Disabled);
-    }
     if !dual_bank() {
         return Err(CalibFlashError::SingleBank);
     }
@@ -308,9 +300,4 @@ fn program(
         addr += 8;
     }
     Ok(())
-}
-
-/// 原始状态字（调试用；位含义见 RM0440 FLASH_SR）。
-pub fn status_bits() -> u32 {
-    pac::FLASH.sr().read().0
 }
