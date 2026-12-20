@@ -15,12 +15,14 @@ use foc_fast_core::motor::chain_fast::FastLoop;
 use foc_fast_core::motor::chain_mit::{mit_impedance, MitCommand, MitFeedback, MitLimits};
 use foc_fast_core::motor::chain_sampling::{SampleClass, WindowMask};
 use foc_fast_core::motor::chain_sense::SenseParams;
+use foc_fast_core::motor::chain_svpwm::DeadtimeCompState;
 use motor_safety::{CalibrationBank, RawSafetyInput, SafetySupervisor};
 
 use crate::units::{Amps, AmpsPerLsb, BridgeState, Lsb, Seconds, Volts};
 use crate::{
-    deadtime_config, fast_input, hann_amplitude, Lcg, ADC_MAX_CODE, DEADTIME_S, DEFAULT_SIGMA_AMPS,
-    FRONTEND_TAU_S, MOTOR_PHASE_L_H, MOTOR_PHASE_R_OHM, T_PWM_S, VBUS_V,
+    calibration_converged, deadtime_config, fast_input, hann_amplitude, step_with_deadtime, Lcg,
+    ADC_MAX_CODE, DEADTIME_S, DEFAULT_SIGMA_AMPS, FRONTEND_TAU_S, MOTOR_PHASE_L_H,
+    MOTOR_PHASE_R_OHM, T_PWM_S, VBUS_V,
 };
 
 pub const SIL_SUBSTEPS: u8 = 4;
@@ -930,6 +932,7 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
     }
 
     let dt_config = deadtime_config(config.deadtime_s as f32);
+    let mut deadtime_state = DeadtimeCompState::default();
     let initial_rpm = match config.speed {
         SpeedMode::FixedMechRpm(rpm) => rpm,
         SpeedMode::Dynamic {
@@ -1080,7 +1083,13 @@ pub fn run_closed_loop(config: &ClosedLoopConfig) -> Result<ClosedLoopReport, St
                 },
             );
             let output = if config.deadtime_comp {
-                chain.fast.step_with_deadtime(input, dt_config)
+                step_with_deadtime(
+                    &mut chain.fast,
+                    input,
+                    dt_config,
+                    &mut deadtime_state,
+                    calibration_converged(&chain.active),
+                )
             } else {
                 chain.fast.step(input)
             };

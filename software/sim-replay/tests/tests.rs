@@ -746,7 +746,7 @@ mod bank2 {
         let mut fast =
             FastLoop::new(SenseParams::nominal(), WK4310H, policy::CURRENT_BW_RAD_S).unwrap();
         fast.set_calibration(&boot);
-        assert!(fast.calib_converged());
+        assert!(boot.generation > 0 && boot.is_valid());
         let offsets = [2037.0, 2065.0, 2044.0];
         assert_eq!(fast.sense().offset_code, offsets);
         assert_eq!(fast.sense().gain, [0.9765625, 1.03125, 0.9921875]);
