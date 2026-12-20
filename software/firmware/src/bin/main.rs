@@ -239,6 +239,56 @@ fn wrap_tau(x: f32) -> f32 {
     }
 }
 
+/// 32 拍原地插入排序中位数；抗单拍电荷泵共模尖峰，零堆分配。
+/// 仅启动期调用，禁止内联以避免调用点复制排序体挤占 64 KiB Flash。
+#[inline(never)]
+fn median_u16_32(vals: &mut [u16; 32]) -> f32 {
+    let mut i = 1;
+    while i < vals.len() {
+        let x = vals[i];
+        let mut j = i;
+        while j > 0 && vals[j - 1] > x {
+            vals[j] = vals[j - 1];
+            j -= 1;
+        }
+        vals[j] = x;
+        i += 1;
+    }
+    0.5 * (f32::from(vals[15]) + f32::from(vals[16]))
+}
+
+/// 启动期 32 拍三采样：返回有效拍数、32 拍中位数与算术和。
+#[inline(never)]
+fn sample_offset_median_32(adc: &mut Adc) -> (u32, [f32; 3], [u32; 3]) {
+    let mut vals = [[0u16; 32]; 3];
+    let mut sum = [0u32; 3];
+    let mut count = 0u32;
+    for _ in 0..32 {
+        if let Ok(s) = adc.take_sample_init() {
+            let idx = count as usize;
+            if idx < vals[0].len() {
+                vals[0][idx] = s.raw.code[0];
+                vals[1][idx] = s.raw.code[1];
+                vals[2][idx] = s.raw.code[2];
+            }
+            sum[0] += u32::from(s.raw.code[0]);
+            sum[1] += u32::from(s.raw.code[1]);
+            sum[2] += u32::from(s.raw.code[2]);
+            count += 1;
+        }
+    }
+    let median = if count == 32 {
+        [
+            median_u16_32(&mut vals[0]),
+            median_u16_32(&mut vals[1]),
+            median_u16_32(&mut vals[2]),
+        ]
+    } else {
+        [0.0; 3]
+    };
+    (count, median, sum)
+}
+
 #[inline]
 fn clamp_omega_mech(omega: f32) -> f32 {
     if omega.is_finite() {
@@ -990,17 +1040,10 @@ mod app {
             },
             0.5_f32,
         );
-        let mut sleep_sum = [0u32; 3];
-        let mut sleep_count = 0u32;
-        for _ in 0..32 {
-            if let Ok(s) = adc.take_sample_init() {
-                sleep_sum[0] += u32::from(s.raw.code[0]);
-                sleep_sum[1] += u32::from(s.raw.code[1]);
-                sleep_sum[2] += u32::from(s.raw.code[2]);
-                sleep_count += 1;
-            }
-        }
-        let sleep_offset_lsb: Option<[i16; 3]> = if sleep_count > 0 {
+        let (sleep_count, sleep_median, sleep_sum) = sample_offset_median_32(&mut adc);
+        let sleep_offset_lsb: Option<[i16; 3]> = if sleep_count == 32 {
+            Some(sleep_median.map(|v| (v + 0.5) as i16 - OFFSET_MID_CODE))
+        } else if sleep_count > 0 {
             let half = sleep_count / 2;
             Some(sleep_sum.map(|s| ((s + half) / sleep_count) as i16 - OFFSET_MID_CODE))
         } else {
@@ -1017,19 +1060,14 @@ mod app {
             );
         }
         let wake_ok = pwm.wake().is_ok();
-        let mut sum = [0u32; 3];
-        let mut count = 0u32;
-        if wake_ok {
-            for _ in 0..32 {
-                if let Ok(s) = adc.take_sample_init() {
-                    sum[0] += u32::from(s.raw.code[0]);
-                    sum[1] += u32::from(s.raw.code[1]);
-                    sum[2] += u32::from(s.raw.code[2]);
-                    count += 1;
-                }
-            }
-        }
-        let boot_offset = if count > 0 {
+        let (count, median, sum) = if wake_ok {
+            sample_offset_median_32(&mut adc)
+        } else {
+            (0, [0.0; 3], [0u32; 3])
+        };
+        let boot_offset = if count == 32 {
+            median
+        } else if count > 0 {
             let inv = 1.0 / (count as f32);
             sum.map(|s| (s as f32) * inv)
         } else {
@@ -1335,6 +1373,7 @@ mod app {
         TIM1_REGS.sr().write(|w| w.0 = !1);
         let current = cx.local.current;
         let start = current.dwt.now_cycles();
+        current.adc.clear_stale_jeos_if_early();
         let now_us = service_timebase::now_us();
         ipc::stamp_current_beat(now_us);
         current.trace.sync_loop_high();

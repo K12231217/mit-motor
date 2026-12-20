@@ -52,6 +52,46 @@ fn clarke_beta_peak_is_at_ninety_degrees() {
 }
 
 #[test]
+fn clarke_matches_two_phase_formula_for_balanced_currents() {
+    for (a, b, c) in [
+        (1.0_f32, -0.5_f32, -0.5_f32),
+        (0.3, 0.4, -0.7),
+        (-0.25, 0.75, -0.5),
+        (0.0, 0.0, 0.0),
+    ] {
+        let ab = clarke(PhaseCurrent {
+            a_amps: a,
+            b_amps: b,
+            c_amps: c,
+        });
+        assert!(close(ab.alpha_amps, a, 1e-6), "alpha at {a},{b},{c}");
+        let old_beta = (a + 2.0 * b) / 3.0_f32.sqrt();
+        assert!(close(ab.beta_amps, old_beta, 1e-6), "beta at {a},{b},{c}");
+    }
+}
+
+#[test]
+fn clarke_rejects_three_phase_common_mode() {
+    let clean = clarke(PhaseCurrent {
+        a_amps: 0.3,
+        b_amps: -0.1,
+        c_amps: -0.2,
+    });
+    for offset in [0.5_f32, -0.1_f32] {
+        let ab = clarke(PhaseCurrent {
+            a_amps: 0.3 + offset,
+            b_amps: -0.1 + offset,
+            c_amps: -0.2 + offset,
+        });
+        assert!(
+            close(ab.alpha_amps, clean.alpha_amps, 1e-6),
+            "alpha +{offset}"
+        );
+        assert!(close(ab.beta_amps, clean.beta_amps, 1e-6), "beta +{offset}");
+    }
+}
+
+#[test]
 fn park_is_identity_at_zero_angle() {
     let ab = AlphaBeta {
         alpha_amps: 0.7,

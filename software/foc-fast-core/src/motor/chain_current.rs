@@ -109,6 +109,8 @@ impl CurrentLoop {
             return DqVolts::ZERO;
         }
         let max_v_mag = MAX_VOLTS_PER_VBUS * vbus_v;
+        let prev_id = self.pi_d.integral_v();
+        let prev_iq = self.pi_q.integral_v();
         let pi_d = self.pi_d.update_with_p(target.d_amps, i_dq.d_amps, dt_s);
         let pi_q = self.pi_q.update_with_p(target.q_amps, i_dq.q_amps, dt_s);
         // 与 VESC 同号：vd -= iq·ωe·Lq，vq += id·ωe·Ld + ωe·ψm。
@@ -129,10 +131,20 @@ impl CurrentLoop {
         } else {
             clamp_vq_saturated(vq_unclamped, remaining_v2)
         };
-        self.pi_d
-            .back_calculate_integral_from_p(vd_v + dec_vd, pi_d.proportional_v);
-        self.pi_q
-            .back_calculate_integral_from_p(vq_v - dec_vq - dec_bemf, pi_q.proportional_v);
+        self.pi_d.clamp_back_calc(
+            vd_v,
+            vd_unclamped,
+            vd_v + dec_vd,
+            pi_d.proportional_v,
+            prev_id,
+        );
+        self.pi_q.clamp_back_calc(
+            vq_v,
+            vq_unclamped,
+            vq_v - dec_vq - dec_bemf,
+            pi_q.proportional_v,
+            prev_iq,
+        );
         DqVolts {
             d_v: vd_v,
             q_v: vq_v,

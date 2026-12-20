@@ -20,6 +20,7 @@ use embassy_stm32::pac;
 use embassy_stm32::pac::adc::vals::{Adcaldif, Difsel, Exten, Jexten, SampleTime};
 use embassy_stm32::pac::gpio::vals::Moder;
 use embassy_stm32::pac::opamp::vals::{Opahsm, Opaintoen, PgaGain, VmSel, VpSel};
+use embassy_stm32::pac::timer::vals::Dir;
 use embassy_stm32::peripherals::{ADC1, ADC2, ADC3, OPAMP1, OPAMP2, OPAMP3, PA3, PA7, PB0, PB11};
 
 use crate::motor::service_timebase::now_us;
@@ -237,6 +238,25 @@ impl Adc {
     /// 恰好在上一拍转换之后开始，必须允许再等一个完整 50 µs 周期。
     pub fn take_sample_init(&mut self) -> Result<Sample, AdcError> {
         self.take_sample_bounded(INIT_ADC_WAIT_MAX_CYCLES, INIT_ADC_WAIT_MAX_ITERS)
+    }
+
+    /// 仅在 UEV 后早期（向上计数且 `CNT < 400`）清除 ADC1/2/3 的残留 `JEOS`。
+    ///
+    /// `wait_result()` 在读完 `JDR1` 后清 `JEOS`；若 `take_sample()` 早于
+    /// 37 cyc @10.625 MHz = 592 计数的转换完成进入，上一拍 `JEOS` 会残留并
+    /// 导致读到旧转换。此处清除后，本拍转换在 `CNT≈592` 重新置位，任何入口
+    /// 时刻都能读到本拍新值；`CNT>=400` 或下坡时跳过，避免误清已完成的本次转换。
+    #[cfg_attr(target_arch = "arm", link_section = ".ccmram.text")]
+    #[inline(never)]
+    pub fn clear_stale_jeos_if_early(&self) {
+        let tim = pac::TIM1;
+        let cr1 = tim.cr1().read();
+        if cr1.dir() != Dir::UP || tim.cnt().read().cnt() >= 400 {
+            return;
+        }
+        pac::ADC1.isr().write(|w| w.set_jeos(true));
+        pac::ADC2.isr().write(|w| w.set_jeos(true));
+        pac::ADC3.isr().write(|w| w.set_jeos(true));
     }
 
     /// 20 kHz 每拍入口：落在 CCM-SRAM（`0x1000_xxxx`，0 等待）以免 4-WS 取指。

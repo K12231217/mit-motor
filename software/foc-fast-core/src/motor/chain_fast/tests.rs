@@ -562,6 +562,7 @@ fn oracle_f64_clarke_park_inverse_park_100k() {
     let inv_sqrt3_64 = 1.0_f64 / 3.0_f64.sqrt();
     let mut max_sin_err = 0.0_f64;
     let mut max_cos_err = 0.0_f64;
+    let mut max_alpha_err = 0.0_f64;
     let mut max_beta_err = 0.0_f64;
     let mut max_park_err = 0.0_f64;
     for _ in 0..CASES {
@@ -583,9 +584,9 @@ fn oracle_f64_clarke_park_inverse_park_100k() {
             b_amps: ib,
             c_amps: ic,
         });
-        let alpha64 = f64::from(ia);
-        let beta64 = inv_sqrt3_64 * (f64::from(ia) + 2.0 * f64::from(ib));
-        assert_eq!(f64::from(ab.alpha_amps), alpha64);
+        let alpha64 = (2.0 * f64::from(ia) - f64::from(ib) - f64::from(ic)) / 3.0;
+        let beta64 = inv_sqrt3_64 * (f64::from(ib) - f64::from(ic));
+        max_alpha_err = max_alpha_err.max((f64::from(ab.alpha_amps) - alpha64).abs());
         max_beta_err = max_beta_err.max((f64::from(ab.beta_amps) - beta64).abs());
         let frame = SinCos { sin: s32, cos: c32 };
         let dq = park_with(frame, ab);
@@ -604,6 +605,7 @@ fn oracle_f64_clarke_park_inverse_park_100k() {
     }
     assert!(max_sin_err <= 2.1e-3, "max_sin_err={max_sin_err}");
     assert!(max_cos_err <= 2.1e-3, "max_cos_err={max_cos_err}");
+    assert!(max_alpha_err <= 1e-4, "max_alpha_err={max_alpha_err}");
     assert!(max_beta_err <= 1e-4, "max_beta_err={max_beta_err}");
     assert!(max_park_err <= 1e-3, "max_park_err={max_park_err}");
 }
