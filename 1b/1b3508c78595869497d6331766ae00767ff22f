@@ -1,0 +1,22 @@
+docs/software-architecture.md
+  h_e11b342b44f5f6 29,39
+software/bsp/src/lib.rs
+  h_e11b342b44f5f6 8-9
+software/bsp/src/motor/bus_encoder.rs
+  h_e11b342b44f5f6 64,81,88,96-98,114,116-117
+software/bsp/src/motor/service_dwt.rs
+  h_e11b342b44f5f6 13-14,18
+software/firmware/src/bin/main.rs
+  h_e11b342b44f5f6 858,2024
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1b1b3508c78595869497d6331766ae00767ff22f",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
