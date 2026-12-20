@@ -74,11 +74,6 @@ pub fn emergency_moe_off() {
     cortex_m::asm::dsb();
 }
 
-/// 读取当前 `TIM1.CNT`（供低边窗口相位实证核验 `CNT ≈ ARR`）。
-pub fn tim1_cnt() -> u16 {
-    TIM1_REGS.cnt().read().cnt()
-}
-
 /// 只读回读，供 bring-up 日志与 HIL 记录。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PwmState {
@@ -284,18 +279,6 @@ impl Pwm {
         for n in 0..3 {
             r.ccr(n).write(|w| w.set_ccr(0));
         }
-    }
-
-    /// 完全睡眠驱动：关桥后拉低 `nSLEEP`。
-    pub fn sleep(&mut self) {
-        self.coast();
-        self.n_sleep.set_low();
-        self.driver_awake = false;
-    }
-
-    /// [`Self::sleep`] 的旧名。
-    pub fn disable(&mut self) {
-        self.sleep();
     }
 
     /// 兼容旧调用方：未唤醒先唤醒，再零忙等开桥。

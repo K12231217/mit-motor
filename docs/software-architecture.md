@@ -26,7 +26,7 @@
 | `lib.joint.config_budget` | `software/contracts/src/joint/config_budget.rs` | `lib` | impl | 系统预算；只读 |
 | `lib.joint.service_contracts` | `software/contracts/src/lib.rs` | `lib` | impl | crate 根与 re-export；无状态 |
 | `bsp.motor.service_clock` | `software/bsp/src/motor/service_clock.rs` | `init` | impl | HSE 16M/PLL 170M 配置与读回；不匹配进 fault |
-| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 死区见 `config_hw::PWM_DEADTIME_NS` / ADR-20；`wake` 初始化唤醒，`coast` 保持驱动唤醒，`sleep` 关桥并休眠，`enable_outputs` 无忙等 |
+| `bsp.motor.bus_pwm` | `software/bsp/src/motor/bus_pwm.rs` | `current @8` | impl | TIM1 死区见 `config_hw::PWM_DEADTIME_NS` / ADR-20；`wake` 初始化唤醒，`coast` 保持驱动唤醒，`enable_outputs` 无忙等 |
 | `bsp.motor.bus_comp` | `software/bsp/src/motor/bus_comp.rs` | `init` | impl | COMP6(VBUS)+DAC4_CH2→TIM1_AF1.BKCMP6E+BKE=1+SYSCFG_CFGR2 与 BIF 清除门 |
 | `bsp.motor.bus_adc` | `software/bsp/src/motor/bus_adc.rs` | `current @8` | impl | ADC1/2/3 单 rank 注入组 + ADC2 规则组 VBUS 慢扫；超时返 Err |
 | `bsp.motor.bus_encoder` | `software/bsp/src/motor/bus_encoder.rs` | `ctrl @4` | impl | SPI1 总线唯一所有者；2 kHz 软件片选读 3 字节，只搬字节，不判帧 |
@@ -36,7 +36,7 @@
 | `bsp.motor.service_trace` | `software/bsp/src/motor/service_trace.rs` | `current @8` | impl | TP_SYNC_LOOP/FREEZE 与 DAC1 残差/冻结；无锁无日志 |
 | `bsp.motor.service_calib` | `software/bsp/src/motor/service_calib.rs` | `monitor @1` | impl | 启动期只读 UID 与 A/B 槽，运行期单写 bank 2；单 bank 拒绝槽访问，同值跳过，写后回读 |
 | `bsp.motor.service_ccm` | `software/bsp/src/motor/service_ccm.rs` | `init` | impl | `.ccmram` LMA→VMA 搬运；启动期一次性、字对齐、dsb+isb |
-| `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | scaffold | Board 单实例；构造后 move 移交 |
+| `bsp.joint.service_board` | `software/bsp/src/lib.rs` | `init` | impl | crate 根与 re-export；无状态 |
 | `lib.motor.service_gate` | `software/algorithms/src/motor/service_gate` | `calib @2` | impl | GainGate 唯一写者；组窗不写主窗 |
 | `lib.motor.service_encoder` | `software/algorithms/src/motor/service_encoder` | `ctrl @4` | impl | MT6701 帧判据纯函数；2 kHz 驱动，不持有 SPI1 总线 |
 | `lib.joint.service_fsm` | `software/algorithms/src/joint/service_fsm` | `calib @2` | impl | 迁移矩阵唯一实现；`FsmRuntime` 单写者包装 |

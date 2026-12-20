@@ -855,7 +855,7 @@ mod app {
             }
         }
         Mono::start(cx.core.SYST, SYS_CLK_HZ);
-        let dwt = Dwt::new(cx.core.DWT, cx.core.DCB, SYS_CLK_HZ);
+        let dwt = Dwt::new(cx.core.DWT, cx.core.DCB);
         let timebase = ServiceTimebase::init(p.TIM5);
         #[cfg(not(any(
             feature = "hil-enable-zero",
@@ -2021,7 +2021,7 @@ mod app {
             } else {
                 ipc::mode()
             };
-            let outcome = match state.encoder.read_raw_bounded(EncoderId::E1) {
+            let outcome = match state.encoder.read_raw(EncoderId::E1) {
                 Some(raw) => {
                     diagnostics::note_enc_ok();
                     state.enc_monitor.update(raw)

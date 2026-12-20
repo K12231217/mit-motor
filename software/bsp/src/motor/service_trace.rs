@@ -90,12 +90,6 @@ impl Trace {
         self.residual.set(Value::Bit12Right(code));
     }
 
-    /// 直接写 DAC1 原始码（12 bit，超出饱和）。只给台架自检用：HR-804 的
-    /// DAC → 三路 ADC 斜坡验证需要指定码，而不是安培。
-    pub fn set_dac1_code(&mut self, code: u16) {
-        self.residual.set(Value::Bit12Right(code.min(4095)));
-    }
-
     /// 20 kHz ISR 入口：TP_SYNC_LOOP 高。
     #[inline]
     pub fn sync_loop_high(&mut self) {
@@ -113,13 +107,6 @@ impl Trace {
     pub fn freeze(&mut self) {
         self.freeze_flag.set(Value::Bit12Right(DAC_FULL_SCALE_CODE));
         self.sync_freeze.set_high();
-    }
-
-    /// 冻结结束：DAC1_OUT2 归零，TP_SYNC_FREEZE 拉低。
-    #[inline]
-    pub fn unfreeze(&mut self) {
-        self.sync_freeze.set_low();
-        self.freeze_flag.set(Value::Bit12Right(0));
     }
 
     /// DAC 输出数据寄存器回读，供 HIL 证明写入生效。
