@@ -1,0 +1,14 @@
+README.md
+  h_e11b342b44f5f6 1-269
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7c3b101436aacd6187b2ec97cb360676337dde16",
+  "prompts": {},
+  "humans": {
+    "h_e11b342b44f5f6": {
+      "author": "LQY <3369604906@qq.com>"
+    }
+  }
+}
