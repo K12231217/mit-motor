@@ -8,12 +8,19 @@ pub const CURRENT_BW_RAD_S: f32 = 1_000.0;
 /// 电压矢量上限系数 `max_v_mag = VOLTAGE_MARGIN·vbus/√3`，与 SVPWM 逐相上限同源。
 pub const VOLTAGE_MARGIN: f32 = hw::D_MAX;
 pub const SUPERVISOR_TASK_STALL_US: u32 = 20 * budget::ISR_PERIOD_US;
+/// 零偏的**绝对合法包络**（相对中点码），用于 `set_zero_lsb` 与槽包络校验（LSB）。
 pub const ZERO_OFFSET_TOL_LSB: f32 = 512.0;
+/// 启动装载时 Flash 存储零偏与本次实测 `boot_offset` 的**一致性容差**（LSB）。
+///
+/// 与绝对包络 `ZERO_OFFSET_TOL_LSB` 分开：冷热机正常漂移历史实测 ≤4 LSB；
+/// 超过即视为 `2048` 堆码等异常，拒绝沿用旧存储零偏（绝不静默覆盖实测）。
+pub const BOOT_OFFSET_MATCH_LSB: f32 = 4.0;
 
 const _: () = assert!(CURRENT_BW_RAD_S > 0.0);
 const _: () = assert!(VOLTAGE_MARGIN > 0.0 && VOLTAGE_MARGIN <= 1.0);
 const _: () = assert!(SUPERVISOR_TASK_STALL_US > budget::ISR_PERIOD_US);
 const _: () = assert!(ZERO_OFFSET_TOL_LSB > 0.0 && ZERO_OFFSET_TOL_LSB < hw::ADC_MIDSCALE_CODE);
+const _: () = assert!(BOOT_OFFSET_MATCH_LSB > 0.0 && BOOT_OFFSET_MATCH_LSB <= ZERO_OFFSET_TOL_LSB);
 
 /// 方向集中度门限：`R = |mean(unit current)|` 高于它判激励不足。
 pub const R_MAX: f32 = 0.995;

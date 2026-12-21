@@ -140,6 +140,9 @@ impl Adc {
     ///
     /// 最先使能片内 `VREFBUF` 2.5 V 基准并等 `VRR`；返回 `None` 表示基准就绪超时或
     /// ADC 校准/使能超时，调用方必须立刻关桥并进 fault dump。
+    ///
+    /// 初始化分两趟：三路先全部完成上电与 `ADCAL`（此时三路均 `ADEN=0`、无 `VREF+`
+    /// 并发转换抽载），再统一配置并使能启动注入组。
     pub fn init(pins: AdcPins) -> Option<Self> {
         if !init_vrefbuf_2v5() {
             return None;
@@ -153,12 +156,6 @@ impl Adc {
         let _ = pac::RCC.ahb2enr().read();
         cortex_m::asm::dsb();
 
-        // 必须在 ADC 仍处于禁用态（ADEN=0/ADCAL=0）时配置 ADC12/ADC345 公共预分频：
-        // `PLL1_P 42.5 MHz / 4 = 10.625 MHz`（SAR 每位 94.1 ns，较 42.5 MHz 放宽 4 倍）。
-        configure_adc_common_presc(ADC12_CCR_ADDR);
-        configure_adc_common_presc(ADC345_CCR_ADDR);
-        cortex_m::asm::dsb();
-
         pac::GPIOA.moder().modify(|w| w.set_moder(3, Moder::ANALOG));
         pac::GPIOA.moder().modify(|w| w.set_moder(7, Moder::ANALOG));
         pac::GPIOB.moder().modify(|w| w.set_moder(0, Moder::ANALOG));
@@ -170,11 +167,7 @@ impl Adc {
         configure_opamp(&pac::OPAMP2, VpSel::VINP0);
         configure_opamp(&pac::OPAMP3, VpSel::VINP0);
 
-        // 三路注入组均为单 rank 电流采样；ADC2 规则组单通道配 VBUS (IN14)。
-        if !configure_adc(&pac::ADC1, 13, None)
-            || !configure_adc(&pac::ADC2, 16, Some(14))
-            || !configure_adc(&pac::ADC3, 13, None)
-        {
+        if !init_adc_cores() {
             return None;
         }
 
@@ -196,6 +189,26 @@ impl Adc {
             adc.last_vbus_raw = vbus;
         }
         Some(adc)
+    }
+
+    /// 软复位 ADC12/ADC345 数字内核并重新校准/使能三路 ADC（不动 VREFBUF/OPAMP/GPIO/TIM1）。
+    ///
+    /// 用于启动零偏采样检出 `2048` 堆码时的有界自愈；`attempt` 以质数步进错开
+    /// 异步 `/4` 分频器的释放相位。任一校准/使能超时返回 `false`，调用方保持 fail-closed。
+    #[inline(never)]
+    pub fn reinit_adc_phase(&mut self, attempt: u8) -> bool {
+        pac::RCC.ahb2rstr().modify(|w| {
+            w.set_adc12rst(true);
+            w.set_adc345rst(true);
+        });
+        cortex_m::asm::dsb();
+        cortex_m::asm::delay(17 * u32::from(attempt.max(1)));
+        pac::RCC.ahb2rstr().modify(|w| {
+            w.set_adc12rst(false);
+            w.set_adc345rst(false);
+        });
+        cortex_m::asm::dsb();
+        init_adc_cores()
     }
 
     /// 阻塞读一次 ADC2 规则组 `VBUS`（仅限上电自检使用，严禁在 20 kHz ISR 内调用）。
@@ -373,6 +386,27 @@ fn init_vrefbuf_2v5() -> bool {
     false
 }
 
+/// 写公共 CCR 并按两趟完成三路 ADC 校准与使能；`Adc::init` 与启动自愈共用。
+///
+/// `#[inline(never)]`：冷路径共享一份，避免调用点复制挤占 Bank 1 Flash。
+#[inline(never)]
+fn init_adc_cores() -> bool {
+    // 必须在 ADC 仍处于禁用态（ADEN=0/ADCAL=0）时配置 ADC12/ADC345 公共预分频：
+    // `PLL1_P 42.5 MHz / 4 = 10.625 MHz`（SAR 每位 94.1 ns，较 42.5 MHz 放宽 4 倍）。
+    configure_adc_common_presc(ADC12_CCR_ADDR);
+    configure_adc_common_presc(ADC345_CCR_ADDR);
+    cortex_m::asm::dsb();
+
+    // 第一趟：三路全部上电并完成 ADCAL，期间没有任何 ADC 在转换（ADEN=0）。
+    if !configure_adc(&pac::ADC1) || !configure_adc(&pac::ADC2) || !configure_adc(&pac::ADC3) {
+        return false;
+    }
+    // 第二趟：三路注入组均为单 rank 电流采样；ADC2 规则组单通道配 VBUS (IN14)。
+    enable_adc(&pac::ADC1, 13, None)
+        && enable_adc(&pac::ADC2, 16, Some(14))
+        && enable_adc(&pac::ADC3, 13, None)
+}
+
 fn configure_adc_common_presc(ccr_addr: usize) {
     // SAFETY: RM0440 §21.8.2 ADC12_CCR/ADC345_CCR 位于 0x5000_0308 / 0x5000_0708；
     // AHB2 时钟已开且三路 ADC 尚未使能，单写者初始化路径。
@@ -396,7 +430,11 @@ fn configure_opamp(opamp: &pac::opamp::Opamp, vp: VpSel) {
     });
 }
 
-fn configure_adc(adc: &pac::adc::Adc, inj_channel: u8, reg_channel: Option<u8>) -> bool {
+/// 第一趟：上电、差分/单端配置与自校准；结束时确认 `ADEN=0`，绝不启动转换。
+///
+/// `#[inline(never)]`：三路共用同一份冷路径代码，避免内联三份挤占 Bank 1 Flash。
+#[inline(never)]
+fn configure_adc(adc: &pac::adc::Adc) -> bool {
     adc.cr().modify(|w| {
         w.set_deeppwd(false);
         w.set_advregen(true);
@@ -424,9 +462,14 @@ fn configure_adc(adc: &pac::adc::Adc, inj_channel: u8, reg_channel: Option<u8>) 
     cortex_m::asm::delay(340);
 
     adc.cr().modify(|w| w.set_aden(false));
-    if !wait_until(|| !adc.cr().read().aden(), 100_000) {
-        return false;
-    }
+    wait_until(|| !adc.cr().read().aden(), 100_000)
+}
+
+/// 第二趟：配置规则/注入通道并使能启动；所有 ADC 均已完成校准后才调用。
+///
+/// `#[inline(never)]`：三路共用同一份冷路径代码，避免内联三份挤占 Bank 1 Flash。
+#[inline(never)]
+fn enable_adc(adc: &pac::adc::Adc, inj_channel: u8, reg_channel: Option<u8>) -> bool {
     adc.cfgr().modify(|w| {
         // G474 RM0440: RES = CFGR[4:3] = 00 (12 bit).
         w.0 &= !(0x3 << 3);
