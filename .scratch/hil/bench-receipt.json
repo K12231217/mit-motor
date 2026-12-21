@@ -1,22 +1,22 @@
 {
-  "git_head": "d5b9469013d36c83824a9d7c4014251c0d56f9bd",
+  "git_head": "a4d737219fe5bf1c782db662cd4e4df458d57bb6",
   "mode": "safe-off",
-  "elf_sha256": "f6c9809aa5613d0c",
+  "elf_sha256": "03d05c94e24f01fb",
   "pass": true,
-  "timestamp_utc": 1797770475,
+  "timestamp_utc": 1797817695,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-  "isr_last": 1164,
-  "isr_max": 1441,
+  "isr_last": 1153,
+  "isr_max": 1622,
   "isr_overruns": 0,
   "isr_budget": 4250,
-  "isr_count": 20014,
+  "isr_count": 20010,
   "adc_errors": 0,
   "ovp": 0,
-  "calib_steps": 20013,
+  "calib_steps": 20000,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/sim2real-current-aw/.scratch/hil/bench.log"
+  "log": "D:/AI/ocra/mit-motor/adc-2048-fix/.scratch/hil/bench.log"
 }
