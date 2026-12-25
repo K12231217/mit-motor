@@ -1,22 +1,22 @@
 {
-  "git_head": "8b668dc96ebb7c583368ecd32707d0c785e0469e",
+  "git_head": "d0e7e0c2c0434d307cdfc60af8d1045d7ecaac3f",
   "mode": "safe-off",
-  "elf_sha256": "fb2b49808d7e008b",
+  "elf_sha256": "01378c377d650ff8",
   "pass": true,
-  "timestamp_utc": 1797186484,
+  "timestamp_utc": 1798190744,
   "max_cycles_cap": null,
   "zero_vector_ccr": [0, 0, 0],
   "zero_chk": null,
   "dwt": {
-  "isr_last": 1164,
-  "isr_max": 1463,
+  "isr_last": 1149,
+  "isr_max": 1831,
   "isr_overruns": 0,
   "isr_budget": 4250,
-  "isr_count": 20005,
+  "isr_count": 20012,
   "adc_errors": 0,
   "ovp": 0,
-  "calib_steps": 19995,
+  "calib_steps": 20001,
   "calib_dropped": 0
 },
-  "log": "D:/AI/ocra/mit-motor/can-fsm-closedloop/.scratch/hil/bench.log"
+  "log": "D:/STM32_LQY/Rust/mit-motor/.scratch/hil/bench.log"
 }
