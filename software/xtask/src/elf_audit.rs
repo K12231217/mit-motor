@@ -1,9 +1,10 @@
 //! Final release ELF and standalone-crate target audit (`audit` / `stack`).
 //!
 //! Reuses the toolchain's `llvm-objdump` / `llvm-nm` / `llvm-readobj` (zero external crates):
-//! - `audit`: banned symbols (`core::fmt`, `defmt`, allocators, soft-float, panic paths),
-//!   indirect calls, `governance/quotas.json` size/instruction quotas, CCM/Flash placement,
-//!   vector table and `sin_cos` ordering.
+//! - `audit`: banned symbols (`core::fmt`, `defmt`, allocators, soft-float, soft-int-div, panic
+//!   paths), banned real-time/trap instructions (`cpsid`, `wfi`, `wfe`, `udf`, `bkpt`), indirect
+//!   calls, `governance/quotas.json` size/instruction quotas, CCM/Flash placement, vector table and
+//!   `sin_cos` ordering.
 //! - `stack`: `-Z emit-stack-sizes` worst-case chain and per-symbol stack quotas.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -49,6 +50,7 @@ struct FnInfo {
     insns: usize,
     callees: BTreeSet<String>,
     indirect_calls: usize,
+    banned_insns: BTreeSet<String>,
     /// Linker long-branch veneer target (`movw/movt r12; bx r12`), Thumb bit preserved.
     veneer_target: Option<u64>,
     veneer_target_sym: Option<String>,
@@ -233,6 +235,14 @@ pub fn run_audit(args: &[String]) -> Result<(), String> {
             banned.push(format!("{reason}: {}", format_chain(chain, &graph)));
         }
         if let Some(info) = graph.get(sym) {
+            if !info.banned_insns.is_empty() {
+                let list: Vec<&str> = info.banned_insns.iter().map(String::as_str).collect();
+                banned.push(format!(
+                    "banned-insn ({}): {}",
+                    list.join(", "),
+                    format_chain(chain, &graph)
+                ));
+            }
             if info.indirect_calls > 0 {
                 indirect.push(format!(
                     "{} ({} indirect call(s))",
@@ -358,6 +368,14 @@ fn run_crate_audit(pkg: &str, quotas: &Quotas, json_out: bool) -> Result<(), Str
 
     let (mut banned, mut indirect, mut quota) = (Vec::new(), Vec::new(), Vec::new());
     for info in graph.values() {
+        if !info.banned_insns.is_empty() {
+            let list: Vec<&str> = info.banned_insns.iter().map(String::as_str).collect();
+            banned.push(format!(
+                "banned-insn ({}): {}",
+                list.join(", "),
+                info.demangled
+            ));
+        }
         if info.indirect_calls > 0 {
             indirect.push(format!(
                 "{} ({} indirect call(s))",
@@ -987,6 +1005,7 @@ fn parse_objdump_inner(
                 insns: 0,
                 callees: BTreeSet::new(),
                 indirect_calls: 0,
+                banned_insns: BTreeSet::new(),
                 veneer_target: None,
                 veneer_target_sym: None,
                 disasm: String::new(),
@@ -1008,6 +1027,10 @@ fn parse_objdump_inner(
             last_end_addr = insn_addr + byte_len;
             if !mnemonic.starts_with('.') {
                 info.insns += 1;
+                if is_banned_rt_insn(mnemonic) {
+                    info.banned_insns
+                        .insert(mnemonic_base(mnemonic).to_string());
+                }
             }
             if is_indirect_call(mnemonic, operands) {
                 info.indirect_calls += 1;
@@ -1041,8 +1064,9 @@ fn finalize_fn(info: &mut FnInfo, last_end_addr: u64, linked: bool) {
         return;
     };
     info.veneer_target = Some(target);
-    // `bx r12` is a static jump, and trailing padding may disassemble as fake calls.
+    // `bx r12` is a static jump, and trailing padding may disassemble as fake calls/traps.
     info.indirect_calls = 0;
+    info.banned_insns.clear();
     info.callees.clear();
 }
 
@@ -1533,7 +1557,33 @@ fn banned_symbol_reason(mangled: &str, demangled: &str) -> Option<&'static str> 
     {
         return Some("panic-path");
     }
-    (is_softfloat_aeabi(mangled) || is_softfloat_aeabi(demangled)).then_some("soft-float __aeabi_")
+    if is_softfloat_aeabi(mangled) || is_softfloat_aeabi(demangled) {
+        return Some("soft-float __aeabi_");
+    }
+    (is_softint_div_aeabi(mangled) || is_softint_div_aeabi(demangled))
+        .then_some("soft-int-div __aeabi_")
+}
+
+/// Disallowed real-time / trap instructions in 20 kHz ISR-reachable or core-crate code.
+/// `cpsid` masks PRIMASK (firmware uses BASEPRI only); `wfi`/`wfe` stall; `udf`/`bkpt` trap.
+fn is_banned_rt_insn(mnemonic: &str) -> bool {
+    matches!(
+        mnemonic_base(mnemonic),
+        "cpsid" | "wfi" | "wfe" | "udf" | "bkpt"
+    )
+}
+
+/// Software integer division/modulo helpers (64-bit divide on Cortex-M4F has no HW insn).
+fn is_softint_div_aeabi(sym: &str) -> bool {
+    const PREFIXES: [&str; 6] = [
+        "__aeabi_ldivmod",
+        "__aeabi_uldivmod",
+        "__aeabi_idiv",
+        "__aeabi_uidiv",
+        "__aeabi_idivmod",
+        "__aeabi_uidivmod",
+    ];
+    PREFIXES.iter().any(|p| sym.starts_with(p))
 }
 
 /// Soft-float `__aeabi_*` detection (memory-move `__aeabi_mem*` variants are allowed).
@@ -1916,6 +1966,46 @@ Idx Name             Size     VMA      LMA      Type
         assert_eq!(
             banned_symbol_reason("__aeabi_memcpy4", "__aeabi_memcpy4"),
             None
+        );
+        assert_eq!(
+            banned_symbol_reason("__aeabi_uldivmod", "__aeabi_uldivmod"),
+            Some("soft-int-div __aeabi_")
+        );
+        assert_eq!(
+            banned_symbol_reason("__aeabi_ldivmod", "__aeabi_ldivmod"),
+            Some("soft-int-div __aeabi_")
+        );
+    }
+
+    #[test]
+    fn banned_rt_instructions_caught_while_basepri_barriers_and_veneer_padding_pass() {
+        let disasm = "\
+10000100 <TIM1_UP_TIM16>:
+10000100: f3ef 8011    \tmrs\tr0, basepri
+10000104: f3bf 8f5f    \tdmb\tsy
+10000108: f3bf 8f6f    \tisb\tsy
+1000010c: ee80 0a01    \tvdiv.f32\ts0, s0, s1
+10000110: 4770         \tbx\tlr
+
+10000200 <bad_rt>:
+10000200: b672         \tcpsid\ti
+10000202: bf30         \twfi
+10000204: de00         \tudf\t#0
+10000206: 4770         \tbx\tlr
+
+08001000 <__Thumbv7ABSLongThunk_ccm>:
+ 8001000: f240 0c01    \tmovw\tr12, #0x1
+ 8001004: f2c1 0c00    \tmovt\tr12, #0x1000
+ 8001008: 4760         \tbx\tr12
+ 800100a: de00         \tudf\t#0
+";
+        let graph =
+            parse_objdump_functions(disasm, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new());
+        assert!(graph["TIM1_UP_TIM16"].banned_insns.is_empty());
+        assert!(graph["__Thumbv7ABSLongThunk_ccm"].banned_insns.is_empty());
+        assert_eq!(
+            graph["bad_rt"].banned_insns,
+            BTreeSet::from(["cpsid".to_string(), "udf".to_string(), "wfi".to_string()])
         );
     }
 

@@ -390,10 +390,11 @@ fn size() -> Result<(), String> {
         .to_str()
         .ok_or_else(|| format!("non-UTF-8 path: {}", elf.display()))?;
     let bin = llvm_bin_dir()?;
-    let (llvm_size, objcopy, objdump) = (
+    let (llvm_size, objcopy, objdump, nm) = (
         tool(&bin, "llvm-size")?,
         tool(&bin, "llvm-objcopy")?,
         tool(&bin, "llvm-objdump")?,
+        tool(&bin, "llvm-nm")?,
     );
 
     let out = Command::new(&llvm_size)
@@ -476,6 +477,7 @@ fn size() -> Result<(), String> {
         kib(ccm_len)
     );
     if image > flash {
+        print_top_flash_symbols(&nm, elf, 10);
         return Err(format!(
             "image exceeds the {} region by {} B",
             kib(flash),
@@ -513,6 +515,64 @@ fn size() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn print_top_flash_symbols(nm: &Path, elf: &str, limit: usize) {
+    let Ok(out) = Command::new(nm)
+        .args([
+            "-S",
+            "--size-sort",
+            "--reverse-sort",
+            "--defined-only",
+            "--demangle",
+            elf,
+        ])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let rows = parse_top_flash_symbols(&String::from_utf8_lossy(&out.stdout), limit);
+    if rows.is_empty() {
+        return;
+    }
+    println!();
+    println!("top {} flash symbols (for budget attribution):", rows.len());
+    for (bytes, kind, name) in rows {
+        println!("  {:>7} B  [{kind}]  {name}", group(bytes));
+    }
+}
+
+/// Extract the largest Flash-resident symbols from `llvm-nm -S --size-sort --reverse-sort`.
+fn parse_top_flash_symbols(nm_text: &str, limit: usize) -> Vec<(u64, String, String)> {
+    let mut rows = Vec::new();
+    for line in nm_text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(_addr), Some(size_hex), Some(kind)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if !matches!(kind, "T" | "t" | "R" | "r" | "D" | "d" | "W" | "w") {
+            continue;
+        }
+        let Ok(size) = u64::from_str_radix(size_hex, 16) else {
+            continue;
+        };
+        if size == 0 {
+            continue;
+        }
+        let rest = it.collect::<Vec<_>>().join(" ");
+        if rest.is_empty() {
+            continue;
+        }
+        let clean = policy::strip_rust_hash(&rest).to_string();
+        rows.push((size, kind.to_string(), clean));
+        if rows.len() >= limit {
+            break;
+        }
+    }
+    rows
 }
 
 /// `(ORIGIN, LENGTH)` of a `memory.x` region.
@@ -961,7 +1021,7 @@ fn group(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{GATE_COMMANDS, HELP};
+    use super::{parse_top_flash_symbols, GATE_COMMANDS, HELP};
 
     #[test]
     fn help_lists_every_gate_command() {
@@ -972,5 +1032,33 @@ mod tests {
                 "HELP missing gate command `{command}`"
             );
         }
+    }
+
+    #[test]
+    fn top_flash_symbols_skips_bss_and_strips_rust_hash() {
+        let nm = "\
+20014000 00003020 b main::trace::BLACKBOX::h553df1df3e4fd382
+08001000 000009a4 t main::app::run_fast_step::hcccc647266431c1a
+08002000 00000400 R core::fmt::float::DEC_TABLE
+08003000 00000000 T zero_sized
+";
+        let rows = parse_top_flash_symbols(nm, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            (
+                0x09a4,
+                "t".to_string(),
+                "main::app::run_fast_step".to_string()
+            )
+        );
+        assert_eq!(
+            rows[1],
+            (
+                0x0400,
+                "R".to_string(),
+                "core::fmt::float::DEC_TABLE".to_string()
+            )
+        );
     }
 }
