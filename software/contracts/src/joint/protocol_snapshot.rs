@@ -229,49 +229,23 @@ impl<V: ViewWords<N>, const N: usize> Snapshot<V, N> {
     }
 }
 
-macro_rules! view_words {
-    ($view:ty, $words:ident) => {
-        impl ViewWords<$words> for $view {
-            fn to_words(&self) -> [u32; $words] {
-                self.encode()
-            }
-
-            fn from_words(words: &[u32; $words]) -> Self {
-                Self::decode(words)
-            }
-        }
-    };
-}
-
-view_words!(FastView, FAST_WORDS);
-view_words!(CmdView, CMD_WORDS);
-view_words!(GainView, GAIN_WORDS);
-
 macro_rules! snapshot {
     ($name:ident, $view:ty, $words:ident, $read_retry:tt) => {
+        impl ViewWords<$words> for $view {
+            fn to_words(&self) -> [u32; $words] { self.encode() }
+            fn from_words(words: &[u32; $words]) -> Self { Self::decode(words) }
+        }
         #[derive(Debug)]
         pub struct $name(Snapshot<$view, $words>);
-
         impl $name {
-            pub const fn empty() -> Self {
-                Self(Snapshot::empty())
-            }
-
-            pub fn write(&self, v: &$view) {
-                self.0.write(v);
-            }
-
-            pub fn read_once(&self) -> Option<$view> {
-                self.0.read_once()
-            }
-
+            pub const fn empty() -> Self { Self(Snapshot::empty()) }
+            pub fn write(&self, v: &$view) { self.0.write(v); }
+            pub fn read_once(&self) -> Option<$view> { self.0.read_once() }
             snapshot!(@retry $read_retry, $view);
         }
     };
     (@retry retry, $view:ty) => {
-        pub fn read_retry(&self) -> Option<$view> {
-            self.0.read_retry()
-        }
+        pub fn read_retry(&self) -> Option<$view> { self.0.read_retry() }
     };
     (@retry none, $view:ty) => {};
 }

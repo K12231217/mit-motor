@@ -238,23 +238,11 @@ impl Pwm {
     ///
     /// 唤醒后 `nFAULT` 仍为低：立刻把 `nSLEEP` 拉回低并返回错误，不继续采样。
     pub fn wake(&mut self) -> Result<(), PwmFault> {
-        let r = TIM1_REGS;
-        r.bdtr().modify(|w| w.set_moe(false));
-        r.ccer().modify(|w| {
-            for n in 0..3 {
-                w.set_cce(n, false);
-                w.set_ccne(n, false);
-            }
-        });
-        for n in 0..3 {
-            r.ccr(n).write(|w| w.set_ccr(0));
-        }
+        self.coast();
         self.n_sleep.set_high();
         // nSLEEP 的 1 ms 是 DS 的最小值，实测 nFAULT 会晚于 1 ms 才释放；
-        // 手动复位时 5V/驱动状态可能更慢，最多等 100 ms。仍低才判故障，
-        // 避免把正常的驱动唤醒当成 nFAULT。
+        // 手动复位时 5V/驱动状态可能更慢，最多等 100 ms。
         for _ in 0..10 {
-            // ~10 ms per iteration at the observed 3-cycle delay loop.
             cortex_m::asm::delay(SYS_CLK_HZ / 300);
             if !self.n_fault.is_low() {
                 self.driver_awake = true;

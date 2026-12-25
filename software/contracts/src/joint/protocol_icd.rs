@@ -83,32 +83,26 @@ pub const fn pack_ver_nibble(ver: u8, lo: u8) -> u8 {
     (ver << 4) | (lo & 0x0F)
 }
 
-fn set16(out: &mut [u8; CLASSIC_CAN_MAX_BYTES], at: usize, value: u16) {
-    for (slot, byte) in out.iter_mut().skip(at).zip(value.to_le_bytes().iter()) {
-        *slot = *byte;
-    }
-}
-
-fn set32(out: &mut [u8; CLASSIC_CAN_MAX_BYTES], at: usize, value: u32) {
-    for (slot, byte) in out.iter_mut().skip(at).zip(value.to_le_bytes().iter()) {
-        *slot = *byte;
+fn set_bytes<const K: usize>(out: &mut [u8; CLASSIC_CAN_MAX_BYTES], at: usize, bytes: [u8; K]) {
+    for (dst, src) in out.iter_mut().skip(at).zip(bytes.iter()) {
+        *dst = *src;
     }
 }
 
 fn le16(raw: &[u8; CLASSIC_CAN_MAX_BYTES], at: usize) -> u16 {
-    let mut buf = [0u8; 2];
-    for (slot, byte) in buf.iter_mut().zip(raw.iter().skip(at)) {
-        *slot = *byte;
+    let mut b = [0u8; 2];
+    for (dst, src) in b.iter_mut().zip(raw.iter().skip(at)) {
+        *dst = *src;
     }
-    u16::from_le_bytes(buf)
+    u16::from_le_bytes(b)
 }
 
 fn le32(raw: &[u8; CLASSIC_CAN_MAX_BYTES], at: usize) -> u32 {
-    let mut buf = [0u8; 4];
-    for (slot, byte) in buf.iter_mut().zip(raw.iter().skip(at)) {
-        *slot = *byte;
+    let mut b = [0u8; 4];
+    for (dst, src) in b.iter_mut().zip(raw.iter().skip(at)) {
+        *dst = *src;
     }
-    u32::from_le_bytes(buf)
+    u32::from_le_bytes(b)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,9 +281,9 @@ impl FbFrame {
 impl FbDiagFrame {
     pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
         let mut out = [0u8; CLASSIC_CAN_MAX_BYTES];
-        set32(&mut out, 0, self.state);
-        set16(&mut out, 4, self.vbus_10mv);
-        set16(&mut out, 6, self.isr_cycles);
+        set_bytes(&mut out, 0, self.state.to_le_bytes());
+        set_bytes(&mut out, 4, self.vbus_10mv.to_le_bytes());
+        set_bytes(&mut out, 6, self.isr_cycles.to_le_bytes());
         out
     }
 
@@ -309,18 +303,23 @@ impl FbDiagFrame {
 
 impl SlowPage0 {
     pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
-        let mut out = [0u8; CLASSIC_CAN_MAX_BYTES];
-        out[0] = self.ver_page;
-        out[1] = self.trust;
-        out[2] = self.g_ref_phase;
-        out[3] = self.rsvd;
-        set16(&mut out, 4, self.g_b_q14);
-        set16(&mut out, 6, self.g_c_q14);
+        let mut out = [
+            self.ver_page,
+            self.trust,
+            self.g_ref_phase,
+            self.rsvd,
+            0,
+            0,
+            0,
+            0,
+        ];
+        set_bytes(&mut out, 4, self.g_b_q14.to_le_bytes());
+        set_bytes(&mut out, 6, self.g_c_q14.to_le_bytes());
         out
     }
 
     pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
-        let [ver_page, trust, g_ref_phase, rsvd, _, _, _, _] = *raw;
+        let [ver_page, trust, g_ref_phase, rsvd, ..] = *raw;
         if ver_page != pack_ver_nibble(ICD_VERSION, 0)
             || trust & SLOW_TRUST_RESERVED_MASK != 0
             || g_ref_phase > 2
@@ -341,17 +340,15 @@ impl SlowPage0 {
 
 impl SlowPage1 {
     pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
-        let mut out = [0u8; CLASSIC_CAN_MAX_BYTES];
-        out[0] = self.ver_page;
-        out[1] = self.rsvd;
-        set16(&mut out, 2, self.d_1e5);
-        set16(&mut out, 4, self.z_1e4);
-        set16(&mut out, 6, self.pred_pp_centi);
+        let mut out = [self.ver_page, self.rsvd, 0, 0, 0, 0, 0, 0];
+        set_bytes(&mut out, 2, self.d_1e5.to_le_bytes());
+        set_bytes(&mut out, 4, self.z_1e4.to_le_bytes());
+        set_bytes(&mut out, 6, self.pred_pp_centi.to_le_bytes());
         out
     }
 
     pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
-        let [ver_page, rsvd, _, _, _, _, _, _] = *raw;
+        let [ver_page, rsvd, ..] = *raw;
         if ver_page != pack_ver_nibble(ICD_VERSION, 1) || rsvd != 0 {
             return Err(DecodeError::Rejected);
         }
@@ -367,17 +364,15 @@ impl SlowPage1 {
 
 impl SlowPage2 {
     pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
-        let mut out = [0u8; CLASSIC_CAN_MAX_BYTES];
-        out[0] = self.ver_page;
-        out[1] = self.dropped;
-        set16(&mut out, 2, self.chi2_centi);
-        set16(&mut out, 4, self.n_samples);
-        set16(&mut out, 6, self.sigma_e_centi);
+        let mut out = [self.ver_page, self.dropped, 0, 0, 0, 0, 0, 0];
+        set_bytes(&mut out, 2, self.chi2_centi.to_le_bytes());
+        set_bytes(&mut out, 4, self.n_samples.to_le_bytes());
+        set_bytes(&mut out, 6, self.sigma_e_centi.to_le_bytes());
         out
     }
 
     pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
-        let [ver_page, dropped, _, _, _, _, _, _] = *raw;
+        let [ver_page, dropped, ..] = *raw;
         if ver_page != pack_ver_nibble(ICD_VERSION, 2) {
             return Err(DecodeError::Rejected);
         }
@@ -393,16 +388,14 @@ impl SlowPage2 {
 
 impl SlowPage3 {
     pub fn encode(&self) -> [u8; CLASSIC_CAN_MAX_BYTES] {
-        let mut out = [0u8; CLASSIC_CAN_MAX_BYTES];
-        out[0] = self.ver_page;
-        out[1] = self.margin_permille;
-        set16(&mut out, 2, self.vrefint);
-        set32(&mut out, 4, self.t_commit_us);
+        let mut out = [self.ver_page, self.margin_permille, 0, 0, 0, 0, 0, 0];
+        set_bytes(&mut out, 2, self.vrefint.to_le_bytes());
+        set_bytes(&mut out, 4, self.t_commit_us.to_le_bytes());
         out
     }
 
     pub fn decode(raw: &[u8; CLASSIC_CAN_MAX_BYTES]) -> Result<Self, DecodeError> {
-        let [ver_page, margin_permille, _, _, _, _, _, _] = *raw;
+        let [ver_page, margin_permille, ..] = *raw;
         if ver_page != pack_ver_nibble(ICD_VERSION, 3) {
             return Err(DecodeError::Rejected);
         }

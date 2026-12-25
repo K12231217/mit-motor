@@ -241,42 +241,31 @@ impl TlsGainGate {
         if self.fault_seen || !self.kcl_rho_ok() {
             return self.finish_reject(TlsGateStatus::FaultSeparated);
         }
-        let n = self.n;
+        let ni = i64::from(self.n);
         let [s0, s1, s2] = self.sum;
         let [m00, m01, m02, m11, m12, m22] = self.sxx;
-        let ni = i64::from(n);
-        let c00 = ni * m00 - s0 * s0;
-        let c01 = ni * m01 - s0 * s1;
-        let c02 = ni * m02 - s0 * s2;
-        let c11 = ni * m11 - s1 * s1;
-        let c12 = ni * m12 - s1 * s2;
-        let c22 = ni * m22 - s2 * s2;
-        let inv_n = 1.0 / n as f32;
+        let inv_n = 1.0 / self.n as f32;
         let scale = hw::SOX_AMPS_PER_LSB * hw::SOX_AMPS_PER_LSB * inv_n * inv_n;
-        let cov00 = i64_to_f32(c00) * scale;
-        let cov01 = i64_to_f32(c01) * scale;
-        let cov02 = i64_to_f32(c02) * scale;
-        let cov11 = i64_to_f32(c11) * scale;
-        let cov12 = i64_to_f32(c12) * scale;
-        let cov22 = i64_to_f32(c22) * scale;
+        let f = |m, a, b| i64_to_f32(ni * m - a * b) * scale;
+        let (cov00, cov01, cov02) = (f(m00, s0, s0), f(m01, s0, s1), f(m02, s0, s2));
+        let (cov11, cov12, cov22) = (f(m11, s1, s1), f(m12, s1, s2), f(m22, s2, s2));
         let cov = [
             cov00, cov01, cov02, cov01, cov11, cov12, cov02, cov12, cov22,
         ];
         let (lam, vecs) = sym_eigen(cov);
-        if !self.pass_pe(lam) {
-            return self.finish_reject(TlsGateStatus::InsufficientPe);
-        }
-        let Some(null) = null_vector(cov, lam, vecs) else {
+        let Some(c) = self
+            .pass_pe(lam)
+            .then(|| null_vector(cov, lam, vecs))
+            .flatten()
+            .and_then(correction_from_null)
+        else {
             return self.finish_reject(TlsGateStatus::InsufficientPe);
         };
-        let Some(c) = correction_from_null(null) else {
-            return self.finish_reject(TlsGateStatus::InsufficientPe);
-        };
-        let box_ok = c
+        if !c
             .iter()
-            .all(|value| (policy::TLS_GAIN_MIN..=policy::TLS_GAIN_MAX).contains(value));
-        if !box_ok {
-            return self.finish_rate_limited();
+            .all(|v| (policy::TLS_GAIN_MIN..=policy::TLS_GAIN_MAX).contains(v))
+        {
+            return self.finish_keep(TlsGateStatus::RateLimited);
         }
         self.last_estimate = Some(c);
         self.push_ring(c);
@@ -291,33 +280,22 @@ impl TlsGainGate {
         if !self.holdout_ok(cov, target) {
             return self.finish_keep(TlsGateStatus::HoldoutRejected);
         }
-        let step = policy::TLS_MAX_RATE_PER_S * self.window_ticks as f32 * policy::TLS_TICK_DT_S;
-        let step = if step > policy::TLS_MAX_JUMP_GAIN {
-            policy::TLS_MAX_JUMP_GAIN
-        } else {
-            step
-        };
+        let step = (policy::TLS_MAX_RATE_PER_S * self.window_ticks as f32 * policy::TLS_TICK_DT_S)
+            .min(policy::TLS_MAX_JUMP_GAIN);
         let Some(candidate_gain) = self.track(target, step) else {
-            return self.finish_rate_limited();
+            return self.finish_keep(TlsGateStatus::RateLimited);
         };
         self.tracked = Some(candidate_gain);
-        if self.anchor.is_none() {
-            self.anchor = Some(candidate_gain);
-        }
+        self.anchor.get_or_insert(candidate_gain);
         self.candidate = Some(ShadowCandidate {
             gain: candidate_gain,
             offset_lsb: self.boot_offset,
         });
-        self.reset_window();
-        self.status = TlsGateStatus::Ready;
-        self.status
+        self.finish_keep(TlsGateStatus::Ready)
     }
     fn kcl_rho_ok(&self) -> bool {
-        if self.d_abs <= 0 {
-            return true;
-        }
-        let rho = i64_to_f32(self.kcl_abs) / i64_to_f32(self.d_abs);
-        rho <= policy::TLS_RHO_FAULT_MAX
+        self.d_abs <= 0
+            || i64_to_f32(self.kcl_abs) / i64_to_f32(self.d_abs) <= policy::TLS_RHO_FAULT_MAX
     }
     fn holdout_ok(&self, cov: [f32; 9], c: [f32; 3]) -> bool {
         let (reference, reduction) = match self.tracked {
@@ -327,8 +305,10 @@ impl TlsGainGate {
             ),
             Some(tracked) => (tracked, 1.0),
         };
-        let q_ref = normalized_quadratic(cov, reference);
-        let q_c = normalized_quadratic(cov, c);
+        let (q_ref, q_c) = (
+            normalized_quadratic(cov, reference),
+            normalized_quadratic(cov, c),
+        );
         q_c >= 0.0
             && q_ref > 0.0
             && q_c.is_finite()
@@ -340,42 +320,38 @@ impl TlsGainGate {
         if !lam1.is_finite() || lam1 < policy::TLS_PE_LAM1_MIN_A2 {
             return false;
         }
-        let ratio2 = lam[1] / lam1;
-        if !ratio2.is_finite() || ratio2 < policy::TLS_PE_RATIO_MIN {
-            return false;
-        }
-        let lam3 = if lam[2] > 0.0 { lam[2] } else { 0.0 };
-        let ratio3 = lam3 / lam1;
-        ratio3.is_finite() && ratio3 < policy::TLS_PE_LAM3_RATIO_MAX
+        let (r2, r3) = (lam[1] / lam1, lam[2].max(0.0) / lam1);
+        r2.is_finite()
+            && r2 >= policy::TLS_PE_RATIO_MIN
+            && r3.is_finite()
+            && r3 < policy::TLS_PE_LAM3_RATIO_MAX
     }
     fn track(&self, target: [f32; 3], step: f32) -> Option<[f32; 3]> {
         let next = match self.tracked {
             None => target,
             Some(prev) => {
-                let jump = target
+                if target
                     .iter()
-                    .zip(prev.iter())
-                    .any(|(t, p)| (t - p).abs() > policy::TLS_MAX_JUMP_GAIN);
-                if jump {
+                    .zip(prev)
+                    .any(|(t, p)| (t - p).abs() > policy::TLS_MAX_JUMP_GAIN)
+                {
                     return None;
                 }
                 slew_toward(prev, target, step)
             }
         };
-        let Some(anchor) = self.anchor else {
-            return Some(next);
-        };
-        let over_budget = next
-            .iter()
-            .zip(anchor.iter())
-            .any(|(n, a)| (n - a).abs() > policy::TLS_MAX_CUMULATIVE_DRIFT);
-        if over_budget {
-            return None;
+        if let Some(anchor) = self.anchor {
+            if next
+                .iter()
+                .zip(anchor)
+                .any(|(n, a)| (n - a).abs() > policy::TLS_MAX_CUMULATIVE_DRIFT)
+            {
+                return None;
+            }
         }
         Some(next)
     }
     fn finish_reject(&mut self, status: TlsGateStatus) -> TlsGateStatus {
-        self.reset_window();
         self.ring_len = 0;
         if status == TlsGateStatus::FaultSeparated {
             self.candidate = None;
@@ -385,12 +361,7 @@ impl TlsGainGate {
     fn finish_keep(&mut self, status: TlsGateStatus) -> TlsGateStatus {
         self.reset_window();
         self.status = status;
-        self.status
-    }
-    fn finish_rate_limited(&mut self) -> TlsGateStatus {
-        self.reset_window();
-        self.status = TlsGateStatus::RateLimited;
-        self.status
+        status
     }
     fn push_ring(&mut self, c: [f32; 3]) {
         let mut next = [[0.0f32; 3]; 5];
@@ -399,21 +370,20 @@ impl TlsGainGate {
             *dst = *src;
         }
         self.ring = next;
-        if self.ring_len < policy::TLS_CONSISTENT_WINDOWS {
-            self.ring_len += 1;
-        }
+        self.ring_len = self
+            .ring_len
+            .saturating_add(1)
+            .min(policy::TLS_CONSISTENT_WINDOWS);
     }
     fn consistent(&self) -> bool {
         let n = usize::from(self.ring_len);
-        if n < 2 {
-            return true;
-        }
         for (i, a) in self.ring.iter().take(n).enumerate() {
             for b in self.ring.iter().skip(i + 1).take(n - i - 1) {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    if (x - y).abs() >= policy::TLS_CONSISTENT_DIFF_MAX {
-                        return false;
-                    }
+                if a.iter()
+                    .zip(b.iter())
+                    .any(|(x, y)| (x - y).abs() >= policy::TLS_CONSISTENT_DIFF_MAX)
+                {
+                    return false;
                 }
             }
         }
@@ -423,15 +393,12 @@ impl TlsGainGate {
         let n = usize::from(self.ring_len);
         let mut acc = [0.0f32; 3];
         for a in self.ring.iter().take(n) {
-            for (sum, value) in acc.iter_mut().zip(a.iter()) {
-                *sum += *value;
+            for (sum, &value) in acc.iter_mut().zip(a) {
+                *sum += value;
             }
         }
         let inv = 1.0 / (n as u32) as f32;
-        for sum in acc.iter_mut() {
-            *sum *= inv;
-        }
-        acc
+        acc.map(|sum| sum * inv)
     }
 }
 
@@ -491,8 +458,7 @@ fn jacobi_angle(app: f32, aqq: f32, apq: f32) -> Option<(f32, f32, f32)> {
         return None;
     }
     let theta = (aqq - app) / (2.0 * apq);
-    let mag = theta.abs() + sqrt_f32(theta * theta + 1.0);
-    let mut t = 1.0 / mag;
+    let mut t = 1.0 / (theta.abs() + sqrt_f32(theta * theta + 1.0));
     if theta < 0.0 {
         t = -t;
     }
@@ -500,33 +466,35 @@ fn jacobi_angle(app: f32, aqq: f32, apq: f32) -> Option<(f32, f32, f32)> {
     Some((c, t * c, t))
 }
 
+#[inline]
+fn rot2(c: f32, s: f32, x: f32, y: f32) -> (f32, f32) {
+    (c * x - s * y, s * x + c * y)
+}
+
 fn jacobi_rotate01(a: &mut [f32; 9], v: &mut [f32; 9]) {
     let Some((c, s, t)) = jacobi_angle(a[0], a[4], a[1]) else {
         return;
     };
     let apq = a[1];
-    let a20 = a[6];
-    let a21 = a[7];
-    a[6] = c * a20 - s * a21;
+    (a[6], a[7]) = rot2(c, s, a[6], a[7]);
     a[2] = a[6];
-    a[7] = s * a20 + c * a21;
     a[5] = a[7];
     a[0] -= t * apq;
     a[4] += t * apq;
     a[1] = 0.0;
     a[3] = 0.0;
-    let v00 = v[0];
-    let v01 = v[1];
-    v[0] = c * v00 - s * v01;
-    v[1] = s * v00 + c * v01;
-    let v10 = v[3];
-    let v11 = v[4];
-    v[3] = c * v10 - s * v11;
-    v[4] = s * v10 + c * v11;
-    let v20 = v[6];
-    let v21 = v[7];
-    v[6] = c * v20 - s * v21;
-    v[7] = s * v20 + c * v21;
+    let [v00, v01, v02, v10, v11, v12, v20, v21, v22] = *v;
+    *v = [
+        c * v00 - s * v01,
+        s * v00 + c * v01,
+        v02,
+        c * v10 - s * v11,
+        s * v10 + c * v11,
+        v12,
+        c * v20 - s * v21,
+        s * v20 + c * v21,
+        v22,
+    ];
 }
 
 fn jacobi_rotate02(a: &mut [f32; 9], v: &mut [f32; 9]) {
@@ -534,28 +502,25 @@ fn jacobi_rotate02(a: &mut [f32; 9], v: &mut [f32; 9]) {
         return;
     };
     let apq = a[2];
-    let a10 = a[3];
-    let a12 = a[5];
-    a[3] = c * a10 - s * a12;
+    (a[3], a[5]) = rot2(c, s, a[3], a[5]);
     a[1] = a[3];
-    a[5] = s * a10 + c * a12;
     a[7] = a[5];
     a[0] -= t * apq;
     a[8] += t * apq;
     a[2] = 0.0;
     a[6] = 0.0;
-    let v00 = v[0];
-    let v02 = v[2];
-    v[0] = c * v00 - s * v02;
-    v[2] = s * v00 + c * v02;
-    let v10 = v[3];
-    let v12 = v[5];
-    v[3] = c * v10 - s * v12;
-    v[5] = s * v10 + c * v12;
-    let v20 = v[6];
-    let v22 = v[8];
-    v[6] = c * v20 - s * v22;
-    v[8] = s * v20 + c * v22;
+    let [v00, v01, v02, v10, v11, v12, v20, v21, v22] = *v;
+    *v = [
+        c * v00 - s * v02,
+        v01,
+        s * v00 + c * v02,
+        c * v10 - s * v12,
+        v11,
+        s * v10 + c * v12,
+        c * v20 - s * v22,
+        v21,
+        s * v20 + c * v22,
+    ];
 }
 
 fn jacobi_rotate12(a: &mut [f32; 9], v: &mut [f32; 9]) {
@@ -563,58 +528,51 @@ fn jacobi_rotate12(a: &mut [f32; 9], v: &mut [f32; 9]) {
         return;
     };
     let apq = a[5];
-    let a01 = a[1];
-    let a02 = a[2];
-    a[1] = c * a01 - s * a02;
+    (a[1], a[2]) = rot2(c, s, a[1], a[2]);
     a[3] = a[1];
-    a[2] = s * a01 + c * a02;
     a[6] = a[2];
     a[4] -= t * apq;
     a[8] += t * apq;
     a[5] = 0.0;
     a[7] = 0.0;
-    let v01 = v[1];
-    let v02 = v[2];
-    v[1] = c * v01 - s * v02;
-    v[2] = s * v01 + c * v02;
-    let v11 = v[4];
-    let v12 = v[5];
-    v[4] = c * v11 - s * v12;
-    v[5] = s * v11 + c * v12;
-    let v21 = v[7];
-    let v22 = v[8];
-    v[7] = c * v21 - s * v22;
-    v[8] = s * v21 + c * v22;
+    let [v00, v01, v02, v10, v11, v12, v20, v21, v22] = *v;
+    *v = [
+        v00,
+        c * v01 - s * v02,
+        s * v01 + c * v02,
+        v10,
+        c * v11 - s * v12,
+        s * v11 + c * v12,
+        v20,
+        c * v21 - s * v22,
+        s * v21 + c * v22,
+    ];
 }
 
 fn null_vector(cov: [f32; 9], lam: [f32; 3], vecs: [[f32; 3]; 3]) -> Option<[f32; 3]> {
-    let l3 = if lam[2] > 0.0 { lam[2] } else { 0.0 };
-    let m00 = cov[0] - l3;
-    let m01 = cov[1];
-    let m02 = cov[2];
-    let m11 = cov[4] - l3;
-    let m12 = cov[5];
-    let m22 = cov[8] - l3;
-    let c00 = m11 * m22 - m12 * m12;
-    let c01 = m02 * m12 - m01 * m22;
-    let c02 = m01 * m12 - m11 * m02;
-    let c11 = m00 * m22 - m02 * m02;
-    let c12 = m01 * m02 - m00 * m12;
-    let c22 = m00 * m11 - m01 * m01;
-    let col0 = [c00, c01, c02];
-    let col1 = [c01, c11, c12];
-    let col2 = [c02, c12, c22];
-    let n0 = norm_sq(col0);
-    let n1 = norm_sq(col1);
-    let n2 = norm_sq(col2);
-    let (chosen, chosen_norm) = if n0 >= n1 && n0 >= n2 {
-        (col0, n0)
-    } else if n1 >= n2 {
-        (col1, n1)
-    } else {
-        (col2, n2)
-    };
-    let (mut v, mut norm) = (chosen, chosen_norm);
+    let l3 = lam[2].max(0.0);
+    let (m00, m01, m02) = (cov[0] - l3, cov[1], cov[2]);
+    let (m11, m12, m22) = (cov[4] - l3, cov[5], cov[8] - l3);
+    let (c00, c01, c02) = (
+        m11 * m22 - m12 * m12,
+        m02 * m12 - m01 * m22,
+        m01 * m12 - m11 * m02,
+    );
+    let (c11, c12, c22) = (
+        m00 * m22 - m02 * m02,
+        m01 * m02 - m00 * m12,
+        m00 * m11 - m01 * m01,
+    );
+    let cols = [[c00, c01, c02], [c01, c11, c12], [c02, c12, c22]];
+    let mut v = cols[0];
+    let mut norm = norm_sq(v);
+    for col in &cols[1..] {
+        let n = norm_sq(*col);
+        if n > norm {
+            v = *col;
+            norm = n;
+        }
+    }
     if !(norm > 1.0e-16 && norm.is_finite()) {
         v = vecs[2];
         norm = norm_sq(v);
@@ -623,14 +581,15 @@ fn null_vector(cov: [f32; 9], lam: [f32; 3], vecs: [[f32; 3]; 3]) -> Option<[f32
         }
     }
     let inv = 1.0 / sqrt_f32(norm);
-    Some([v[0] * inv, v[1] * inv, v[2] * inv])
+    Some(v.map(|x| x * inv))
 }
 
 fn correction_from_null(v: [f32; 3]) -> Option<[f32; 3]> {
-    let mut oriented = v;
-    if v[0] + v[1] + v[2] < 0.0 {
-        oriented = [-v[0], -v[1], -v[2]];
-    }
+    let oriented = if v[0] + v[1] + v[2] < 0.0 {
+        v.map(|x| -x)
+    } else {
+        v
+    };
     if !oriented.iter().all(|x| *x > 1.0e-6) {
         return None;
     }
@@ -638,38 +597,31 @@ fn correction_from_null(v: [f32; 3]) -> Option<[f32; 3]> {
     if !sum.is_finite() || sum <= 0.0 {
         return None;
     }
-    let c = [
-        3.0 * oriented[0] / sum,
-        3.0 * oriented[1] / sum,
-        3.0 * oriented[2] / sum,
-    ];
-    if c.iter().all(|x| x.is_finite()) {
-        Some(c)
-    } else {
-        None
-    }
+    let c = oriented.map(|x| 3.0 * x / sum);
+    c.iter().all(|x| x.is_finite()).then_some(c)
 }
 
 fn slew_toward(prev: [f32; 3], target: [f32; 3], step: f32) -> [f32; 3] {
-    let mut next = [0.0f32; 3];
-    let mut sum = 0.0f32;
-    for ((dst, p), t) in next.iter_mut().zip(prev.iter()).zip(target.iter()) {
-        let delta = t - p;
-        let bounded = if delta > step {
+    let bound = |d: f32| {
+        if d > step {
             step
-        } else if delta < -step {
+        } else if d < -step {
             -step
         } else {
-            delta
-        };
-        *dst = p + bounded;
-        sum += *dst;
-    }
+            d
+        }
+    };
+    let next = [
+        prev[0] + bound(target[0] - prev[0]),
+        prev[1] + bound(target[1] - prev[1]),
+        prev[2] + bound(target[2] - prev[2]),
+    ];
+    let sum = next[0] + next[1] + next[2];
     if !(sum > 0.0 && sum.is_finite()) {
         return prev;
     }
     let scale = 3.0 / sum;
-    [next[0] * scale, next[1] * scale, next[2] * scale]
+    next.map(|x| x * scale)
 }
 
 fn normalized_quadratic(cov: [f32; 9], v: [f32; 3]) -> f32 {

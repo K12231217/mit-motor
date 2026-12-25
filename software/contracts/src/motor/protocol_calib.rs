@@ -67,21 +67,21 @@ impl CalibRecord {
         put(&mut out, 0, &CALIB_MAGIC.to_le_bytes());
         put(&mut out, 4, &CALIB_VERSION.to_le_bytes());
         put(&mut out, 8, &self.seq.to_le_bytes());
-        for (i, value) in self.board_uid.iter().enumerate() {
-            put(&mut out, 12 + 4 * i, &value.to_le_bytes());
+        for (i, v) in self.board_uid.iter().enumerate() {
+            put(&mut out, 12 + 4 * i, &v.to_le_bytes());
         }
-        for (i, value) in self.offset_enable_lsb.iter().enumerate() {
-            put(&mut out, 24 + 2 * i, &(*value as u16).to_le_bytes());
+        for (i, v) in self.offset_enable_lsb.iter().enumerate() {
+            put(&mut out, 24 + 2 * i, &(*v as u16).to_le_bytes());
         }
-        for (i, value) in self.offset_safe_off_lsb.iter().enumerate() {
-            put(&mut out, 30 + 2 * i, &(*value as u16).to_le_bytes());
+        for (i, v) in self.offset_safe_off_lsb.iter().enumerate() {
+            put(&mut out, 30 + 2 * i, &(*v as u16).to_le_bytes());
         }
-        for (i, value) in self.gain_q14.iter().enumerate() {
-            put(&mut out, 36 + 2 * i, &value.to_le_bytes());
+        for (i, v) in self.gain_q14.iter().enumerate() {
+            put(&mut out, 36 + 2 * i, &v.to_le_bytes());
         }
         put(&mut out, 40, &self.ovp_mv.to_le_bytes());
-        let crc = crc32_ieee(&out[..CALIB_CRC_BYTES]);
-        put(&mut out, CALIB_CRC_BYTES, &crc.to_le_bytes());
+        let crc = crc32_ieee(&out[..CALIB_CRC_BYTES]).to_le_bytes();
+        put(&mut out, CALIB_CRC_BYTES, &crc);
         out
     }
 
@@ -97,17 +97,9 @@ impl CalibRecord {
         }
         Ok(Self {
             seq: get_u32(raw, 8),
-            board_uid: [get_u32(raw, 12), get_u32(raw, 16), get_u32(raw, 20)],
-            offset_enable_lsb: [
-                get_u16(raw, 24) as i16,
-                get_u16(raw, 26) as i16,
-                get_u16(raw, 28) as i16,
-            ],
-            offset_safe_off_lsb: [
-                get_u16(raw, 30) as i16,
-                get_u16(raw, 32) as i16,
-                get_u16(raw, 34) as i16,
-            ],
+            board_uid: [12, 16, 20].map(|o| get_u32(raw, o)),
+            offset_enable_lsb: [24, 26, 28].map(|o| get_u16(raw, o) as i16),
+            offset_safe_off_lsb: [30, 32, 34].map(|o| get_u16(raw, o) as i16),
             gain_q14: [get_u16(raw, 36), get_u16(raw, 38)],
             ovp_mv: get_u16(raw, 40),
         })
@@ -311,25 +303,25 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 }
 
 fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
-    for (slot, byte) in out.iter_mut().skip(at).zip(bytes.iter()) {
-        *slot = *byte;
+    for (dst, src) in out.iter_mut().skip(at).zip(bytes.iter()) {
+        *dst = *src;
     }
 }
 
 fn get_u16(bytes: &[u8], at: usize) -> u16 {
-    let mut buf = [0u8; 2];
-    for (slot, byte) in buf.iter_mut().zip(bytes.iter().skip(at)) {
-        *slot = *byte;
+    let mut b = [0u8; 2];
+    for (dst, src) in b.iter_mut().zip(bytes.iter().skip(at)) {
+        *dst = *src;
     }
-    u16::from_le_bytes(buf)
+    u16::from_le_bytes(b)
 }
 
 fn get_u32(bytes: &[u8], at: usize) -> u32 {
-    let mut buf = [0u8; 4];
-    for (slot, byte) in buf.iter_mut().zip(bytes.iter().skip(at)) {
-        *slot = *byte;
+    let mut b = [0u8; 4];
+    for (dst, src) in b.iter_mut().zip(bytes.iter().skip(at)) {
+        *dst = *src;
     }
-    u32::from_le_bytes(buf)
+    u32::from_le_bytes(b)
 }
 
 #[cfg(test)]

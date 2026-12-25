@@ -216,15 +216,12 @@ fn calibration_permit(cal: &ActiveCalibration) -> Option<PromotionPermit> {
     if !cal.is_valid() {
         return None;
     }
-    let [gain_a, gain_b, gain_c] = cal.gain;
-    if !(0.92..=1.08).contains(&gain_a)
-        || !(0.92..=1.08).contains(&gain_b)
-        || !(0.92..=1.08).contains(&gain_c)
+    let [ga, gb, gc] = cal.gain;
+    if !(0.92..=1.08).contains(&ga)
+        || !(0.92..=1.08).contains(&gb)
+        || !(0.92..=1.08).contains(&gc)
+        || !(-0.01..=0.01).contains(&(ga + gb + gc - 3.0))
     {
-        return None;
-    }
-    let gain_sum = gain_a + gain_b + gain_c - 3.0;
-    if !(-0.01..=0.01).contains(&gain_sum) {
         return None;
     }
     for offset in cal.offset_lsb {
@@ -331,6 +328,31 @@ impl SafetySupervisor {
         }
         calibration_permit(cal)
     }
+    fn check_currents(&self, code: [u16; 3], max_amps: f32) -> Option<TripReason> {
+        let cfg = self.config;
+        if code
+            .iter()
+            .any(|c| !(cfg.rail_low_code..=cfg.rail_high_code).contains(c))
+        {
+            return Some(TripReason::RailClip);
+        }
+        let [oa, ob, oc] = self.offset_boot;
+        let s = config_hw::SOX_AMPS_PER_LSB;
+        let [ia, ib, ic] = [
+            (f32::from(code[0]) - oa) * s,
+            (f32::from(code[1]) - ob) * s,
+            (f32::from(code[2]) - oc) * s,
+        ];
+        if ia.abs() > max_amps || ib.abs() > max_amps || ic.abs() > max_amps {
+            return Some(TripReason::OverCurrentRaw);
+        }
+        let residual_abs = (ia + ib + ic).abs();
+        let sum_abs = ia.abs() + ib.abs() + ic.abs();
+        let rho_bad = residual_abs > cfg.kcl_abs_limit_amps
+            || (sum_abs > cfg.kcl_sum_floor_amps && residual_abs > cfg.kcl_norm_limit * sum_abs);
+        rho_bad.then_some(TripReason::KclRho)
+    }
+
     /// 判据顺序（先到先判）：ADC 超时 → 丢拍 → 采样窗口 → 贴轨 → 原始过流 → KCL 连续坏拍。
     pub fn evaluate_raw(&mut self, input: RawSafetyInput) -> SafetyVerdict {
         if self.state != SafetyState::Armed {
@@ -339,87 +361,31 @@ impl SafetySupervisor {
         if !input.adc_ok {
             return self.trip(TripReason::AdcTimeout);
         }
-        if self.tick_initialized {
-            if input.tick.wrapping_sub(self.last_tick) != 1 {
-                return self.trip(TripReason::PwmWindow);
-            }
-        } else {
-            self.tick_initialized = true;
+        if self.tick_initialized && input.tick.wrapping_sub(self.last_tick) != 1 {
+            return self.trip(TripReason::PwmWindow);
         }
+        self.tick_initialized = true;
         self.last_tick = input.tick;
         if !input.window_ok {
             return self.trip(TripReason::PwmWindow);
         }
-        let config = self.config;
-        let [code_a, code_b, code_c] = input.code;
-        if code_a < config.rail_low_code
-            || code_a > config.rail_high_code
-            || code_b < config.rail_low_code
-            || code_b > config.rail_high_code
-            || code_c < config.rail_low_code
-            || code_c > config.rail_high_code
-        {
-            return self.trip(TripReason::RailClip);
-        }
-        let [off_a, off_b, off_c] = self.offset_boot;
-        let amps_per_lsb = config_hw::SOX_AMPS_PER_LSB;
-        let i_a = (f32::from(code_a) - off_a) * amps_per_lsb;
-        let i_b = (f32::from(code_b) - off_b) * amps_per_lsb;
-        let i_c = (f32::from(code_c) - off_c) * amps_per_lsb;
-        if i_a.abs() > config.i_overcurrent_amps
-            || i_b.abs() > config.i_overcurrent_amps
-            || i_c.abs() > config.i_overcurrent_amps
-        {
-            return self.trip(TripReason::OverCurrentRaw);
-        }
-        let residual = i_a + i_b + i_c;
-        let residual_abs = residual.abs();
-        let sum_abs = i_a.abs() + i_b.abs() + i_c.abs();
-        let rho_bad = residual_abs > config.kcl_abs_limit_amps
-            || (sum_abs > config.kcl_sum_floor_amps
-                && residual_abs > config.kcl_norm_limit * sum_abs);
-        if rho_bad {
-            self.kcl_bad_count = self.kcl_bad_count.saturating_add(1);
-            if self.kcl_bad_count >= config.kcl_trip_ticks {
-                self.trip(TripReason::KclRho);
-                return self.latch();
+        match self.check_currents(input.code, self.config.i_overcurrent_amps) {
+            Some(TripReason::KclRho) => {
+                self.kcl_bad_count = self.kcl_bad_count.saturating_add(1);
+                if self.kcl_bad_count >= self.config.kcl_trip_ticks {
+                    self.trip(TripReason::KclRho);
+                    return self.latch();
+                }
             }
-        } else {
-            self.kcl_bad_count = 0;
+            Some(reason) => return self.trip(reason),
+            None => self.kcl_bad_count = 0,
         }
         self.verdict()
     }
 
     /// 只读原始健康判据：不读写锁存、不累计 KCL 坏拍，供 `ClearFault` 累计无故障窗口。
-    ///
-    /// 与 [`Self::evaluate_raw`] 共用同一组器件阈值，但以调用方给定的恢复上限
-    /// `max_amps` 替代过流阈值；任一判据不成立即返回 `false`。
     pub fn raw_health_ok(&self, input: RawSafetyInput, max_amps: f32) -> bool {
-        if !input.adc_ok || !input.window_ok {
-            return false;
-        }
-        let config = self.config;
-        let [code_a, code_b, code_c] = input.code;
-        if !(config.rail_low_code..=config.rail_high_code).contains(&code_a)
-            || !(config.rail_low_code..=config.rail_high_code).contains(&code_b)
-            || !(config.rail_low_code..=config.rail_high_code).contains(&code_c)
-        {
-            return false;
-        }
-        let [off_a, off_b, off_c] = self.offset_boot;
-        let amps_per_lsb = config_hw::SOX_AMPS_PER_LSB;
-        let i_a = (f32::from(code_a) - off_a) * amps_per_lsb;
-        let i_b = (f32::from(code_b) - off_b) * amps_per_lsb;
-        let i_c = (f32::from(code_c) - off_c) * amps_per_lsb;
-        if i_a.abs() > max_amps || i_b.abs() > max_amps || i_c.abs() > max_amps {
-            return false;
-        }
-        let residual_abs = (i_a + i_b + i_c).abs();
-        let sum_abs = i_a.abs() + i_b.abs() + i_c.abs();
-        if residual_abs > config.kcl_abs_limit_amps {
-            return false;
-        }
-        !(sum_abs > config.kcl_sum_floor_amps && residual_abs > config.kcl_norm_limit * sum_abs)
+        input.adc_ok && input.window_ok && self.check_currents(input.code, max_amps).is_none()
     }
 
     /// 受控复位：只在 `Latched`、桥已关断、独立原始检查通过且首因可恢复时清锁存。

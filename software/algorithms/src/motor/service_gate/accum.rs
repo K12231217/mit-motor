@@ -89,43 +89,26 @@ impl Regressor {
         }
     }
     pub(crate) fn direction_r2(&self) -> f32 {
-        let [r0, r1] = self.rsum;
         let n = self.rn as f32;
         if n <= 0.0 || self.ri2 <= 0.0 || !self.ri2.is_finite() {
             return 0.0;
         }
-        let r2 = (r0 * r0 + r1 * r1) / (n * self.ri2);
-        if r2.is_finite() {
-            r2
-        } else {
-            0.0
-        }
+        finite_or_zero((self.rsum[0] * self.rsum[0] + self.rsum[1] * self.rsum[1]) / (n * self.ri2))
     }
     pub(crate) fn bias_z2(&self) -> f32 {
         let g = self.groups as f32;
         if g <= 0.0 || self.a1 <= 0.0 || !self.a1.is_finite() {
             return 0.0;
         }
-        let z2 = 3.0 * self.a0 * self.a0 / (g * self.a1);
-        if z2.is_finite() {
-            z2
-        } else {
-            0.0
-        }
+        finite_or_zero(3.0 * self.a0 * self.a0 / (g * self.a1))
     }
     pub(crate) fn info_d(&self) -> f32 {
         let [s00, s01, s10, s11] = self.s;
-        let det = s00 * s11 - s01 * s10;
-        let tr = s00 + s11;
+        let (det, tr) = (s00 * s11 - s01 * s10, s00 + s11);
         if tr <= 0.0 || !tr.is_finite() || !det.is_finite() {
             return 0.0;
         }
-        let d = det / (tr * tr);
-        if d.is_finite() {
-            d.max(0.0)
-        } else {
-            0.0
-        }
+        finite_or_zero(det / (tr * tr)).max(0.0)
     }
     pub(crate) fn sigma_res2_lsb2(&self) -> Option<f32> {
         let dof = self.weight - 2.0;
@@ -286,20 +269,18 @@ impl GroupWindow {
     }
 }
 
-fn solve_2x2(s: [f32; 4], b: [f32; 2]) -> Option<(f32, f32)> {
-    let [s00, s01, s10, s11] = s;
-    let det = s00 * s11 - s01 * s10;
-    if !det.is_finite() || det.abs() < DET_EPS {
-        return None;
-    }
-    let [b0, b1] = b;
-    let x0 = (s11 * b0 - s01 * b1) / det;
-    let x1 = (s00 * b1 - s10 * b0) / det;
-    if x0.is_finite() && x1.is_finite() {
-        Some((x0, x1))
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() {
+        v
     } else {
-        None
+        0.0
     }
+}
+
+fn solve_2x2(s: [f32; 4], b: [f32; 2]) -> Option<(f32, f32)> {
+    let [i00, i01, i10, i11] = invert_2x2(s)?;
+    let (x0, x1) = (i00 * b[0] + i01 * b[1], i10 * b[0] + i11 * b[1]);
+    (x0.is_finite() && x1.is_finite()).then_some((x0, x1))
 }
 
 pub(super) fn invert_2x2(s: [f32; 4]) -> Option<[f32; 4]> {

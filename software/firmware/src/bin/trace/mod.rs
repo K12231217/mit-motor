@@ -6,14 +6,11 @@ use contracts::motor::protocol_safety::{RawTraceFrame, TripReason};
 pub const BLACKBOX_FRAMES: usize = 1024;
 const BLACKBOX_MASK: usize = BLACKBOX_FRAMES - 1;
 const BLACKBOX_MAGIC: u32 = 0xB1AC_B0C2;
-
 const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
 const FNV_PRIME: u32 = 0x0100_0193;
-
 const RECORDING: u32 = 0;
 const FREEZE_PENDING: u32 = 1;
 const SEALED: u32 = 2;
-
 const IN_FLIGHT_TEAR_BIT: u32 = 1 << 31;
 
 const _: () = assert!(BLACKBOX_FRAMES.is_power_of_two());
@@ -29,19 +26,14 @@ pub enum ResetCause {
 }
 
 impl ResetCause {
-    const OBLRSTF: u8 = 1 << 1;
-    const PINRSTF: u8 = 1 << 2;
-    const BORRSTF: u8 = 1 << 3;
-    const SFTRSTF: u8 = 1 << 4;
-    const IWDGRSTF: u8 = 1 << 5;
-    const WWDGRSTF: u8 = 1 << 6;
-    const LPWRRSTF: u8 = 1 << 7;
     pub const fn from_flags(flags: u8) -> Self {
-        if flags & (Self::BORRSTF | Self::LPWRRSTF) != 0 {
+        const BOR_LPWR: u8 = (1 << 3) | (1 << 7);
+        const FAULT_SW: u8 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6);
+        if flags & BOR_LPWR != 0 {
             Self::BrownOut
-        } else if flags & (Self::IWDGRSTF | Self::WWDGRSTF | Self::SFTRSTF | Self::OBLRSTF) != 0 {
+        } else if flags & FAULT_SW != 0 {
             Self::FaultOrSoftware
-        } else if flags & Self::PINRSTF != 0 {
+        } else if flags & (1 << 2) != 0 {
             Self::PinReset
         } else {
             Self::Unknown
@@ -49,27 +41,23 @@ impl ResetCause {
     }
 }
 
-struct RawSlot {
-    w0: AtomicU32,
-    w1: AtomicU32,
-    w2: AtomicU32,
-}
+struct RawSlot([AtomicU32; 3]);
 
 impl RawSlot {
     const fn zero() -> Self {
-        Self {
-            w0: AtomicU32::new(0),
-            w1: AtomicU32::new(0),
-            w2: AtomicU32::new(0),
-        }
+        Self([const { AtomicU32::new(0) }; 3])
     }
     #[inline]
     fn write(&self, frame: RawTraceFrame) {
-        let w1 = u32::from(frame.code[0]) | (u32::from(frame.code[1]) << 16);
-        let w2 = u32::from(frame.code[2]) | (u32::from(frame.flags) << 16);
-        self.w0.store(frame.tick, Ordering::Relaxed);
-        self.w1.store(w1, Ordering::Relaxed);
-        self.w2.store(w2, Ordering::Relaxed);
+        self.0[0].store(frame.tick, Ordering::Relaxed);
+        self.0[1].store(
+            u32::from(frame.code[0]) | (u32::from(frame.code[1]) << 16),
+            Ordering::Relaxed,
+        );
+        self.0[2].store(
+            u32::from(frame.code[2]) | (u32::from(frame.flags) << 16),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -160,8 +148,7 @@ impl Blackbox {
         }
         self.in_flight.store(1, Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
-        let idx = (head as usize) & BLACKBOX_MASK;
-        if let Some(slot) = self.slots.get(idx) {
+        if let Some(slot) = self.slots.get((head as usize) & BLACKBOX_MASK) {
             slot.write(frame);
         }
         self.head.store(head.wrapping_add(1), Ordering::Release);
@@ -200,10 +187,10 @@ impl Blackbox {
         }
     }
     fn seal(&self) {
-        let payload = self.compute_payload_crc();
-        let header = self.compute_header_crc();
-        self.payload_crc.store(payload, Ordering::Relaxed);
-        self.header_crc.store(header, Ordering::Relaxed);
+        self.payload_crc
+            .store(self.compute_payload_crc(), Ordering::Relaxed);
+        self.header_crc
+            .store(self.compute_header_crc(), Ordering::Relaxed);
         self.frozen.store(SEALED, Ordering::Release);
     }
     fn verify(&self) -> bool {
@@ -211,49 +198,38 @@ impl Blackbox {
             && self.payload_crc.load(Ordering::Relaxed) == self.compute_payload_crc()
     }
     fn compute_header_crc(&self) -> u32 {
-        let mut hash = FNV_OFFSET_BASIS;
-        hash = fnv1a_word(hash, self.magic.load(Ordering::Relaxed));
-        hash = fnv1a_word(hash, self.head.load(Ordering::Relaxed));
-        hash = fnv1a_word(hash, self.total.load(Ordering::Relaxed));
-        hash = fnv1a_word(hash, self.fault_reason.load(Ordering::Relaxed));
-        hash
+        [&self.magic, &self.head, &self.total, &self.fault_reason]
+            .into_iter()
+            .fold(FNV_OFFSET_BASIS, |h, a| {
+                fnv1a_word(h, a.load(Ordering::Relaxed))
+            })
     }
     #[cold]
     #[inline(never)]
     fn compute_payload_crc(&self) -> u32 {
-        let total = self.total.load(Ordering::Relaxed) as usize;
-        let written = if total > BLACKBOX_FRAMES {
-            BLACKBOX_FRAMES
-        } else {
-            total
-        };
+        let written = (self.total.load(Ordering::Relaxed) as usize).min(BLACKBOX_FRAMES);
         let mut hash = FNV_OFFSET_BASIS;
         for slot in self.slots.iter().take(written) {
-            for word in [
-                slot.w0.load(Ordering::Relaxed),
-                slot.w1.load(Ordering::Relaxed),
-                slot.w2.load(Ordering::Relaxed),
-            ] {
-                let mut shift = 0u32;
-                while shift < 32 {
-                    hash ^= (word >> shift) & 0xFF;
-                    hash = hash.wrapping_mul(FNV_PRIME);
-                    shift += 8;
-                }
+            for word in &slot.0 {
+                hash = fnv1a_word(hash, word.load(Ordering::Relaxed));
             }
-            // 冷路径：屏障阻止 LLVM 展开槽循环（不生成指令），把体积压在 ~0.5 KiB。
+            // 冷路径：屏障阻止 LLVM 展开槽循环，把体积压在 ~0.5 KiB。
             core::sync::atomic::compiler_fence(Ordering::Acquire);
         }
         hash
     }
     fn reset_counters(&self) {
-        self.head.store(0, Ordering::Relaxed);
-        self.total.store(0, Ordering::Relaxed);
-        self.frozen.store(RECORDING, Ordering::Relaxed);
-        self.in_flight.store(0, Ordering::Relaxed);
-        self.fault_reason.store(0, Ordering::Relaxed);
-        self.header_crc.store(0, Ordering::Relaxed);
-        self.payload_crc.store(0, Ordering::Relaxed);
+        for a in [
+            &self.head,
+            &self.total,
+            &self.frozen,
+            &self.in_flight,
+            &self.fault_reason,
+            &self.header_crc,
+            &self.payload_crc,
+        ] {
+            a.store(0, Ordering::Relaxed);
+        }
     }
     fn wipe(&self) {
         self.reset_counters();
@@ -264,8 +240,7 @@ impl Blackbox {
 const fn fnv1a_word(mut hash: u32, word: u32) -> u32 {
     let mut i = 0u32;
     while i < 4 {
-        let byte = (word >> (i * 8)) & 0xFF;
-        hash ^= byte;
+        hash ^= (word >> (i * 8)) & 0xFF;
         hash = hash.wrapping_mul(FNV_PRIME);
         i += 1;
     }
